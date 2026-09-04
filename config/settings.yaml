@@ -1,0 +1,107 @@
+# ============================================================
+# regime-trader — Master Configuration
+# All runtime parameters. Edit here before running.
+# ============================================================
+
+broker:
+  paper_trading: true              # true = paper, false = live (dangerous)
+  limit_order_offset_pct: 0.001    # 0.1% offset for limit orders above/below mid
+  order_timeout_seconds: 30        # Cancel unfilled limit after this many seconds
+  default_rr_ratio: 2.0            # Take profit = entry + rr_ratio * abs(entry - stop)
+  max_requests_per_minute: 200     # Alpaca API rate limit ceiling
+  reconnect_max_attempts: 10       # WebSocket/REST reconnect attempts
+  reconnect_base_delay_seconds: 1  # Base delay for exponential backoff (doubles each try)
+  retry_as_market: true            # Retry timed-out limit as market order
+  websocket_timeout_seconds: 30    # WS ping timeout before triggering reconnect
+  symbols:
+    - SPY
+    - QQQ
+    - AAPL
+    - MSFT
+    - AMZN
+    - GOOGL
+    - NVDA
+    - META
+    - TSLA
+    - AMD
+  crypto_symbols:
+    - BTC/USD
+    - ETH/USD
+    - SOL/USD
+  crypto_allocation_scale: 0.5     # Scale factor applied to crypto vs stock allocation
+  timeframe: "1Day"                # Alpaca timeframe string
+
+hmm:
+  n_candidates: [3, 4, 5, 6, 7]   # Regime counts to evaluate during model selection
+  n_init: 10                       # Number of random initializations per candidate
+  covariance_type: "full"          # HMM covariance type: full, diag, tied, spherical
+  min_train_bars: 252              # Minimum bars required to train (1 trading year)
+  stability_bars: 3                # Consecutive bars before regime change is confirmed
+  flicker_window: 20               # Lookback window for flicker detection
+  flicker_threshold: 4             # Max regime changes allowed in flicker_window
+  min_confidence: 0.55             # Minimum posterior probability to act on regime
+
+strategy:
+  low_vol_allocation: 0.85         # Equity allocation in low-volatility regime
+  mid_vol_allocation_trend: 0.95   # Equity allocation in mid-vol + trending regime
+  mid_vol_allocation_no_trend: 0.60  # Equity allocation in mid-vol + no trend
+  high_vol_allocation: 0.40        # Equity allocation in high-volatility regime
+  low_vol_leverage: 1.0            # Leverage multiplier in low-vol regime
+  rebalance_threshold: 0.03        # Min drift (%) before triggering rebalance
+  uncertainty_size_mult: 0.50      # Position size multiplier during uncertain regime
+
+risk:
+  max_risk_per_trade: 0.01         # Max % of capital risked per single trade
+  max_exposure: 0.80               # Max % of capital deployed at any time
+  max_leverage: 1.25               # Hard leverage ceiling
+  max_single_position: 0.15        # Max % of capital in any one symbol
+  max_concurrent: 5                # Max number of simultaneous open positions
+  max_daily_trades: 20             # Max trades allowed per calendar day
+  daily_dd_reduce: 0.02            # Daily drawdown % that triggers position reduction
+  daily_dd_halt: 0.025             # Daily drawdown % that halts all new trades
+  weekly_dd_reduce: 0.05           # Weekly drawdown % that triggers position reduction
+  weekly_dd_halt: 0.06             # Weekly drawdown % that halts all new trades
+  max_dd_from_peak: 0.08           # Max drawdown from equity peak before full halt
+  max_sector_exposure: 0.30        # Max fraction of equity in any single sector
+  min_position_dollars: 100        # Minimum order value in USD
+  max_spread_pct: 0.005            # Max bid-ask spread as fraction of mid-price
+  duplicate_window_seconds: 60     # Seconds within which a repeat signal is a duplicate
+  overnight_gap_multiplier: 3.0    # ATR multiples used for overnight gap sizing
+  overnight_gap_portfolio_pct: 0.02  # Max portfolio fraction risked per overnight gap
+  correlation_reduce_threshold: 0.70  # Corr above this → reduce position size
+  correlation_reject_threshold: 0.85  # Corr above this → reject trade outright
+  correlation_lookback_days: 60    # Lookback window for correlation calculation
+  leverage_min_confidence: 0.55    # Min HMM confidence required to use leverage
+  leverage_max_flicker_rate: 0.30  # Max flicker rate before leverage is disabled
+
+backtest:
+  slippage_pct: 0.0005             # Slippage assumption per trade (0.05%)
+  initial_capital: 100000          # Starting capital in USD
+  train_window: 252                # Training window in bars
+  test_window: 126                 # Out-of-sample test window in bars
+  step_size: 126                   # Walk-forward step size in bars
+  risk_free_rate: 0.045            # Annualized risk-free rate for Sharpe calculation
+
+monitoring:
+  log_max_bytes: 10485760          # 10MB per log file before rotation
+  log_backup_count: 30             # Keep 30 rotated files (30 days)
+  log_dir: "logs/"                 # Log file directory
+  dashboard_refresh_seconds: 5     # Dashboard refresh interval
+  alert_rate_limit_minutes: 15     # Min minutes between same alert type
+  alert_console: true              # Always print alerts to console
+  alert_email_enabled: false       # Enable email alerts (needs credentials)
+  alert_webhook_enabled: false     # Enable webhook alerts (needs credentials)
+
+system:
+  model_max_age_days: 7            # Retrain HMM if model file older than this
+  state_snapshot_path: "state_snapshot.json"
+  model_save_path: "models/hmm_model.pkl"
+  bar_timeframe: "5Min"            # Main loop bar size (live loop)
+  retrain_day: "Monday"            # Day of week to check for weekly retrain
+  pid_file: "regime_trader.pid"    # Written on startup, deleted on clean shutdown
+  dry_run: false                   # Orders submitted (paper_trading: true above)
+  max_bars_without_data: 3         # Pause signals after this many missed bars
+  docs_dir: "docs/"                # Documentation directory
+  integration_test_symbol: "SPY"   # Symbol used for integration tests
+  integration_test_start: "2022-01-01"  # Integration test data start date
+  integration_test_end: "2023-12-31"    # Integration test data end date

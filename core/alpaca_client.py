@@ -1,0 +1,646 @@
+"""
+alpaca_client.py
+Thin wrapper around the alpaca-py SDK for all broker communication.
+Handles authentication, paper/live switching, rate limiting, retries,
+and exposes a clean interface for the rest of the system.
+"""
+
+import os
+import time
+import logging
+import collections
+from enum import Enum
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from dotenv import load_dotenv
+
+from alpaca.trading.client import TradingClient
+from alpaca.trading.requests import GetOrdersRequest
+from alpaca.trading.enums import QueryOrderStatus
+from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
+from alpaca.data.requests import StockLatestQuoteRequest
+
+# Load .env from the project root (two levels up from this file) if present
+load_dotenv()
+
+
+# ---------------------------------------------------------------------------
+# Public data types
+# ---------------------------------------------------------------------------
+
+class ConnectionStatus(Enum):
+    CONNECTED = "connected"
+    CONNECTING = "connecting"
+    DISCONNECTED = "disconnected"
+    DEGRADED = "degraded"
+
+
+@dataclass
+class AccountInfo:
+    equity: float
+    cash: float
+    buying_power: float
+    portfolio_value: float
+    daytrade_count: int
+    pattern_day_trader: bool
+    trading_blocked: bool
+    account_blocked: bool
+    status: str
+
+
+@dataclass
+class BrokerPosition:
+    symbol: str
+    qty: float
+    side: str
+    market_value: float
+    avg_entry_price: float
+    unrealized_pnl: float
+    unrealized_pnl_pct: float
+    current_price: float
+
+
+# ---------------------------------------------------------------------------
+# AlpacaClient
+# ---------------------------------------------------------------------------
+
+class AlpacaClient:
+    """
+    Wraps alpaca-py REST clients for all broker communication.
+
+    Defaults to paper trading unless the config *and* environment both
+    indicate live mode.  Live mode requires interactive confirmation at
+    startup to prevent accidental real-money trading.
+
+    Paper base URL : https://paper-api.alpaca.markets/v2
+    Live base URL  : https://api.alpaca.markets
+    """
+
+    PAPER_URL = "https://paper-api.alpaca.markets/v2"
+    LIVE_URL = "https://api.alpaca.markets"
+    LIVE_CONFIRMATION = "YES I UNDERSTAND THE RISKS"
+
+    def __init__(self, config: dict, logger: Any = None) -> None:
+        """
+        Initialise the Alpaca REST clients.
+
+        Args:
+            config: Full application config dict (loaded from settings.yaml).
+                    Reads from config['broker'] sub-section.
+            logger: Optional TradeLogger (or standard logging.Logger) instance.
+                    Falls back to a stdlib logger if not provided.
+        """
+        self._logger = logger if logger is not None else logging.getLogger(__name__)
+        self._status: ConnectionStatus = ConnectionStatus.CONNECTING
+
+        broker_cfg: dict = config.get("broker", {})
+
+        # --- Rate-limit / retry parameters -----------------------------------
+        self._max_rpm: int = int(broker_cfg.get("max_requests_per_minute", 200))
+        self._reconnect_attempts: int = int(broker_cfg.get("reconnect_max_attempts", 10))
+        self._reconnect_base_delay: float = float(
+            broker_cfg.get("reconnect_base_delay_seconds", 1.0)
+        )
+
+        # Sliding window of request timestamps (used by _rate_limit)
+        self._request_times: collections.deque = collections.deque()
+
+        # --- Credentials -----------------------------------------------------
+        self._api_key, self._secret_key = self._load_credentials()
+
+        # --- Paper vs live ---------------------------------------------------
+        # paper_trading: True in config by default.
+        # ALPACA_PAPER=false in env overrides to live.
+        config_paper: bool = bool(broker_cfg.get("paper_trading", True))
+        env_paper_str: str = os.environ.get("ALPACA_PAPER", "").strip().lower()
+
+        if env_paper_str == "false":
+            paper: bool = False
+        else:
+            paper = config_paper
+
+        if not paper:
+            self._require_live_confirmation()
+
+        # --- Build clients ---------------------------------------------------
+        self._trading = TradingClient(
+            api_key=self._api_key,
+            secret_key=self._secret_key,
+            paper=paper,
+        )
+        self._data = StockHistoricalDataClient(
+            api_key=self._api_key,
+            secret_key=self._secret_key,
+        )
+        self._data_client = self._data  # alias used by market_data.py
+
+        self._crypto_data = CryptoHistoricalDataClient(
+            api_key=self._api_key,
+            secret_key=self._secret_key,
+        )
+        self._crypto_data_client = self._crypto_data  # alias used by market_data.py
+
+        self._paper = paper
+
+        # --- Verify connectivity ----------------------------------------------
+        self._health_check()
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _require_live_confirmation(self) -> None:
+        """Print a WARNING banner and require typed confirmation for live trading."""
+        banner = (
+            "\n"
+            "=" * 60 + "\n"
+            "  WARNING: LIVE TRADING MODE REQUESTED\n"
+            "  Real money will be at risk.\n"
+            "  All trades will be executed against your live account.\n"
+            "=" * 60
+        )
+        print(banner, flush=True)
+
+        try:
+            answer = input(
+                "  Type 'YES I UNDERSTAND THE RISKS' to confirm: "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+
+        if answer != self.LIVE_CONFIRMATION:
+            raise RuntimeError("Live trading not confirmed.")
+
+        self._logger.warning(
+            "Live trading confirmed by operator at %s",
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
+
+    def _load_credentials(self) -> tuple[str, str]:
+        """
+        Read credentials from environment variables.
+
+        Returns:
+            (api_key, secret_key) tuple.
+
+        Raises:
+            RuntimeError: If either variable is absent or empty.
+        """
+        api_key = os.environ.get("ALPACA_API_KEY", "").strip()
+        secret_key = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+
+        if not api_key:
+            raise RuntimeError("ALPACA_API_KEY not set in environment")
+        if not secret_key:
+            raise RuntimeError("ALPACA_SECRET_KEY not set in environment")
+
+        return api_key, secret_key
+
+    def _health_check(self) -> None:
+        """
+        Verify connectivity and that the account is not blocked.
+
+        Sets self._status and raises RuntimeError on any failure.
+        """
+        try:
+            account = self._trading.get_account()
+        except Exception as exc:
+            self._status = ConnectionStatus.DISCONNECTED
+            self._logger.error("Health check failed: %s", exc)
+            raise RuntimeError(f"Alpaca health check failed: {exc}") from exc
+
+        trading_blocked = bool(account.trading_blocked)
+        account_blocked = bool(account.account_blocked)
+
+        if trading_blocked or account_blocked:
+            self._status = ConnectionStatus.DISCONNECTED
+            self._logger.critical(
+                "Account is blocked — trading_blocked=%s account_blocked=%s",
+                trading_blocked,
+                account_blocked,
+            )
+            raise RuntimeError(
+                f"Alpaca account is blocked "
+                f"(trading_blocked={trading_blocked}, account_blocked={account_blocked})"
+            )
+
+        self._status = ConnectionStatus.CONNECTED
+        self._logger.info(
+            "Alpaca health check passed — equity=%.2f status=%s",
+            float(account.equity),
+            str(account.status),
+        )
+
+    def _with_retry(self, fn, *args, **kwargs):
+        """
+        Call *fn* with exponential back-off on failure.
+
+        HTTP 429 responses get a fixed 60-second wait before being counted
+        as one of the allowed attempts.
+
+        Args:
+            fn: Callable to invoke.
+            *args / **kwargs: Forwarded to fn.
+
+        Returns:
+            Whatever fn returns.
+
+        Raises:
+            The last exception once all retry attempts are exhausted.
+        """
+        last_exc: Exception = RuntimeError("No attempts made")
+
+        for attempt in range(self._reconnect_attempts):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                exc_str = str(exc)
+
+                # Detect rate-limit response
+                if "429" in exc_str or "rate limit" in exc_str.lower():
+                    self._logger.warning(
+                        "Rate-limited by Alpaca (attempt %d/%d) — waiting 60s",
+                        attempt + 1,
+                        self._reconnect_attempts,
+                    )
+                    time.sleep(60)
+                else:
+                    delay = self._reconnect_base_delay * (2 ** attempt)
+                    self._logger.warning(
+                        "Alpaca call failed (attempt %d/%d): %s — retrying in %.1fs",
+                        attempt + 1,
+                        self._reconnect_attempts,
+                        exc,
+                        delay,
+                    )
+                    time.sleep(delay)
+
+        self._status = ConnectionStatus.DEGRADED
+        self._logger.error(
+            "All %d retry attempts exhausted. Last error: %s",
+            self._reconnect_attempts,
+            last_exc,
+        )
+        raise last_exc
+
+    def _rate_limit(self) -> None:
+        """
+        Enforce the per-minute request rate limit with a sliding-window counter.
+
+        If the window is full, blocks until the oldest request ages out.
+        """
+        now = time.monotonic()
+
+        # Record this request
+        self._request_times.append(now)
+
+        # Purge timestamps older than 60 seconds
+        cutoff = now - 60.0
+        while self._request_times and self._request_times[0] <= cutoff:
+            self._request_times.popleft()
+
+        # Block if we've hit the ceiling
+        if len(self._request_times) >= self._max_rpm:
+            oldest = self._request_times[0]
+            wait = 60.0 - (now - oldest)
+            if wait > 0:
+                self._logger.debug(
+                    "Rate limit reached (%d/%d rpm) — sleeping %.2fs",
+                    len(self._request_times),
+                    self._max_rpm,
+                    wait,
+                )
+                time.sleep(wait)
+
+    # ------------------------------------------------------------------
+    # Account
+    # ------------------------------------------------------------------
+
+    def get_account(self) -> AccountInfo:
+        """
+        Fetch current account state from Alpaca.
+
+        Returns:
+            AccountInfo dataclass.
+        """
+        self._rate_limit()
+        raw = self._with_retry(self._trading.get_account)
+
+        return AccountInfo(
+            equity=float(raw.equity),
+            cash=float(raw.cash),
+            buying_power=float(raw.buying_power),
+            portfolio_value=float(raw.portfolio_value),
+            daytrade_count=int(raw.daytrade_count),
+            pattern_day_trader=bool(raw.pattern_day_trader),
+            trading_blocked=bool(raw.trading_blocked),
+            account_blocked=bool(raw.account_blocked),
+            status=str(raw.status),
+        )
+
+    def get_available_margin(self, config_max_leverage: float = 1.25) -> float:
+        """
+        Return the effective buying power, capped by a leverage ceiling.
+
+        Args:
+            config_max_leverage: Maximum leverage multiplier (e.g. 1.25 = 125% of equity).
+
+        Returns:
+            Usable buying power in USD.
+        """
+        account = self.get_account()
+        return min(account.buying_power, account.equity * config_max_leverage)
+
+    def get_portfolio_value(self) -> float:
+        """
+        Return total portfolio equity in USD.
+
+        Returns:
+            Portfolio value as a float.
+        """
+        return self.get_account().portfolio_value
+
+    # ------------------------------------------------------------------
+    # Positions
+    # ------------------------------------------------------------------
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """
+        Return all open positions.
+
+        Returns:
+            List of BrokerPosition dataclasses (empty list if no positions).
+        """
+        self._rate_limit()
+        raw_positions = self._with_retry(self._trading.get_all_positions)
+
+        if not raw_positions:
+            return []
+
+        result: list[BrokerPosition] = []
+        for pos in raw_positions:
+            # .side is a PositionSide enum in alpaca-py
+            side_val = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
+
+            result.append(
+                BrokerPosition(
+                    symbol=str(pos.symbol),
+                    qty=float(pos.qty),
+                    side=side_val,
+                    market_value=float(pos.market_value),
+                    avg_entry_price=float(pos.avg_entry_price),
+                    unrealized_pnl=float(pos.unrealized_pl),
+                    unrealized_pnl_pct=float(pos.unrealized_plpc),
+                    current_price=float(pos.current_price),
+                )
+            )
+
+        return result
+
+    def get_position(self, symbol: str) -> Optional[BrokerPosition]:
+        """
+        Return the open position for *symbol*, or None if flat.
+
+        Args:
+            symbol: Ticker symbol (e.g. "SPY").
+
+        Returns:
+            BrokerPosition or None.
+        """
+        self._rate_limit()
+        try:
+            pos = self._with_retry(self._trading.get_open_position, symbol)
+        except Exception as exc:
+            # alpaca-py raises an APIError / 404 when no position exists
+            exc_str = str(exc)
+            if "404" in exc_str or "position does not exist" in exc_str.lower():
+                return None
+            raise
+
+        side_val = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
+
+        return BrokerPosition(
+            symbol=str(pos.symbol),
+            qty=float(pos.qty),
+            side=side_val,
+            market_value=float(pos.market_value),
+            avg_entry_price=float(pos.avg_entry_price),
+            unrealized_pnl=float(pos.unrealized_pl),
+            unrealized_pnl_pct=float(pos.unrealized_plpc),
+            current_price=float(pos.current_price),
+        )
+
+    # ------------------------------------------------------------------
+    # Orders
+    # ------------------------------------------------------------------
+
+    def get_order_history(
+        self,
+        start=None,
+        end=None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """
+        Fetch historical (filled/cancelled/expired) orders.
+
+        Args:
+            start: Optional datetime or ISO-8601 string for the start of the range.
+            end:   Optional datetime or ISO-8601 string for the end of the range.
+            limit: Maximum number of orders to return (default 100).
+
+        Returns:
+            List of order dicts.
+        """
+        self._rate_limit()
+        request = GetOrdersRequest(start=start, end=end, limit=limit)
+        orders = self._with_retry(self._trading.get_orders, filter=request)
+
+        return [self._order_to_dict(o) for o in (orders or [])]
+
+    def get_open_orders(self) -> list[dict]:
+        """
+        Fetch all currently open (pending) orders.
+
+        Returns:
+            List of order dicts.
+        """
+        self._rate_limit()
+        request = GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        orders = self._with_retry(self._trading.get_orders, filter=request)
+
+        return [self._order_to_dict(o) for o in (orders or [])]
+
+    def cancel_all_orders(self) -> int:
+        """
+        Cancel all open orders.
+
+        Returns:
+            Number of orders cancelled (best-effort count from response).
+        """
+        self._rate_limit()
+        response = self._with_retry(self._trading.cancel_orders)
+        # cancel_orders returns a list of CancelOrderResponse objects
+        if response is None:
+            return 0
+        return len(response)
+
+    def cancel_order(self, order_id: str) -> None:
+        """
+        Cancel a single order by its ID.
+
+        Args:
+            order_id: Alpaca order UUID string.
+        """
+        self._rate_limit()
+        self._with_retry(self._trading.cancel_order_by_id, order_id)
+
+    # ------------------------------------------------------------------
+    # Liquidation
+    # ------------------------------------------------------------------
+
+    def liquidate_all(self) -> list[dict]:
+        """
+        Close all open positions at market price.
+
+        Returns:
+            List of resulting order dicts.
+        """
+        self._rate_limit()
+        response = self._with_retry(
+            self._trading.close_all_positions, cancel_orders=True
+        )
+        if response is None:
+            return []
+        return [self._order_to_dict(o) for o in response]
+
+    # ------------------------------------------------------------------
+    # Market data
+    # ------------------------------------------------------------------
+
+    def get_latest_quote(self, symbol: str) -> dict:
+        """
+        Return the latest NBBO quote for *symbol*.
+
+        Args:
+            symbol: Ticker symbol (e.g. "SPY").
+
+        Returns:
+            Dict with keys: ask_price, bid_price, ask_size, bid_size, timestamp.
+        """
+        self._rate_limit()
+        request = StockLatestQuoteRequest(symbol_or_symbols=symbol)
+        response = self._with_retry(self._data.get_stock_latest_quote, request)
+
+        # response is a dict keyed by symbol
+        quote = response[symbol]
+
+        return {
+            "ask_price": float(quote.ask_price),
+            "bid_price": float(quote.bid_price),
+            "ask_size": float(quote.ask_size),
+            "bid_size": float(quote.bid_size),
+            "timestamp": quote.timestamp,
+        }
+
+    # ------------------------------------------------------------------
+    # Clock / market hours
+    # ------------------------------------------------------------------
+
+    def is_market_open(self) -> bool:
+        """
+        Return True if the US equity market is currently in session.
+
+        Returns:
+            bool
+        """
+        self._rate_limit()
+        clock = self._with_retry(self._trading.get_clock)
+        return bool(clock.is_open)
+
+    def get_clock(self) -> dict:
+        """
+        Return market clock details.
+
+        Returns:
+            Dict with keys: is_open, next_open, next_close, timestamp.
+        """
+        self._rate_limit()
+        clock = self._with_retry(self._trading.get_clock)
+
+        return {
+            "is_open": bool(clock.is_open),
+            "next_open": clock.next_open,
+            "next_close": clock.next_close,
+            "timestamp": clock.timestamp,
+        }
+
+    # ------------------------------------------------------------------
+    # Connection status
+    # ------------------------------------------------------------------
+
+    def get_connection_status(self) -> ConnectionStatus:
+        """
+        Return the current connection status enum value.
+
+        Returns:
+            ConnectionStatus
+        """
+        return self._status
+
+    def ping(self) -> bool:
+        """
+        Lightweight connectivity check.  Updates internal status.
+
+        Returns:
+            True if Alpaca is reachable, False otherwise.
+        """
+        try:
+            self._rate_limit()
+            self._with_retry(self._trading.get_clock)
+            self._status = ConnectionStatus.CONNECTED
+            return True
+        except Exception as exc:
+            self._logger.warning("Ping failed: %s", exc)
+            self._status = ConnectionStatus.DISCONNECTED
+            return False
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _order_to_dict(order) -> dict:
+        """
+        Convert an alpaca-py Order object to a plain dict.
+
+        Handles both Order objects and plain dicts returned by some endpoints.
+        """
+        if isinstance(order, dict):
+            return order
+
+        def _safe(val):
+            """Return .value for enums, otherwise the raw value."""
+            if hasattr(val, "value"):
+                return val.value
+            return val
+
+        return {
+            "id": str(order.id),
+            "client_order_id": str(order.client_order_id),
+            "symbol": str(order.symbol),
+            "side": _safe(order.side),
+            "type": _safe(order.order_type) if hasattr(order, "order_type") else _safe(getattr(order, "type", None)),
+            "qty": float(order.qty) if order.qty is not None else None,
+            "filled_qty": float(order.filled_qty) if order.filled_qty is not None else 0.0,
+            "filled_avg_price": float(order.filled_avg_price) if order.filled_avg_price is not None else None,
+            "limit_price": float(order.limit_price) if order.limit_price is not None else None,
+            "stop_price": float(order.stop_price) if order.stop_price is not None else None,
+            "status": _safe(order.status),
+            "time_in_force": _safe(order.time_in_force),
+            "submitted_at": order.submitted_at,
+            "filled_at": getattr(order, "filled_at", None),
+            "created_at": getattr(order, "created_at", None),
+            "updated_at": getattr(order, "updated_at", None),
+        }

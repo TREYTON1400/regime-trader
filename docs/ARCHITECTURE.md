@@ -1,0 +1,372 @@
+# regime-trader Architecture
+
+Target audience: developer maintaining or extending this codebase.
+
+---
+
+## Overview
+
+regime-trader is a fully automated equity trading system driven by a Hidden Markov Model (HMM) that classifies the market into volatility regimes. The regime classification feeds a three-tier strategy layer that adjusts allocation and leverage. Every proposed trade passes through a 15-step risk validation chain before reaching the broker. A walk-forward backtester with strict no-look-ahead controls validates the strategy offline.
+
+The system is long-only by design. The edge is in avoiding large drawdowns by reducing equity exposure during high-volatility regimes, not in predicting price direction or going short.
+
+---
+
+## System Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                          Orchestrator                            │
+│                                                                  │
+│  ┌──────────────┐  ┌──────────────┐  ┌────────────────────┐    │
+│  │  MarketData  │  │  HMMEngine   │  │  FeatureEngineer   │    │
+│  │  (WebSocket  │→ │  (Forward    │→ │  (14 features,     │    │
+│  │   bar feed)  │  │   Algorithm) │  │   252-bar z-score) │    │
+│  └──────────────┘  └──────────────┘  └────────────────────┘    │
+│         │                 │                                      │
+│         ↓                 ↓                                      │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │               StrategyOrchestrator                        │   │
+│  │   LowVolBull  │  MidVolCautious  │  HighVolDefensive      │   │
+│  │   (vol ≤ 33%) │  (vol 33–67%)   │  (vol ≥ 67%)          │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│         │                                                        │
+│         ↓                                                        │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │              RiskManager (15-step chain)                  │   │
+│  │  Lock → CB → Stop → Power → Spread → Dup → Trades →      │   │
+│  │  Concurrent → Size → Cap → Exposure → Sector →            │   │
+│  │  Leverage → Correlation → Overnight Gap                   │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│         │                                                        │
+│         ↓                                                        │
+│  ┌──────────────┐  ┌──────────────┐  ┌────────────────────┐    │
+│  │OrderExecutor │  │PositionTrack │  │   CircuitBreaker   │    │
+│  │(limit/bracket│  │ (WebSocket   │  │  (6-state machine) │    │
+│  │  orders)     │  │  fill feed)  │  │                    │    │
+│  └──────────────┘  └──────────────┘  └────────────────────┘    │
+└─────────────────────────────────────────────────────────────────┘
+           ↕                                     ↕
+    ┌─────────────┐                    ┌──────────────────────┐
+    │ Alpaca REST │                    │     Monitoring       │
+    │ + WebSocket │                    │  TradeLogger /       │
+    └─────────────┘                    │  AlertManager /      │
+                                       │  TerminalDashboard / │
+                                       │  Streamlit Web UI    │
+                                       └──────────────────────┘
+```
+
+---
+
+## Component Details
+
+### 1. HMMEngine (`core/hmm_engine.py`)
+
+The HMM classifies market volatility environments — it does not predict price direction. States are learned unsupervised and then labeled by sorting on mean 1-period log return (ascending), so the lowest-return state receives the most bearish label.
+
+**Model selection.** During `fit()`, the engine tests each candidate in `n_candidates` (default `[3, 4, 5, 6, 7]`) with `n_init` random restarts each. The candidate with the lowest BIC is selected:
+
+```
+BIC = -2 × log_likelihood + n_params × log(n_samples)
+```
+
+`n_params` is computed exactly for the chosen `covariance_type` (start probabilities + transition matrix + means + covariances).
+
+**Forward algorithm (no look-ahead).** `predict_regime_filtered()` implements the forward recursion:
+
+```
+α_t(k) ∝ P(obs_t | state_k) × Σ_j [ α_{t-1}(j) × P(state_k | state_j) ]
+```
+
+Each α_t uses only observations up to time t. This is fundamentally different from Viterbi, which revises past states using the full sequence. Using Viterbi in a backtest introduces look-ahead bias; this engine never calls `model.predict()`.
+
+**Stability filter.** A raw regime change is only promoted to "confirmed" after persisting for `stability_bars` (default 3) consecutive bars. During transition the previous confirmed regime is reported and position sizes are reduced by 25%. If the number of regime transitions within `flicker_window` bars exceeds `flicker_threshold`, uncertainty mode is forced regardless of the stability filter state.
+
+**Output.** `predict_regime()` returns a `RegimeState` dataclass containing: label, state_id, probability (posterior of the effective state), full posterior vector, is_confirmed flag, consecutive_bars count, is_flickering flag, and transition probability row.
+
+**Persistence.** `save()` / `load()` serialize the fitted model, regime labels, regime info, BIC, training date, and config via pickle. Stability state is always reset after loading so that live predictions start fresh.
+
+---
+
+### 2. FeatureEngineer (`core/feature_engineering.py`)
+
+Transforms raw OHLCV data into 14 normalized features for HMM input.
+
+**The 14 features (canonical order):**
+
+| Index | Name | Description |
+|-------|------|-------------|
+| 0 | `ret_1` | 1-period log return — used to sort regimes by expected return |
+| 1 | `ret_5` | 5-period log return |
+| 2 | `ret_20` | 20-period log return |
+| 3 | `realized_vol_20` | 20-period annualized realized volatility — used to rank regimes by vol |
+| 4 | `vol_ratio` | Short/long vol ratio (5-bar std / 20-bar std) — vol expansion signal |
+| 5 | `volume_zscore` | Volume z-score vs 50-bar rolling mean |
+| 6 | `volume_trend` | Relative OLS slope of 10-bar volume SMA (scale-invariant) |
+| 7 | `adx_14` | 14-period ADX trend strength (via `ta` library) |
+| 8 | `sma50_slope` | Relative OLS slope of 50-bar SMA normalized by SMA level |
+| 9 | `rsi_zscore` | Rolling z-score of RSI(14) over a 252-bar window |
+| 10 | `dist_200sma` | (close - SMA200) / SMA200 — fractional distance from trend |
+| 11 | `roc_10` | 10-period rate of change |
+| 12 | `roc_20` | 20-period rate of change |
+| 13 | `norm_atr` | 14-period ATR divided by close price |
+
+**Normalization.** Every feature (except `rsi_zscore`, which is pre-z-scored) is standardized with a 252-bar rolling z-score using `min_periods=window`. This removes non-stationarity and keeps all features on a comparable scale regardless of price level or market era. The rolling window is strictly backward-looking — no future bars are used.
+
+**No look-ahead.** Computing z-scores on the full dataset produces identical values to computing them bar-by-bar, because the rolling window only ever looks back. This is verified in `tests/test_look_ahead.py`.
+
+**Leading NaN removal.** The 200-bar SMA warmup dominates. Approximately 450 bars are dropped before the first valid feature row. The caller must supply enough history (2000 bars recommended).
+
+---
+
+### 3. StrategyOrchestrator (`core/regime_strategies.py`)
+
+Maps HMM regime states to one of three strategy tiers based on each state's expected volatility rank, not its label.
+
+**Why volatility rank, not label?** Regime labels (BULL, BEAR, CRASH, etc.) are assigned by sorting states on expected return (feature index 0). A state labeled BULL may or may not have low volatility — the two sorts are independent. The strategy layer sorts `regime_infos` by `expected_volatility` (feature index 3) to get the correct mapping.
+
+**Three strategy tiers:**
+
+| Tier | vol_rank | Allocation | Leverage | Stop |
+|------|----------|-----------|---------|------|
+| LowVolBull | rank ≤ 0.33 | 95% equity | 1.25× | max(price − 3×ATR, EMA50 − 0.5×ATR) — tighter of two |
+| MidVolCautious | rank 0.33–0.67 | 95% if price > EMA50, else 60% | 1.0× | EMA50 − 0.5×ATR |
+| HighVolDefensive | rank ≥ 0.67 | 60% equity | 1.0× | EMA50 − 1.0×ATR (wider, avoids whipsaw) |
+
+The system is always long. Shorting was tested in walk-forward backtests and consistently destroyed returns due to: market upward drift, V-shaped recoveries that outpace the HMM's 2-3 bar confirmation lag, and short-side losses during rebounds.
+
+**Uncertainty mode.** Triggered when any of the following are true: regime probability < `min_confidence`, `is_flickering == True`, or `is_confirmed == False`. Effect: all per-symbol position sizes are halved and leverage is forced to 1.0×. Signal reasoning strings include the uncertainty cause.
+
+**Rebalance guard.** Signals are marked `Direction.FLAT` if the current portfolio weight for that symbol is already within `rebalance_threshold` (default 10 percentage points) of the target. This prevents noise-driven churn from minor probability fluctuations each bar.
+
+**Strategy mapping rebuild.** `update_regime_infos()` must be called after every HMM retrain so the vol-rank mapping reflects the new model's regime count and volatility ordering. The orchestrator calls this automatically.
+
+---
+
+### 4. RiskManager (`core/risk_manager.py`)
+
+A sequential 15-step gate that validates every proposed trade signal. Returns on the first rejection, so earlier steps are cheaper to fail.
+
+**The 15 steps in order:**
+
+1. **Lock file check** — refuse if `trading_halted.lock` exists on disk
+2. **Circuit breaker halt** — refuse if CB status is any HALTED state
+3. **Stop-loss sanity** — for buys: `stop_loss < entry_price`; for sells: `stop_loss > entry_price`
+4. **Buying power** — proposed order value must not exceed `portfolio.buying_power`
+5. **Spread width** — `(ask - bid) / mid` must not exceed `max_spread_pct` (0.5%)
+6. **Duplicate signal** — same symbol not seen within `duplicate_window_seconds` (60s)
+7. **Max daily trades** — `trades_today < max_daily_trades` (20)
+8. **Max concurrent positions** — new buy must not push open position count above `max_concurrent` (5)
+9. **Position sizing** — compute shares via risk formula (see below); reject if result is below `min_position_dollars`
+10. **Single-position cap** — `(shares × entry) / equity` must not exceed `max_single_position` (15%)
+11. **Total exposure** — total portfolio deployment including the new position must not exceed `max_exposure` (80%)
+12. **Sector exposure** — symbol's sector must not exceed `max_sector_exposure` (30%) after the trade
+13. **Leverage** — gross exposure (sum of absolute position values / equity) including the new position must not exceed `max_leverage`
+14. **Correlation** — if `market_data` is available, correlation of the new symbol against all existing positions is checked; reduce if > 0.70, reject if > 0.85
+15. **Overnight gap risk** — position value must not exceed the overnight gap-adjusted cap (`overnight_gap_multiplier × overnight_gap_portfolio_pct × equity` / `max_single_position`)
+
+**Position sizing formula:**
+
+```
+risk_dollars = equity × max_risk_per_trade
+raw_shares = risk_dollars / |entry_price - stop_loss|
+cap_shares = cb_multiplier × max_single_position × equity × gap_adj / entry_price
+shares = min(raw_shares, cap_shares)
+```
+
+`cb_multiplier` is 1.0 (CLEAR), 0.5 (REDUCED), or 0.0 (HALTED) depending on circuit breaker state.
+
+**Leverage gate.** `get_permitted_leverage()` returns 1.0 (no leverage) if `regime_confidence < leverage_min_confidence` or `flicker_rate > leverage_max_flicker_rate`. This prevents leverage in ambiguous market conditions.
+
+---
+
+### 5. CircuitBreaker (`core/risk_manager.py`)
+
+A six-state severity machine integrated into `RiskManager`. Severity can only escalate within a period — it never de-escalates until an explicit daily or weekly reset.
+
+**The six states:**
+
+| State | Trigger | Effect |
+|-------|---------|--------|
+| CLEAR | No breach | Normal operation, size multiplier = 1.0 |
+| REDUCED_DAILY | Daily drawdown ≥ `daily_dd_reduce` (2%) | Size multiplier = 0.5 |
+| HALTED_DAILY | Daily drawdown ≥ `daily_dd_halt` (3%) | No new trades, size multiplier = 0.0 |
+| REDUCED_WEEKLY | Weekly drawdown ≥ `weekly_dd_reduce` (5%) | Size multiplier = 0.5 |
+| HALTED_WEEKLY | Weekly drawdown ≥ `weekly_dd_halt` (7%) | No new trades, size multiplier = 0.0 |
+| HALTED_PEAK | Peak drawdown ≥ `max_dd_from_peak` (10%) | No new trades + writes `trading_halted.lock` |
+
+**Lock file.** `HALTED_PEAK` writes `trading_halted.lock` to disk. This file must be manually deleted before any future live session can start. The CB state machine does not delete it — human intervention is required.
+
+**Daily/weekly reset.** `reset_daily()` clears REDUCED_DAILY and HALTED_DAILY at market open each day. `reset_weekly()` clears REDUCED_WEEKLY and HALTED_WEEKLY at Monday open. HALTED_PEAK is never automatically cleared.
+
+**HMM fault detection.** If `HALTED_PEAK` is triggered while the regime label is bullish (contains "bull" or "bullish"), `was_hmm_wrong` is set to True. This flag is included in snapshots and logs for post-mortem review.
+
+---
+
+### 6. OrderExecutor (`core/order_executor.py`)
+
+Handles all order creation, submission, modification, and cancellation. Only receives signals pre-approved by `RiskManager`.
+
+**Limit order flow.** Orders are submitted as limit orders at `mid_price ± limit_order_offset_pct` (0.1%). If the order is not filled within `order_timeout_seconds` (30s), it is cancelled. If `retry_as_market: true`, the order is resubmitted as a market order. This prevents getting stuck with stale limits in fast-moving markets.
+
+**Bracket orders.** For new entries, the executor submits bracket orders (limit entry + stop-loss leg + take-profit leg) using Alpaca's `OrderClass.BRACKET`. The take-profit is set at `entry + rr_ratio × |entry - stop|` (default 2×R).
+
+**Trailing stop management.** The orchestrator calls `modify_stop()` each bar to tighten trailing stops. The executor only submits a modification if the new stop is strictly higher than the current stop (tighten-only invariant). Widening stops is never allowed.
+
+**Order record lifecycle.** Each order is tracked in an `OrderRecord` dataclass with fields: order_id, symbol, side, qty, status, submitted_at, filled_at, filled_avg_price, error. Status transitions: PENDING → SUBMITTED → FILLED / CANCELLED / FAILED.
+
+---
+
+### 7. PositionTracker (`core/position_tracker.py`)
+
+The single source of truth for portfolio state, combining REST polling with WebSocket real-time updates.
+
+**Startup sequence.** `start()` begins the WebSocket fills stream. `sync()` polls the REST API to fetch all open positions and account equity. `reconcile()` cross-checks REST positions against the internal `TrackedPosition` dict and resolves discrepancies.
+
+**TrackedPosition fields.** Each open position tracks: symbol, side, qty, entry_price, entry_time, current_price, stop_loss, take_profit, unrealized P&L (absolute and percent), holding period in hours, regime at entry, current regime, regime_changed flag, trade_id, and portfolio weight.
+
+**WebSocket updates.** Fill events from the WebSocket stream update the position in real time without waiting for the next REST poll. This keeps the risk calculations in `_build_portfolio_state()` current within milliseconds of a fill.
+
+**Peak equity tracking.** `get_peak_equity()` returns the all-time high of portfolio value, used by the circuit breaker to compute peak drawdown. Peak is updated on every REST sync.
+
+**Thread safety.** All mutations to the internal position dict are protected by a threading.Lock. The WebSocket callback and the main trading loop can both write safely.
+
+---
+
+### 8. WalkForwardBacktester (`core/backtester.py`)
+
+Implements expanding or rolling walk-forward validation with strict temporal separation between training and test data.
+
+**Window parameters (from settings.yaml `backtest` section):**
+- `train_window`: 252 bars (one trading year) — in-sample HMM training window
+- `test_window`: 126 bars (half year) — out-of-sample evaluation window
+- `step_size`: 126 bars — how far forward each fold advances
+
+**Fold structure.** For each fold: features are computed on the full history up to the train end date, HMM is trained on the IS slice, `batch_predict()` runs the forward algorithm on IS+OOS combined (the OOS positions are never used to fit the model), and portfolio simulation runs on the OOS slice.
+
+**Execution simulation.** Signal generated at bar N → fill assumed at bar N+1 open price. This 1-bar delay models the real-world latency between signal generation and order fill and prevents any bar-N close-price look-ahead in the fill price.
+
+**Slippage.** A flat `slippage_pct` (default 0.05%) is subtracted from every fill price on buys and added on sells.
+
+**No look-ahead guarantee.** Four controls prevent data leakage:
+1. Rolling z-score windows are backward-looking with `min_periods=window`
+2. `batch_predict()` uses the forward algorithm (not Viterbi) — each bar's posterior uses only past observations
+3. Signal-to-fill delay of 1 bar
+4. No StandardScaler fitted on OOS data
+
+`tests/test_look_ahead.py` verifies that feature values computed on 450 bars are identical to those computed on 500 bars for the shared prefix — confirming no future data bleeds into earlier bars.
+
+**Output.** `BacktestResult` contains: list of `BacktestFold` objects, concatenated OOS equity curve, buy-and-hold benchmark curve, and a `metrics` dict with Sharpe, Sortino, Calmar, CAGR, max drawdown, win rate, and benchmark comparison. The orchestrator generates an HTML report via `PerformanceAnalyzer`.
+
+---
+
+### 9. Monitoring (`core/logger.py`, `core/alerts.py`, `core/dashboard.py`, `streamlit_app.py`)
+
+**Structured JSON logs.** `TradeLogger` maintains four rotating log files, each capped at 10 MB with 30 rotated backups kept on disk (~300 MB max):
+
+| File | Content |
+|------|---------|
+| `logs/main.log` | System events, startup, shutdown, errors |
+| `logs/trades.log` | Every order, fill, rejection, and modification |
+| `logs/alerts.log` | All alert events with severity level |
+| `logs/regime.log` | Regime changes, HMM predictions, flicker events |
+
+Every log entry is a single-line JSON object with timestamp, level, module, and a `details` dict. Console output uses Rich for human-readable formatting with color-coded severity.
+
+**Rate-limited alerts.** `AlertManager` enforces a minimum of `alert_rate_limit_minutes` (default 15) between repeated alerts of the same type. CRITICAL alerts bypass rate limiting. Alert types: REGIME_CHANGE, CIRCUIT_BREAKER, TRADING_HALTED_LOCK, LARGE_PNL_LOSS, LARGE_PNL_GAIN, DATA_FEED_DOWN, DATA_FEED_RESTORED, API_LOST, HMM_RETRAINED. Delivery channels: console (always on), email (SMTP, optional), webhook (Slack/Discord, optional).
+
+**Terminal dashboard.** `TerminalDashboard` runs in a daemon thread during live sessions, refreshing a Rich table every `dashboard_refresh_seconds` (default 5) seconds. Displays: regime, confidence, circuit breaker status, equity, daily P&L, weekly P&L, open positions, and recent trades.
+
+**Streamlit web dashboard.** `streamlit_app.py` reads `state_snapshot.json` and renders a web UI at `http://localhost:8501`. Auto-refreshes every 5 seconds. Makes no API calls — safe to run anywhere with access to the snapshot file.
+
+---
+
+## Data Flow: Live Trading Cycle
+
+Each iteration is triggered by a WebSocket bar event for the primary symbol. All other symbols' bars are buffered but do not trigger a full cycle.
+
+1. WebSocket delivers a new bar for the primary symbol (`_on_bar` callback)
+2. Fetch the last 1500 bars via REST (`get_latest_bars`) — strict upper bound prevents future data
+3. Compute all 14 features via `FeatureEngineer.compute_features()`
+4. Run the forward algorithm via `HMMEngine.predict_regime()` — returns `RegimeState`
+5. `StrategyOrchestrator.compute_allocation()` maps regime to target weights
+6. For each symbol with weight drift > `rebalance_threshold`: build a `TradeSignal`, run all 15 risk checks, submit approved orders via `OrderExecutor`
+7. Update trailing stops via `_update_trailing_stops()` — tighten-only, ATR multiplier varies by regime vol tier
+8. Compute daily/weekly/peak drawdown figures and call `CircuitBreaker.evaluate()`; if newly halted, close all positions
+9. If today is `retrain_day` and not already retrained today: start background retrain thread
+10. Write atomic snapshot to `state_snapshot.json` (write-to-.tmp then rename)
+11. Push updated state to `TerminalDashboard`
+
+---
+
+## State Persistence
+
+| File | Written by | Read by | Purpose |
+|------|-----------|---------|---------|
+| `state_snapshot.json` | Orchestrator every bar | Streamlit, `--mode status`, `--mode dashboard` | 13-field bot state snapshot |
+| `models/hmm_model.pkl` | `HMMEngine.save()` | `HMMEngine.load()` at startup | Trained HMM model |
+| `logs/*.log` | TradeLogger | Operator / debugging | Rotating JSON event logs |
+| `trading_halted.lock` | CircuitBreaker on HALTED_PEAK | Orchestrator startup, RiskManager step 1 | Manual intervention marker |
+| `regime_trader.pid` | main.py on live startup | main.py startup check | Duplicate session prevention |
+
+**Snapshot fields (13 total):** `current_regime`, `regime_confidence`, `hmm_model_path`, `last_bar_time`, `session_start_equity`, `peak_equity`, `circuit_breaker_status`, `trades_today`, `weekly_pnl`, `weekly_pnl_pct`, `positions_at_close`, `session_id`, `snapshot_time`.
+
+**Atomic write pattern:**
+```python
+tmp_path = snap_path.with_suffix(".tmp")
+json.dump(snapshot, tmp_path.open("w"))
+tmp_path.replace(snap_path)   # atomic on POSIX
+```
+
+---
+
+## No-Look-Ahead Guarantees
+
+**Rolling z-score.** All 14 features are standardized with `pandas.Series.rolling(window, min_periods=window)`. The `min_periods=window` argument means partial windows produce NaN rather than a distorted value. The rolling operation only touches bars up to and including time t. Computing on 450 bars vs. 500 bars produces identical values for the shared prefix — verified in `tests/test_look_ahead.py`.
+
+**Forward algorithm.** `predict_regime_filtered()` computes `P(state_t | obs_1 ... obs_t)` via the forward recursion. It never calls `model.predict()` (Viterbi), which would revise past state assignments using future observations. The backtest uses `batch_predict()`, which wraps the same forward algorithm and explicitly documents that it does not mutate instance state.
+
+**1-bar fill delay.** In `WalkForwardBacktester._run_fold()`, signals generated at bar N are filled at bar N+1 open price. This models real-world execution latency and ensures the fill price cannot be the bar-N close (which would require knowing the close before trading it).
+
+**No OOS scaler.** The backtester uses only the rolling z-score normalization, which is computed on the entire available history up to each fold boundary. No separate `StandardScaler` is fitted on OOS data. The `fit_scaler()` / `normalize()` methods on `FeatureEngineer` are available for cross-asset inference pipelines but are not used in the backtester.
+
+---
+
+## Configuration Reference
+
+All values below are defaults from `config/settings.yaml`. Override by editing the file before starting the bot.
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `broker.paper_trading` | `true` | `false` enables live order submission — change with extreme caution |
+| `broker.symbols` | SPY, QQQ, AAPL... (10) | Trading universe; first symbol drives bar events |
+| `broker.limit_order_offset_pct` | `0.001` | Limit price = mid ± 0.1%; wider offset fills faster but at worse price |
+| `broker.order_timeout_seconds` | `30` | Unfilled limits are cancelled after this; market retry if `retry_as_market: true` |
+| `broker.default_rr_ratio` | `2.0` | Take-profit placed at 2R from entry; higher ratio improves expectancy at cost of fill rate |
+| `hmm.n_candidates` | `[3,4,5,6,7]` | Regime counts evaluated via BIC; wider range = longer training time |
+| `hmm.n_init` | `10` | Random restarts per candidate; more = more stable but slower |
+| `hmm.stability_bars` | `3` | Bars before regime confirmation; higher reduces false transitions but increases lag |
+| `hmm.flicker_window` | `20` | Lookback bars for flicker rate calculation |
+| `hmm.flicker_threshold` | `4` | Max transitions in flicker_window; exceeded → uncertainty mode forced |
+| `hmm.min_confidence` | `0.55` | Posterior probability threshold to act; higher = more conservative |
+| `strategy.rebalance_threshold` | `0.10` | Min weight drift (10 pp) before rebalancing; lower = more churn |
+| `risk.max_risk_per_trade` | `0.01` | 1% of equity risked per trade; drives position sizing |
+| `risk.max_exposure` | `0.80` | 80% max deployment; 20% kept as buffer |
+| `risk.max_leverage` | `1.25` | Hard ceiling; 1.25× only allowed in low-vol regime with high confidence |
+| `risk.max_concurrent` | `5` | Max open positions; prevents over-diversification diluting returns |
+| `risk.daily_dd_reduce` | `0.02` | 2% daily loss → halve position sizes |
+| `risk.daily_dd_halt` | `0.03` | 3% daily loss → halt new trades until next day |
+| `risk.weekly_dd_halt` | `0.07` | 7% weekly loss → halt new trades until Monday |
+| `risk.max_dd_from_peak` | `0.10` | 10% from equity peak → HALTED_PEAK + lock file |
+| `risk.correlation_reject_threshold` | `0.85` | New symbol corr > 85% vs existing positions → reject |
+| `backtest.slippage_pct` | `0.0005` | 0.05% per-trade slippage assumption |
+| `backtest.initial_capital` | `100000` | Starting USD capital for backtest simulation |
+| `backtest.train_window` | `252` | IS training window in bars (1 trading year) |
+| `backtest.test_window` | `126` | OOS evaluation window per fold (half year) |
+| `monitoring.log_max_bytes` | `10485760` | 10 MB per log file before rotation |
+| `monitoring.log_backup_count` | `30` | Rotated files retained (30 days at 1 file/day) |
+| `monitoring.alert_rate_limit_minutes` | `15` | Minimum gap between identical alert types |
+| `system.model_max_age_days` | `7` | Retrain HMM if model file is older than 7 days |
+| `system.retrain_day` | `Monday` | Day of week to check for background retrain |
+| `system.bar_timeframe` | `5Min` | Live loop bar size; `1Day` for daily strategies |
+| `system.max_bars_without_data` | `3` | Consecutive missed bars before signals are suppressed |

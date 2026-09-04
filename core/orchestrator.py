@@ -1,0 +1,1722 @@
+"""
+orchestrator.py
+Central coordinator for the HMM-based trading bot.
+
+Owns the live trading loop, startup/shutdown sequence, state persistence,
+and all CLI mode implementations.  main.py stays thin and delegates here.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import pickle
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+from rich.console import Console
+from rich.table import Table
+
+from core.regime_strategies import _compute_atr, Direction
+
+logger = logging.getLogger(__name__)
+
+
+class Orchestrator:
+    """
+    Wires every subsystem together and drives the live trading loop.
+
+    Construction is cheap — no network calls.  Call the appropriate run_*
+    method or _startup() to initialise subsystems.
+    """
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+
+    def __init__(self, config: dict, logger_instance=None, session_id: str = "") -> None:
+        """
+        Store config and session metadata.  No broker connections here.
+
+        Args:
+            config:          Full settings dict (loaded from settings.yaml).
+            logger_instance: Optional TradeLogger; stdlib logger used if None.
+            session_id:      Unique identifier for this session (used in snapshots).
+        """
+        self.config = config
+        self._trade_logger = logger_instance
+        self.session_id = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        # Config shortcuts
+        sc = config.get("system", {})
+        bc = config.get("broker", {})
+        self._dry_run: bool = bool(sc.get("dry_run", False))
+        self._symbols: list[str] = bc.get("symbols", ["SPY"])
+        self._crypto_symbols: list[str] = bc.get("crypto_symbols", [])
+        self._crypto_allocation_scale: float = float(bc.get("crypto_allocation_scale", 0.5))
+        self._primary: str = self._symbols[0] if self._symbols else "SPY"
+        self._bar_timeframe: str = sc.get("bar_timeframe", "1Day")
+        self._snapshot_path: str = sc.get("state_snapshot_path", "state_snapshot.json")
+        self._model_path: str = sc.get("model_save_path", "models/hmm_model.pkl")
+        self._model_max_age_days: int = int(sc.get("model_max_age_days", 7))
+        self._retrain_day: str = sc.get("retrain_day", "Monday")
+        self._max_missed_bars: int = int(sc.get("max_bars_without_data", 3))
+
+        # Runtime state
+        self._shutdown_requested: bool = False
+        self._components_initialized: bool = False
+        self._last_bar_time: Optional[pd.Timestamp] = None
+        self._missed_bars: int = 0
+        self._current_regime_label: str = ""
+        self._current_regime_confidence: float = 0.0
+        self._session_start_equity: float = 0.0
+        self._session_start_time: datetime = datetime.now()
+        self._trades_this_session: int = 0
+        self._cb_events_this_session: int = 0
+        self._regime_distribution: dict[str, int] = {}
+        self._last_retrain_date: Optional[datetime.date] = None  # type: ignore[valid-type]
+
+        # Thread lock for HMM model swap during background retrain
+        self._hmm_lock = threading.Lock()
+
+        # Subsystem handles (set by _startup)
+        self.client = None
+        self.market_data = None
+        self.feature_engineer = None
+        self.hmm: Optional[object] = None  # HMMEngine
+        self.strategy = None
+        self.risk_manager = None
+        self.circuit_breaker = None
+        self.order_executor = None
+        self.tracker = None
+        self.alert_manager = None
+        self.dashboard = None
+
+    # ------------------------------------------------------------------
+    # Startup
+    # ------------------------------------------------------------------
+
+    def _startup(self) -> None:
+        """
+        Initialise every subsystem in dependency order.
+
+        Raises RuntimeError if the lock file is present or a health check fails.
+        """
+        from core.alpaca_client import AlpacaClient
+        from core.market_data import MarketData
+        from core.feature_engineering import FeatureEngineer
+        from core.hmm_engine import HMMEngine
+        from core.regime_strategies import RegimeStrategy
+        from core.risk_manager import RiskManager, CircuitBreaker
+        from core.order_executor import OrderExecutor
+        from core.position_tracker import PositionTracker
+        from core.alerts import AlertManager
+        from core.dashboard import TerminalDashboard
+
+        logger.warning(
+            "Orchestrator._startup | session=%s dry_run=%s symbols=%s",
+            self.session_id, self._dry_run, self._symbols,
+        )
+
+        # 1. Broker client — raises on health check failure
+        self.client = AlpacaClient(self.config, self._trade_logger)
+
+        # 2. Lock-file check — refuse to start if a halt is pending
+        lock_path = Path("trading_halted.lock")
+        if lock_path.exists():
+            raise RuntimeError(
+                "trading_halted.lock exists — delete it manually to resume trading."
+            )
+
+        # 3. Market hours
+        if not self._dry_run:
+            self._check_market_hours()
+
+        # 4. Remaining subsystems (order matters — circuit_breaker first)
+        self.circuit_breaker = CircuitBreaker(self.config)
+
+        self.market_data = MarketData(
+            self.client,
+            config=self.config,
+            logger=self._trade_logger,
+        )
+        self.feature_engineer = FeatureEngineer(self.config)
+
+        self.risk_manager = RiskManager(
+            self.config,
+            market_data=self.market_data,
+            logger=self._trade_logger,
+        )
+        # Share the same CircuitBreaker instance
+        self.risk_manager.circuit_breaker = self.circuit_breaker
+
+        self.strategy = RegimeStrategy(self.config, self._symbols)
+
+        self.tracker = PositionTracker(
+            self.client,
+            circuit_breaker=self.circuit_breaker,
+            config=self.config,
+            logger=self._trade_logger,
+        )
+
+        self.order_executor = OrderExecutor(
+            self.client,
+            self.risk_manager,
+            config=self.config,
+            logger=self._trade_logger,
+        )
+
+        self.alert_manager = AlertManager(self.config)
+        self.dashboard = TerminalDashboard(self.config)
+
+        # 5. Load or train HMM
+        self.hmm = self._load_or_train_hmm()
+
+        # 6. Wire strategy to current HMM regime map
+        self.strategy.initialize(self.hmm.regime_info)
+
+        # 7. Position tracker startup + reconcile
+        self.tracker.start()
+        self.tracker.sync()
+        self.tracker.reconcile()
+
+        # 8. Restore last session snapshot (populates live counters)
+        self._restore_snapshot()
+
+        # 9. Record starting equity for session summary
+        self._session_start_equity = self.tracker.get_portfolio_value()
+        self._session_start_time = datetime.now()
+
+        self._components_initialized = True
+        logger.warning(
+            "System online | session=%s equity=%.2f",
+            self.session_id, self._session_start_equity,
+        )
+
+    # ------------------------------------------------------------------
+    # Market-hours gate
+    # ------------------------------------------------------------------
+
+    def _check_market_hours(self) -> None:
+        """
+        Block until the market opens, polling every 60 seconds.
+        Exits immediately if _shutdown_requested becomes True.
+        """
+        while not self._shutdown_requested:
+            try:
+                clock = self.client.get_clock()
+            except Exception as exc:
+                logger.warning("_check_market_hours: clock fetch failed: %s", exc)
+                time.sleep(60)
+                continue
+
+            if clock["is_open"]:
+                logger.info("Market is open — continuing startup.")
+                return
+
+            next_open = clock.get("next_open")
+            if next_open is not None:
+                try:
+                    if hasattr(next_open, "timestamp"):
+                        secs = (next_open - datetime.now(next_open.tzinfo)).total_seconds()
+                    else:
+                        secs = (next_open - datetime.now()).total_seconds()
+                    mins = max(int(secs / 60), 0)
+                    logger.info(
+                        "Market is closed. Next open in ~%d min (%s). Waiting…",
+                        mins, next_open,
+                    )
+                except Exception:
+                    logger.info("Market is closed. Waiting for open…")
+            else:
+                logger.info("Market is closed. Waiting…")
+
+            time.sleep(60)
+
+    # ------------------------------------------------------------------
+    # HMM persistence
+    # ------------------------------------------------------------------
+
+    def _load_or_train_hmm(self):
+        """
+        Return a fitted HMMEngine.
+
+        Logic:
+          - Model file missing → train from scratch.
+          - Model file older than model_max_age_days → retrain.
+          - Otherwise → load cached model.
+        """
+        from core.hmm_engine import HMMEngine
+
+        model_file = Path(self._model_path)
+        if model_file.exists():
+            mtime = datetime.fromtimestamp(model_file.stat().st_mtime)
+            age_days = (datetime.now() - mtime).days
+            if age_days <= self._model_max_age_days:
+                logger.info(
+                    "Loading cached HMM model from %s (age=%d days).",
+                    self._model_path, age_days,
+                )
+                hmm = HMMEngine(self.config.get("hmm", {}))
+                try:
+                    hmm.load(self._model_path)
+                    return hmm
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to load HMM from %s: %s — retraining.",
+                        self._model_path, exc,
+                    )
+            else:
+                logger.info(
+                    "HMM model is stale (%d days old, max=%d). Retraining.",
+                    age_days, self._model_max_age_days,
+                )
+        else:
+            logger.info("No HMM model file found at %s. Training from scratch.", self._model_path)
+
+        return self._train_hmm()
+
+    def _train_hmm(self):
+        """
+        Fetch historical data, train a new HMMEngine, persist to disk, and return it.
+        """
+        from core.hmm_engine import HMMEngine
+
+        logger.warning("Training HMM from scratch…")
+        bars = self.market_data.get_latest_bars(self._primary, 2000)
+        features = self.feature_engineer.compute_features(bars)
+
+        hmm = HMMEngine(self.config.get("hmm", {}))
+        hmm.fit(features)
+
+        # Ensure output directory exists
+        model_file = Path(self._model_path)
+        model_file.parent.mkdir(parents=True, exist_ok=True)
+        hmm.save(self._model_path)
+
+        logger.warning(
+            "HMM trained and saved | n_regimes=%d BIC=%.2f path=%s",
+            hmm.n_regimes, hmm.bic, self._model_path,
+        )
+        return hmm
+
+    # ------------------------------------------------------------------
+    # Snapshot persistence
+    # ------------------------------------------------------------------
+
+    def _restore_snapshot(self) -> None:
+        """
+        Restore state from the last saved snapshot JSON.
+
+        On a new calendar day only non-daily fields are restored (daily
+        counters and circuit-breaker state are intentionally reset).
+        """
+        snap_file = Path(self._snapshot_path)
+        if not snap_file.exists():
+            logger.info("No snapshot file found at %s — starting fresh.", self._snapshot_path)
+            return
+
+        try:
+            with snap_file.open("r", encoding="utf-8") as fh:
+                snap: dict = json.load(fh)
+        except Exception as exc:
+            logger.warning("Failed to load snapshot from %s: %s", self._snapshot_path, exc)
+            return
+
+        # Determine if this is the same calendar day
+        snap_time_str = snap.get("snapshot_time", "")
+        same_day = False
+        if snap_time_str:
+            try:
+                snap_dt = datetime.fromisoformat(snap_time_str)
+                same_day = snap_dt.date() == datetime.now().date()
+            except ValueError:
+                pass
+
+        # Always restore regime state
+        self._current_regime_label = snap.get("current_regime", "")
+        self._current_regime_confidence = float(snap.get("regime_confidence", 0.0))
+
+        lbt = snap.get("last_bar_time", "")
+        if lbt:
+            try:
+                self._last_bar_time = pd.Timestamp(lbt)
+            except Exception:
+                pass
+
+        if same_day:
+            # Restore daily counters only if we're resuming the same day
+            trades_today = int(snap.get("trades_today", 0))
+            self._trades_this_session = trades_today
+
+        # Restore weekly start equity if the snapshot is from the same ISO week,
+        # so weekly P&L accumulates correctly across session restarts.
+        snap_weekly_start = float(snap.get("weekly_start_equity", 0.0))
+        if snap_weekly_start > 0 and self.tracker is not None:
+            try:
+                snap_dt = datetime.fromisoformat(snap_time_str) if snap_time_str else None
+                same_week = (
+                    snap_dt is not None
+                    and snap_dt.isocalendar()[:2] == datetime.now().isocalendar()[:2]
+                )
+                if same_week:
+                    self.tracker.set_weekly_start_equity(snap_weekly_start)
+                    logger.info(
+                        "Weekly start equity restored: $%.2f", snap_weekly_start
+                    )
+            except Exception:
+                pass
+
+        logger.info(
+            "Snapshot restored | same_day=%s regime=%s confidence=%.2f",
+            same_day, self._current_regime_label, self._current_regime_confidence,
+        )
+
+    def _save_snapshot(self) -> None:
+        """
+        Atomically write the current state to the snapshot file.
+        Uses write-then-rename to prevent partial reads.
+        """
+        try:
+            positions_at_close: dict = {}
+            if self.tracker is not None:
+                for pos in self.tracker.get_all_positions():
+                    positions_at_close[pos.symbol] = {
+                        "qty": pos.qty,
+                        "entry_price": pos.entry_price,
+                        "stop_loss": pos.stop_loss,
+                    }
+
+            peak_equity = (
+                self.tracker.get_peak_equity()
+                if self.tracker is not None
+                else 0.0
+            )
+            weekly_pnl = 0.0
+            weekly_pnl_pct = 0.0
+            weekly_start_equity = 0.0
+            if self.tracker is not None:
+                snap_obj = self.tracker.get_snapshot()
+                weekly_pnl = snap_obj.weekly_pnl if hasattr(snap_obj, "weekly_pnl") else 0.0
+                weekly_pnl_pct = snap_obj.weekly_pnl_pct if hasattr(snap_obj, "weekly_pnl_pct") else 0.0
+                weekly_start_equity = getattr(snap_obj, "weekly_start_equity", 0.0)
+
+            cb_status = "clear"
+            if self.circuit_breaker is not None:
+                cb_status = self.circuit_breaker.status.value
+
+            current_equity = (
+                self.tracker.get_portfolio_value()
+                if self.tracker is not None
+                else 0.0
+            )
+
+            snapshot: dict = {
+                "current_regime": self._current_regime_label,
+                "regime_confidence": self._current_regime_confidence,
+                "hmm_model_path": self._model_path,
+                "last_bar_time": (
+                    self._last_bar_time.isoformat()
+                    if self._last_bar_time is not None
+                    else ""
+                ),
+                "session_start_equity": self._session_start_equity,
+                "current_equity": current_equity,
+                "peak_equity": peak_equity,
+                "circuit_breaker_status": cb_status,
+                "trades_today": self._trades_this_session,
+                "weekly_pnl": weekly_pnl,
+                "weekly_pnl_pct": weekly_pnl_pct,
+                "weekly_start_equity": weekly_start_equity,
+                "positions_at_close": positions_at_close,
+                "session_id": self.session_id,
+                "snapshot_time": datetime.now().isoformat(),
+            }
+
+            snap_path = Path(self._snapshot_path)
+            tmp_path = snap_path.with_suffix(".tmp")
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh, indent=2, default=str)
+            tmp_path.replace(snap_path)
+
+        except Exception as exc:
+            logger.error("_save_snapshot failed: %s", exc, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Live trading loop
+    # ------------------------------------------------------------------
+
+    def run_live(self, dry_run: bool = False, show_dashboard: bool = True) -> None:
+        """
+        Full live trading loop driven by real-time bar subscriptions.
+
+        Blocks until _shutdown_requested or KeyboardInterrupt.
+
+        Args:
+            dry_run:         Skip all order submission.
+            show_dashboard:  Launch TerminalDashboard in a daemon thread.
+        """
+        self._dry_run = dry_run
+
+        try:
+            self._startup()
+        except RuntimeError as exc:
+            logger.critical("Startup failed: %s", exc)
+            raise
+
+        # Dashboard in background daemon thread
+        if show_dashboard and self.dashboard is not None:
+            dash_thread = threading.Thread(
+                target=self.dashboard.start,
+                name="dashboard",
+                daemon=True,
+            )
+            dash_thread.start()
+
+        # Subscribe to real-time stock bars
+        try:
+            self.market_data.subscribe_bars(
+                self._symbols,
+                self._bar_timeframe,
+                self._on_bar,
+            )
+            logger.warning(
+                "Subscribed to bars for %d symbols on %s timeframe.",
+                len(self._symbols), self._bar_timeframe,
+            )
+        except Exception as exc:
+            logger.critical("Failed to subscribe to bars: %s", exc)
+            self.shutdown()
+            return
+
+        # Subscribe to crypto bars (24/7, separate stream)
+        if self._crypto_symbols:
+            try:
+                self.market_data.subscribe_crypto_bars(
+                    self._crypto_symbols,
+                    self._on_crypto_bar,
+                )
+                logger.warning(
+                    "Subscribed to crypto bars for %s.", self._crypto_symbols,
+                )
+            except Exception as exc:
+                logger.warning("Failed to subscribe to crypto bars: %s — continuing without crypto.", exc)
+
+        # Main sleep loop — _on_bar fires from the WebSocket thread
+        try:
+            while not self._shutdown_requested:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            logger.warning("KeyboardInterrupt received — shutting down.")
+        finally:
+            self.shutdown()
+
+    # ------------------------------------------------------------------
+    # Bar handler (WebSocket callback)
+    # ------------------------------------------------------------------
+
+    def _on_bar(self, symbol: str, bar_series: pd.Series) -> None:
+        """
+        Process a new bar for *symbol*.  Called from the WebSocket thread.
+
+        Steps:
+          1. Update timing counters.
+          2. Compute features on recent history (no future data).
+          3. Predict regime.
+          4. Update position tracker.
+          5. Compute allocation; rebalance if needed.
+          6. Update trailing stops.
+          7. Evaluate circuit breaker; close positions if newly halted.
+          8. Check weekly retrain schedule.
+          9. Save snapshot.
+        """
+        # Only act on bars for the primary symbol to avoid redundant full-cycle calls
+        if symbol != self._primary:
+            return
+
+        try:
+            # 1. Timing
+            self._last_bar_time = pd.Timestamp.now()
+            self._missed_bars = 0
+
+            # 2. Fetch recent bars and compute features (strict no-lookahead: n=1500)
+            bars = self.market_data.get_latest_bars(self._primary, 1500, self._bar_timeframe)
+            features = self.feature_engineer.compute_features(bars)
+
+            # 3. Predict regime (thread-safe read of self.hmm)
+            with self._hmm_lock:
+                hmm = self.hmm
+
+            try:
+                regime = hmm.predict_regime(features)
+            except Exception as exc:
+                logger.warning("predict_regime failed: %s — holding last regime.", exc)
+                return
+
+            old_label = self._current_regime_label
+            self._current_regime_label = regime.label
+            self._current_regime_confidence = regime.probability
+
+            # Track regime distribution for session summary
+            self._regime_distribution[regime.label] = (
+                self._regime_distribution.get(regime.label, 0) + 1
+            )
+
+            # Fire alert and log on confirmed regime change
+            if old_label and old_label != regime.label and regime.is_confirmed:
+                try:
+                    self.alert_manager.regime_changed(old_label, regime.label, regime.probability)
+                except Exception:
+                    pass
+                if self._trade_logger is not None:
+                    try:
+                        self._trade_logger.log_regime_change(old_label, regime.label, regime.probability)
+                    except Exception:
+                        pass
+
+            # 4. Update position tracker with current regime
+            self.tracker.update_current_regime(regime.label)
+
+            # 5. Compute allocation target
+            current_weights = self.tracker.get_weights()
+            try:
+                allocation = self.strategy.compute_allocation(regime, current_weights, 0.0)
+            except Exception as exc:
+                logger.warning("compute_allocation failed: %s", exc)
+                return
+
+            # Rebalance if weights have drifted enough
+            if self.strategy.should_rebalance(current_weights, allocation.symbol_weights):
+                portfolio_value = self.tracker.get_portfolio_value()
+                portfolio_state = self._build_portfolio_state()
+
+                for sym, target_w in allocation.symbol_weights.items():
+                    current_w = current_weights.get(sym, 0.0)
+                    # Determine direction of change
+                    if target_w > current_w:
+                        side = "buy"
+                    elif target_w < current_w * 0.9:
+                        side = "sell"
+                    else:
+                        continue
+
+                    # Build a Signal-like structure via TradeSignal
+                    try:
+                        sym_bars = self.market_data.get_latest_bars(sym, 60, self._bar_timeframe)
+                        entry_price = float(sym_bars["close"].iloc[-1])
+                        atr = _compute_atr(sym_bars, window=14)
+                        stop_loss = entry_price - 2.0 * atr
+                    except Exception:
+                        entry_price = 1.0
+                        atr = 0.01
+                        stop_loss = entry_price * 0.95
+
+                    from core.regime_strategies import Signal
+                    sig = Signal(
+                        symbol=sym,
+                        direction=Direction.LONG if side == "buy" else Direction.FLAT,
+                        confidence=regime.probability,
+                        entry_price=entry_price,
+                        stop_loss=stop_loss,
+                        take_profit=None,
+                        position_size_pct=target_w,
+                        leverage=allocation.leverage,
+                        regime_id=regime.state_id,
+                        regime_name=regime.label,
+                        regime_probability=regime.probability,
+                        timestamp=regime.timestamp,
+                        reasoning=f"rebalance: {current_w:.3f} → {target_w:.3f}",
+                        strategy_name="Orchestrator",
+                    )
+
+                    trade_signal = self._signal_to_trade_signal(sig)
+                    risk_decision = self.risk_manager.validate_signal(trade_signal, portfolio_state)
+
+                    if risk_decision.approved:
+                        if not self._dry_run:
+                            try:
+                                self.order_executor.submit_order(trade_signal, risk_decision)
+                                self.risk_manager.increment_trade_count()
+                                self._trades_this_session += 1
+                                logger.info(
+                                    "Order submitted: %s %s weight=%.3f",
+                                    sym, side, target_w,
+                                )
+                            except Exception as exc:
+                                logger.error("submit_order failed for %s: %s", sym, exc)
+                        else:
+                            logger.info(
+                                "[DRY RUN] Would submit: %s %s weight=%.3f",
+                                sym, side, target_w,
+                            )
+                    else:
+                        logger.info(
+                            "Signal rejected for %s: %s",
+                            sym, risk_decision.reason.value,
+                        )
+
+            # 6. Update trailing stops
+            self._update_trailing_stops(regime)
+
+            # 7. Circuit breaker evaluation
+            try:
+                equity = self.tracker.get_portfolio_value()
+                snap_obj = self.tracker.get_snapshot()
+                daily_start = snap_obj.get("daily_start", 0.0) if isinstance(snap_obj, dict) else 0.0
+
+                # Use tracker internals via get_snapshot dict
+                tracker_snap = self.tracker.snapshot()
+                daily_pnl = tracker_snap.get("daily_pnl", 0.0)
+                peak = self.tracker.get_peak_equity()
+
+                if peak > 0 and equity > 0:
+                    daily_start_eq = equity - daily_pnl
+                    daily_dd = daily_pnl / max(daily_start_eq, 1e-10)
+
+                    # Approximate weekly figures from tracker snapshot
+                    portfolio_snap = self.tracker.get_snapshot()
+                    weekly_pnl_val = (
+                        portfolio_snap.weekly_pnl
+                        if hasattr(portfolio_snap, "weekly_pnl")
+                        else 0.0
+                    )
+                    weekly_start_eq = equity - weekly_pnl_val
+                    weekly_dd = weekly_pnl_val / max(weekly_start_eq, 1e-10)
+                    peak_dd = (equity - peak) / max(peak, 1e-10)
+
+                    prev_halted = self.circuit_breaker.is_halted()
+                    self.circuit_breaker.evaluate(daily_dd, weekly_dd, peak_dd, regime.label)
+
+                    if self.circuit_breaker.is_halted() and not prev_halted:
+                        self._cb_events_this_session += 1
+                        logger.critical(
+                            "Circuit breaker triggered: %s | daily=%.2f%% peak=%.2f%%",
+                            self.circuit_breaker.status.value,
+                            daily_dd * 100, peak_dd * 100,
+                        )
+                        try:
+                            self.alert_manager.circuit_breaker_triggered(
+                                reason=self.circuit_breaker.status.value,
+                                drawdown=peak_dd,
+                            )
+                        except Exception:
+                            pass
+
+                        if not self._dry_run:
+                            try:
+                                self.order_executor.close_all_positions(
+                                    reason="circuit_breaker"
+                                )
+                            except Exception as exc:
+                                logger.error("close_all_positions failed: %s", exc)
+            except Exception as exc:
+                logger.warning("Circuit breaker evaluation error: %s", exc)
+
+            # 8. Weekly retrain check
+            self._check_weekly_retrain()
+
+            # 9. Update logger context so equity/regime appear in every log line
+            if self._trade_logger is not None and self.tracker is not None:
+                try:
+                    positions = self.tracker.get_all_positions()
+                    equity = self.tracker.get_portfolio_value()
+                    snap_obj = self.tracker.snapshot()
+                    daily_pnl = snap_obj.get("daily_pnl", 0.0) if isinstance(snap_obj, dict) else 0.0
+                    self._trade_logger.set_context(
+                        regime=regime.label,
+                        regime_probability=regime.probability,
+                        equity=equity,
+                        position_count=len(positions),
+                        daily_pnl=daily_pnl,
+                    )
+                except Exception:
+                    pass
+
+            # 10. Persist snapshot
+            self._save_snapshot()
+
+            # Update dashboard if running
+            if self.dashboard is not None:
+                try:
+                    self.dashboard.update({
+                        "snapshot": self.tracker.snapshot(),
+                        "regime": regime.label,
+                        "regime_confidence": regime.probability,
+                    })
+                except Exception:
+                    pass
+
+        except Exception as exc:
+            logger.error("_on_bar unhandled error: %s", exc, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Crypto bar handler
+    # ------------------------------------------------------------------
+
+    def _on_crypto_bar(self, symbol: str, bar: dict) -> None:
+        """
+        Process a new 1-minute crypto bar. Uses the last known stock-market
+        regime to decide target allocation, then rebalances the crypto position
+        if drift exceeds the threshold.
+
+        Called from the CryptoDataStream thread; must be thread-safe.
+        """
+        try:
+            # All subsystems are None until _startup() completes; guard defensively.
+            if (self.circuit_breaker is None or self.tracker is None
+                    or self.strategy is None or self.market_data is None
+                    or self.risk_manager is None or self.order_executor is None):
+                return
+
+            if self.circuit_breaker.is_halted():
+                return
+
+            if not self._crypto_symbols:
+                return
+
+            # Use last known regime, or skip if none yet
+            regime_label = self._current_regime_label
+            regime_confidence = self._current_regime_confidence
+            if not regime_label:
+                return
+
+            portfolio_value = self.tracker.get_portfolio_value()
+            if portfolio_value <= 0:
+                return
+
+            # Compute target crypto weight per symbol:
+            #   stock_total_alloc × crypto_allocation_scale / n_crypto_symbols
+            current_weights = self.tracker.get_weights()
+            try:
+                import numpy as np
+                from core.hmm_engine import RegimeState
+                dummy_regime = RegimeState(
+                    label=regime_label,
+                    state_id=0,
+                    probability=regime_confidence,
+                    state_probabilities=np.array([regime_confidence]),
+                    timestamp=pd.Timestamp.now(),
+                    is_confirmed=True,
+                    consecutive_bars=3,
+                )
+                alloc = self.strategy.compute_allocation(dummy_regime, current_weights, 0.0)
+                stock_total_alloc = sum(alloc.symbol_weights.values())
+            except Exception:
+                stock_total_alloc = 0.40  # conservative default
+
+            rebalance_threshold: float = (
+                self.config.get("strategy", {}).get("rebalance_threshold", 0.03)
+            )
+
+            n_crypto = len(self._crypto_symbols)
+            per_crypto_weight = (stock_total_alloc * self._crypto_allocation_scale) / max(n_crypto, 1)
+
+            # Only rebalance the symbol that triggered this bar
+            current_w = current_weights.get(symbol, 0.0)
+            target_w = per_crypto_weight
+
+            needs_rebalance = (
+                (target_w > 0.0 and current_w == 0.0)
+                or abs(target_w - current_w) > rebalance_threshold
+            )
+
+            if not needs_rebalance:
+                return
+
+            side = "buy" if target_w > current_w else "sell"
+
+            try:
+                sym_bars = self.market_data.get_latest_bars(symbol, 60, "1Day")
+                entry_price = float(sym_bars["close"].iloc[-1]) if not sym_bars.empty else float(bar.get("close", 1.0))
+                atr = _compute_atr(sym_bars, window=14) if not sym_bars.empty else entry_price * 0.02
+                stop_loss = entry_price - 2.0 * atr
+            except Exception:
+                entry_price = float(bar.get("close", 1.0))
+                atr = entry_price * 0.02
+                stop_loss = entry_price * 0.95
+
+            from core.regime_strategies import Signal
+            sig = Signal(
+                symbol=symbol,
+                direction=Direction.LONG if side == "buy" else Direction.FLAT,
+                confidence=regime_confidence,
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                take_profit=None,
+                position_size_pct=target_w,
+                leverage=1.0,
+                regime_id=0,
+                regime_name=regime_label,
+                regime_probability=regime_confidence,
+                timestamp=pd.Timestamp.now(),
+                reasoning=f"crypto rebalance: {current_w:.3f} → {target_w:.3f}",
+                strategy_name="Orchestrator",
+            )
+
+            trade_signal = self._signal_to_trade_signal(sig)
+            portfolio_state = self._build_portfolio_state()
+            risk_decision = self.risk_manager.validate_signal(trade_signal, portfolio_state)
+
+            if risk_decision.approved:
+                if not self._dry_run:
+                    try:
+                        self.order_executor.submit_order(trade_signal, risk_decision)
+                        self.risk_manager.increment_trade_count()
+                        self._trades_this_session += 1
+                        logger.info("Crypto order submitted: %s %s weight=%.3f", symbol, side, target_w)
+                    except Exception as exc:
+                        logger.error("Crypto submit_order failed for %s: %s", symbol, exc)
+                else:
+                    logger.info("[DRY RUN] Crypto would submit: %s %s weight=%.3f", symbol, side, target_w)
+            else:
+                logger.debug("Crypto signal rejected for %s: %s", symbol, risk_decision.reason.value)
+
+        except Exception as exc:
+            logger.error("_on_crypto_bar unhandled error for %s: %s", symbol, exc, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Signal / portfolio helpers
+    # ------------------------------------------------------------------
+
+    def _signal_to_trade_signal(self, sig):
+        """Convert a regime_strategies.Signal to a risk_manager.TradeSignal."""
+        from core.risk_manager import TradeSignal
+
+        side = "buy" if sig.direction == Direction.LONG else "sell"
+        return TradeSignal(
+            symbol=sig.symbol,
+            side=side,
+            entry_price=sig.entry_price,
+            stop_loss=sig.stop_loss,
+            proposed_weight=sig.position_size_pct,
+            sector="unknown",
+            bid=0.0,
+            ask=0.0,
+            regime_name=sig.regime_name,
+            confidence=sig.confidence,
+            leverage=sig.leverage,
+        )
+
+    def _build_portfolio_state(self):
+        """Build a PortfolioState from tracker + circuit_breaker state."""
+        from core.risk_manager import PortfolioState
+
+        positions_mv: dict[str, float] = {}
+        for pos in self.tracker.get_all_positions():
+            positions_mv[pos.symbol] = pos.qty * pos.current_price
+
+        equity = self.tracker.get_portfolio_value()
+        snap = self.tracker.snapshot()
+        buying_power = snap.get("cash", equity * 0.2)  # fallback estimate
+
+        return PortfolioState(
+            equity=equity,
+            buying_power=buying_power,
+            positions=positions_mv,
+            sector_exposure={},
+            trades_today=self._trades_this_session,
+            daily_start_equity=equity - snap.get("daily_pnl", 0.0),
+            weekly_start_equity=0.0,
+            peak_equity=self.tracker.get_peak_equity(),
+        )
+
+    # ------------------------------------------------------------------
+    # Trailing stop management
+    # ------------------------------------------------------------------
+
+    def _update_trailing_stops(self, regime) -> None:
+        """
+        Tighten trailing stops based on ATR and regime volatility category.
+
+        ATR multiplier mapping:
+          - Label contains "low"                      → 2.0×
+          - Label contains "high" / "crash" / "bear"  → 4.0×
+          - Otherwise                                  → 3.0×
+
+        Skips if:
+          - regime label contains "uncertainty"
+          - regime is not confirmed
+        """
+        label_lower = regime.label.lower()
+        if "uncertainty" in label_lower:
+            return
+        if not regime.is_confirmed:
+            return
+
+        if "low" in label_lower:
+            atr_mult = 2.0
+        elif any(word in label_lower for word in ("high", "crash", "bear")):
+            atr_mult = 4.0
+        else:
+            atr_mult = 3.0
+
+        for pos in self.tracker.get_all_positions():
+            try:
+                sym_bars = self.market_data.get_latest_bars(pos.symbol, 30, self._bar_timeframe)
+                current_price = float(sym_bars["close"].iloc[-1])
+                atr = _compute_atr(sym_bars, window=14)
+                new_stop = current_price - atr_mult * atr
+
+                # Only tighten — never widen
+                if new_stop > pos.stop_loss:
+                    old_stop = pos.stop_loss
+                    # Update in-memory position directly (works after restart)
+                    pos.stop_loss = new_stop
+                    # Also attempt to update via order executor (works if order record exists)
+                    self.order_executor.modify_stop(pos.symbol, new_stop)
+                    logger.debug(
+                        "Trailing stop tightened: %s %.4f → %.4f",
+                        pos.symbol, old_stop, new_stop,
+                    )
+            except Exception as exc:
+                logger.debug("_update_trailing_stops failed for %s: %s", pos.symbol, exc)
+
+    # ------------------------------------------------------------------
+    # Background retrain
+    # ------------------------------------------------------------------
+
+    def _check_weekly_retrain(self) -> None:
+        """
+        On the configured retrain_day, kick off a background retrain if not
+        already done today.
+        """
+        today = datetime.now().date()
+        day_name = today.strftime("%A")  # e.g. "Monday"
+
+        if day_name != self._retrain_day:
+            return
+        if self._last_retrain_date == today:
+            return
+
+        self._last_retrain_date = today
+        retrain_thread = threading.Thread(
+            target=self._retrain_background,
+            name="hmm-retrain",
+            daemon=True,
+        )
+        retrain_thread.start()
+        logger.info("Background HMM retrain thread started for %s.", today)
+
+    def _retrain_background(self) -> None:
+        """
+        Train a new HMM in a background thread.
+
+        Validates the new model's BIC is not more than 5 % worse than the
+        current model before atomically swapping self.hmm.
+        """
+        from core.hmm_engine import HMMEngine
+
+        logger.info("Background retrain started.")
+        try:
+            bars = self.market_data.get_latest_bars(self._primary, 2000)
+            features = self.feature_engineer.compute_features(bars)
+
+            new_hmm = HMMEngine(self.config.get("hmm", {}))
+            new_hmm.fit(features)
+
+            with self._hmm_lock:
+                current_bic = self.hmm.bic if self.hmm is not None else float("inf")
+
+            if new_hmm.bic <= current_bic * 1.05:
+                # Save to disk first
+                model_file = Path(self._model_path)
+                model_file.parent.mkdir(parents=True, exist_ok=True)
+                new_hmm.save(self._model_path)
+
+                with self._hmm_lock:
+                    self.hmm = new_hmm
+                # Update strategy mapping to new regime layout
+                self.strategy.initialize(new_hmm.regime_info)
+
+                logger.warning(
+                    "Background retrain complete — new BIC=%.2f (was %.2f).",
+                    new_hmm.bic, current_bic,
+                )
+            else:
+                logger.warning(
+                    "Background retrain rejected — new BIC=%.2f > 1.05 × current=%.2f.",
+                    new_hmm.bic, current_bic,
+                )
+        except Exception as exc:
+            logger.error("_retrain_background failed: %s", exc, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Shutdown
+    # ------------------------------------------------------------------
+
+    def shutdown(self) -> None:
+        """
+        Graceful teardown:
+          1. Signal main loop to stop.
+          2. Stop dashboard.
+          3. Unsubscribe market data streams.
+          4. Stop position tracker.
+          5. Cancel pending orders (do NOT close positions).
+          6. Save final snapshot.
+          7. Print session summary.
+          8. Log "System offline".
+        """
+        if self._shutdown_requested:
+            return  # prevent double-shutdown
+
+        logger.warning("Initiating shutdown for session %s.", self.session_id)
+        self._shutdown_requested = True
+
+        # 2. Dashboard
+        if self.dashboard is not None:
+            try:
+                self.dashboard.stop()
+            except Exception as exc:
+                logger.debug("dashboard.stop error: %s", exc)
+
+        # 3. Unsubscribe bars
+        if self.market_data is not None:
+            try:
+                self.market_data.unsubscribe_all()
+            except Exception as exc:
+                logger.debug("market_data.unsubscribe_all error: %s", exc)
+
+        # 4. Stop position tracker
+        if self.tracker is not None:
+            try:
+                self.tracker.stop()
+            except Exception as exc:
+                logger.debug("tracker.stop error: %s", exc)
+
+        # 5. Cancel pending orders (NOT close positions)
+        if self.order_executor is not None:
+            try:
+                cancelled = self.order_executor.cancel_all_orders()
+                logger.info("Cancelled %d pending orders on shutdown.", cancelled)
+            except Exception as exc:
+                logger.debug("cancel_all_orders error: %s", exc)
+
+        # 6. Final snapshot
+        self._save_snapshot()
+
+        # 7. Session summary
+        self._print_session_summary()
+
+        logger.warning("System offline | session=%s", self.session_id)
+
+    # ------------------------------------------------------------------
+    # Session summary
+    # ------------------------------------------------------------------
+
+    def _print_session_summary(self) -> None:
+        """Print a Rich table summarising the session to the console."""
+        console = Console()
+        duration = datetime.now() - self._session_start_time
+        hours, remainder = divmod(int(duration.total_seconds()), 3600)
+        minutes = remainder // 60
+
+        current_equity = 0.0
+        if self.tracker is not None:
+            try:
+                current_equity = self.tracker.get_portfolio_value()
+            except Exception:
+                pass
+
+        session_pnl = current_equity - self._session_start_equity
+        session_pnl_pct = (
+            session_pnl / self._session_start_equity
+            if self._session_start_equity > 0
+            else 0.0
+        )
+
+        table = Table(title=f"Session Summary — {self.session_id}", show_header=True)
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value", style="white")
+
+        table.add_row("Duration", f"{hours}h {minutes}m")
+        table.add_row("Start Equity", f"${self._session_start_equity:,.2f}")
+        table.add_row("End Equity", f"${current_equity:,.2f}")
+        table.add_row(
+            "Session P&L",
+            f"${session_pnl:+,.2f} ({session_pnl_pct:+.2%})",
+        )
+        table.add_row("Trades", str(self._trades_this_session))
+        table.add_row("CB Events", str(self._cb_events_this_session))
+        table.add_row("Final Regime", self._current_regime_label or "unknown")
+        table.add_row("Dry Run", str(self._dry_run))
+
+        if self._regime_distribution:
+            dist_str = ", ".join(
+                f"{k}:{v}" for k, v in sorted(
+                    self._regime_distribution.items(), key=lambda x: -x[1]
+                )
+            )
+            table.add_row("Regime Distribution", dist_str)
+
+        console.print(table)
+
+    # ------------------------------------------------------------------
+    # Exception handler
+    # ------------------------------------------------------------------
+
+    def _handle_unhandled_exception(self, exc: Exception, context: str = "") -> None:
+        """
+        Log a CRITICAL error, save the snapshot, shut down cleanly, and exit.
+
+        Args:
+            exc:     The unhandled exception.
+            context: Human-readable description of where the error occurred.
+        """
+        logger.critical(
+            "UNHANDLED EXCEPTION in %s: %s",
+            context, exc, exc_info=True,
+        )
+        try:
+            self._save_snapshot()
+        except Exception as snap_exc:
+            logger.error("Emergency snapshot failed: %s", snap_exc)
+        try:
+            self.shutdown()
+        except Exception:
+            pass
+        sys.exit(1)
+
+    # ------------------------------------------------------------------
+    # Backtest mode
+    # ------------------------------------------------------------------
+
+    def run_backtest(self) -> None:
+        """
+        Fetch historical data, run walk-forward backtest, print metrics,
+        and generate an HTML performance report.
+
+        Does not connect to real-time streams or submit orders.
+        """
+        from core.alpaca_client import AlpacaClient
+        from core.market_data import MarketData
+        from core.backtester import WalkForwardBacktester
+        from core.performance import PerformanceAnalyzer, PerformanceReport
+        from dataclasses import fields as dc_fields
+
+        console = Console()
+        console.print("[bold cyan]Initialising backtest mode…[/]")
+
+        self.client = AlpacaClient(self.config, self._trade_logger)
+        self.market_data = MarketData(
+            self.client, config=self.config, logger=self._trade_logger
+        )
+
+        console.print(f"Fetching data for {len(self._symbols)} symbols…")
+        data: dict[str, pd.DataFrame] = {}
+        for sym in self._symbols:
+            try:
+                bars = self.market_data.get_latest_bars(sym, 2000)
+                data[sym] = bars
+                console.print(f"  {sym}: {len(bars)} bars")
+            except Exception as exc:
+                console.print(f"  [red]{sym}: fetch failed — {exc}[/]")
+
+        if not data:
+            console.print("[red]ERROR: No market data fetched. Check credentials.[/]")
+            sys.exit(1)
+
+        available = [s for s in self._symbols if s in data]
+        console.print(f"\nRunning walk-forward backtest on {available}…")
+
+        backtester = WalkForwardBacktester(self.config)
+        result = backtester.run(data, available)
+        m = result.metrics
+
+        table = Table(title="Walk-Forward Backtest Results")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value", style="white")
+
+        table.add_row("Total Return", f"{m.get('total_return', 0):+.2%}")
+        table.add_row("CAGR", f"{m.get('cagr', 0):+.2%}")
+        table.add_row("Benchmark Return", f"{m.get('benchmark_return', 0):+.2%}")
+        table.add_row("Sharpe Ratio", f"{m.get('sharpe_ratio', 0):.3f}")
+        table.add_row("Sortino Ratio", f"{m.get('sortino_ratio', 0):.3f}")
+        table.add_row("Max Drawdown", f"{m.get('max_drawdown', 0):.2%}")
+        table.add_row("Calmar Ratio", f"{m.get('calmar_ratio', 0):.3f}")
+        table.add_row("Win Rate", f"{m.get('win_rate', 0):.1%}")
+        table.add_row("Folds", str(len(result.folds)))
+
+        console.print(table)
+
+        # Generate HTML report
+        rfr = float(self.config.get("backtest", {}).get("risk_free_rate", 0.045))
+        report_path = (
+            f"backtest_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
+        )
+        analyzer = PerformanceAnalyzer(rfr)
+        valid_fields = {f.name for f in dc_fields(PerformanceReport)}
+        report_kwargs = {k: v for k, v in m.items() if k in valid_fields}
+        rp = PerformanceReport(**report_kwargs)
+        analyzer.generate_html_report(rp, report_path)
+        console.print(f"\nHTML report written to: [green]{report_path}[/]")
+
+    # ------------------------------------------------------------------
+    # Train-only mode
+    # ------------------------------------------------------------------
+
+    def run_train_only(self) -> None:
+        """
+        Fetch data, train HMM, save model, and print a regime summary.
+
+        No live loop, no order execution.
+        """
+        from core.alpaca_client import AlpacaClient
+        from core.market_data import MarketData
+        from core.hmm_engine import HMMEngine
+
+        console = Console()
+        console.print("[bold cyan]Initialising train-only mode…[/]")
+
+        self.client = AlpacaClient(self.config, self._trade_logger)
+        self.market_data = MarketData(
+            self.client, config=self.config, logger=self._trade_logger
+        )
+        self.feature_engineer = __import__(
+            "core.feature_engineering", fromlist=["FeatureEngineer"]
+        ).FeatureEngineer(self.config)
+
+        console.print(f"Fetching {2000} bars for {self._primary}…")
+        bars = self.market_data.get_latest_bars(self._primary, 2000)
+        features = self.feature_engineer.compute_features(bars)
+        console.print(f"  {self._primary}: {len(bars)} bars → {len(features)} feature rows")
+
+        hmm = HMMEngine(self.config.get("hmm", {}))
+        console.print("Training HMM (this may take a few minutes)…")
+        hmm.fit(features)
+
+        model_file = Path(self._model_path)
+        model_file.parent.mkdir(parents=True, exist_ok=True)
+        hmm.save(self._model_path)
+
+        table = Table(title=f"HMM Regime Summary (n={hmm.n_regimes}, BIC={hmm.bic:.2f})")
+        table.add_column("State ID", style="cyan")
+        table.add_column("Label", style="white")
+        table.add_column("Exp Return", style="green")
+        table.add_column("Exp Volatility", style="yellow")
+        table.add_column("Strategy Type", style="blue")
+
+        for state_id, info in sorted(hmm.regime_info.items()):
+            table.add_row(
+                str(state_id),
+                info.regime_name,
+                f"{info.expected_return:.4f}",
+                f"{info.expected_volatility:.4f}",
+                info.recommended_strategy_type,
+            )
+
+        console.print(table)
+        console.print(f"\nModel saved to: [green]{self._model_path}[/]")
+
+    # ------------------------------------------------------------------
+    # Stress-test mode
+    # ------------------------------------------------------------------
+
+    def run_stress_test(self) -> None:
+        """
+        Run the strategy through three historical crisis periods and print
+        a combined metrics table.
+
+        Periods:
+          - 2020 COVID crash  : 2019-01-01 to 2021-12-31
+          - 2022 Rate hikes   : 2021-01-01 to 2023-12-31
+          - 2008 GFC          : 2007-01-01 to 2009-12-31
+        """
+        from core.alpaca_client import AlpacaClient
+        from core.market_data import MarketData
+        from core.backtester import WalkForwardBacktester
+        from core.stress_test import StressTester
+
+        console = Console()
+        console.print("[bold cyan]Initialising stress-test mode…[/]")
+
+        self.client = AlpacaClient(self.config, self._trade_logger)
+        self.market_data = MarketData(
+            self.client, config=self.config, logger=self._trade_logger
+        )
+
+        # Start dates extended ~18 months before the crisis event to satisfy the
+        # 451-bar feature warmup (200-bar SMA + 252-bar z-score) plus the
+        # 252-bar IS training window. GFC (2007-2009) requires premium data not
+        # available on Alpaca free tier; replaced with the 2022 bear market cycle.
+        periods = [
+            ("2020 COVID",        "2018-06-01", "2021-12-31"),
+            ("2022 Rate Hike",    "2018-06-01", "2023-12-31"),
+            ("2018-2024 Drawdowns","2018-06-01", "2024-12-31"),
+        ]
+
+        table = Table(title="Stress-Test Results Across Crisis Periods")
+        table.add_column("Period", style="cyan")
+        table.add_column("Total Return", style="white")
+        table.add_column("Max Drawdown", style="red")
+        table.add_column("Sharpe", style="white")
+        table.add_column("Benchmark", style="yellow")
+        table.add_column("Bars", style="white")
+
+        for period_name, start_str, end_str in periods:
+            console.print(f"\nFetching data for {period_name} ({start_str} to {end_str})…")
+            data: dict[str, pd.DataFrame] = {}
+            for sym in self._symbols:
+                try:
+                    df = self.market_data.get_multi_historical(
+                        [sym], "1Day",
+                        start=start_str,
+                        end=end_str,
+                    )
+                    if sym in df and not df[sym].empty:
+                        data[sym] = df[sym]
+                        console.print(f"  {sym}: {len(data[sym])} bars")
+                except Exception as exc:
+                    console.print(f"  [yellow]{sym}: {exc}[/]")
+
+            if not data:
+                console.print(f"  [red]No data for {period_name} — skipping.[/]")
+                table.add_row(period_name, "N/A", "N/A", "N/A", "N/A", "0")
+                continue
+
+            available = [s for s in self._symbols if s in data]
+            try:
+                backtester = WalkForwardBacktester(self.config)
+                result = backtester.run(data, available)
+                m = result.metrics
+                table.add_row(
+                    period_name,
+                    f"{m.get('total_return', 0):+.2%}",
+                    f"{m.get('max_drawdown', 0):.2%}",
+                    f"{m.get('sharpe_ratio', 0):.3f}",
+                    f"{m.get('benchmark_return', 0):+.2%}",
+                    str(len(result.equity_curve)),
+                )
+            except Exception as exc:
+                console.print(f"  [red]Backtest failed for {period_name}: {exc}[/]")
+                table.add_row(period_name, "ERROR", "ERROR", "ERROR", "ERROR", "0")
+
+        console.print(table)
+
+    # ------------------------------------------------------------------
+    # Compare mode
+    # ------------------------------------------------------------------
+
+    def run_compare(self) -> None:
+        """
+        Run a full backtest and compare against three passive benchmarks:
+          1. SPY buy-and-hold
+          2. 60/40 (SPY 60 % + bonds proxy 40 %)
+          3. Equal-weight universe buy-and-hold
+
+        Prints a side-by-side metrics table.
+        """
+        from core.alpaca_client import AlpacaClient
+        from core.market_data import MarketData
+        from core.backtester import WalkForwardBacktester
+        from core.performance import PerformanceAnalyzer
+
+        console = Console()
+        console.print("[bold cyan]Initialising compare mode…[/]")
+
+        self.client = AlpacaClient(self.config, self._trade_logger)
+        self.market_data = MarketData(
+            self.client, config=self.config, logger=self._trade_logger
+        )
+
+        console.print(f"Fetching data for {len(self._symbols)} symbols…")
+        data: dict[str, pd.DataFrame] = {}
+        for sym in self._symbols:
+            try:
+                bars = self.market_data.get_latest_bars(sym, 2000)
+                data[sym] = bars
+                console.print(f"  {sym}: {len(bars)} bars")
+            except Exception as exc:
+                console.print(f"  [yellow]{sym}: {exc}[/]")
+
+        if not data:
+            console.print("[red]No data fetched.[/]")
+            return
+
+        available = [s for s in self._symbols if s in data]
+
+        console.print("\nRunning walk-forward backtest (strategy)…")
+        backtester = WalkForwardBacktester(self.config)
+        result = backtester.run(data, available)
+        strategy_metrics = result.metrics
+        equity_curve = result.equity_curve
+
+        # ----- Benchmark 1: SPY buy-and-hold -----
+        spy_bars = data.get("SPY") or data.get(self._primary)
+        spy_equity: Optional[pd.Series] = None
+        if spy_bars is not None and not spy_bars.empty:
+            initial_cap = float(
+                self.config.get("backtest", {}).get("initial_capital", 100_000)
+            )
+            spy_returns = spy_bars["close"].pct_change().fillna(0.0)
+            aligned = spy_returns.reindex(equity_curve.index, method="ffill").fillna(0.0)
+            spy_equity = initial_cap * (1 + aligned).cumprod()
+
+        # ----- Benchmark 2: 60/40 -----
+        # Proxy bonds with a flat 4 % annual return (0.016 % daily)
+        bnd_daily_return = 0.00016
+        if spy_bars is not None and not spy_bars.empty:
+            spy_ret = spy_bars["close"].pct_change().fillna(0.0).reindex(
+                equity_curve.index, method="ffill"
+            ).fillna(0.0)
+            mixed_return = 0.6 * spy_ret + 0.4 * bnd_daily_return
+            sixty_forty_equity = (
+                float(self.config.get("backtest", {}).get("initial_capital", 100_000))
+                * (1 + mixed_return).cumprod()
+            )
+        else:
+            sixty_forty_equity = None
+
+        # ----- Benchmark 3: Equal-weight universe -----
+        ew_daily_returns = []
+        for sym, df in data.items():
+            r = df["close"].pct_change().fillna(0.0).reindex(
+                equity_curve.index, method="ffill"
+            ).fillna(0.0)
+            ew_daily_returns.append(r)
+        if ew_daily_returns:
+            ew_return = sum(ew_daily_returns) / len(ew_daily_returns)
+            ew_equity = (
+                float(self.config.get("backtest", {}).get("initial_capital", 100_000))
+                * (1 + ew_return).cumprod()
+            )
+        else:
+            ew_equity = None
+
+        def _curve_metrics(eq: pd.Series) -> dict:
+            """Compute basic metrics for a single equity curve."""
+            if eq is None or len(eq) < 2:
+                return {"total_return": 0.0, "sharpe_ratio": 0.0, "max_drawdown": 0.0}
+            total_return = float(eq.iloc[-1] / eq.iloc[0] - 1.0)
+            rets = eq.pct_change().dropna()
+            mean_r = float(rets.mean())
+            std_r = float(rets.std())
+            rfr = float(self.config.get("backtest", {}).get("risk_free_rate", 0.045))
+            daily_rf = (1 + rfr) ** (1 / 252) - 1
+            sharpe = (
+                (mean_r - daily_rf) / std_r * (252 ** 0.5)
+                if std_r > 0
+                else 0.0
+            )
+            running_max = eq.cummax()
+            drawdown = (eq - running_max) / running_max
+            max_dd = float(drawdown.min())
+            return {
+                "total_return": total_return,
+                "sharpe_ratio": sharpe,
+                "max_drawdown": max_dd,
+            }
+
+        table = Table(title="Strategy vs Benchmarks")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Strategy", style="green")
+        table.add_column("SPY B&H", style="yellow")
+        table.add_column("60/40", style="yellow")
+        table.add_column("Equal-Weight", style="yellow")
+
+        spy_m = _curve_metrics(spy_equity)
+        eq60_m = _curve_metrics(sixty_forty_equity)
+        ew_m = _curve_metrics(ew_equity)
+
+        for metric_key, label in [
+            ("total_return", "Total Return"),
+            ("sharpe_ratio", "Sharpe Ratio"),
+            ("max_drawdown", "Max Drawdown"),
+        ]:
+            s_val = strategy_metrics.get(metric_key, 0.0)
+            if metric_key in ("total_return", "max_drawdown"):
+                fmt = lambda v: f"{v:+.2%}"
+            else:
+                fmt = lambda v: f"{v:.3f}"
+            table.add_row(
+                label,
+                fmt(s_val),
+                fmt(spy_m.get(metric_key, 0.0)),
+                fmt(eq60_m.get(metric_key, 0.0)),
+                fmt(ew_m.get(metric_key, 0.0)),
+            )
+
+        # Additional strategy-only metrics
+        table.add_row(
+            "CAGR",
+            f"{strategy_metrics.get('cagr', 0):+.2%}",
+            "—", "—", "—",
+        )
+        table.add_row(
+            "Win Rate",
+            f"{strategy_metrics.get('win_rate', 0):.1%}",
+            "—", "—", "—",
+        )
+        table.add_row(
+            "Calmar Ratio",
+            f"{strategy_metrics.get('calmar_ratio', 0):.3f}",
+            "—", "—", "—",
+        )
+
+        console.print(table)
+
+    # ------------------------------------------------------------------
+    # Dashboard-only mode
+    # ------------------------------------------------------------------
+
+    def run_dashboard_only(self) -> None:
+        """
+        Poll state_snapshot.json every 5 seconds and display its contents
+        in a Rich table.  No broker connection required.
+
+        Warns if the snapshot has not been updated for more than 60 seconds.
+        """
+        console = Console()
+        console.print("[bold cyan]Dashboard-only mode — reading snapshot…[/]")
+        console.print("Press Ctrl+C to exit.\n")
+
+        snap_path = Path(self._snapshot_path)
+        poll_interval = 5  # seconds
+
+        try:
+            while True:
+                if not snap_path.exists():
+                    console.print(
+                        f"[yellow]Snapshot not found at {snap_path}. "
+                        "Waiting for live session to start…[/]"
+                    )
+                    time.sleep(poll_interval)
+                    continue
+
+                try:
+                    with snap_path.open("r", encoding="utf-8") as fh:
+                        snap: dict = json.load(fh)
+                except Exception as exc:
+                    console.print(f"[red]Failed to read snapshot: {exc}[/]")
+                    time.sleep(poll_interval)
+                    continue
+
+                # Staleness check
+                snap_time_str = snap.get("snapshot_time", "")
+                stale_warning = ""
+                if snap_time_str:
+                    try:
+                        snap_dt = datetime.fromisoformat(snap_time_str)
+                        age_secs = (datetime.now() - snap_dt).total_seconds()
+                        if age_secs > 60:
+                            stale_warning = f" [yellow](STALE: {int(age_secs)}s ago)[/]"
+                    except ValueError:
+                        pass
+
+                table = Table(
+                    title=f"Regime Trader — Live Snapshot{stale_warning}",
+                    show_header=True,
+                )
+                table.add_column("Field", style="cyan")
+                table.add_column("Value", style="white")
+
+                table.add_row("Snapshot Time", snap.get("snapshot_time", "—"))
+                table.add_row("Session ID", snap.get("session_id", "—"))
+                table.add_row("Current Regime", snap.get("current_regime", "—"))
+                table.add_row(
+                    "Regime Confidence",
+                    f"{float(snap.get('regime_confidence', 0)):.2%}",
+                )
+                table.add_row(
+                    "Circuit Breaker",
+                    snap.get("circuit_breaker_status", "—"),
+                )
+                table.add_row(
+                    "Session Start Equity",
+                    f"${float(snap.get('session_start_equity', 0)):,.2f}",
+                )
+                table.add_row(
+                    "Peak Equity",
+                    f"${float(snap.get('peak_equity', 0)):,.2f}",
+                )
+                table.add_row("Trades Today", str(snap.get("trades_today", 0)))
+                table.add_row(
+                    "Weekly P&L",
+                    f"${float(snap.get('weekly_pnl', 0)):+,.2f} "
+                    f"({float(snap.get('weekly_pnl_pct', 0)):+.2%})",
+                )
+                table.add_row("Last Bar Time", snap.get("last_bar_time", "—"))
+
+                positions: dict = snap.get("positions_at_close", {})
+                if positions:
+                    pos_str = ", ".join(
+                        f"{sym}:{v.get('qty', 0):.0f}@{v.get('entry_price', 0):.2f}"
+                        for sym, v in positions.items()
+                    )
+                else:
+                    pos_str = "flat"
+                table.add_row("Positions", pos_str)
+
+                console.clear()
+                console.print(table)
+                time.sleep(poll_interval)
+
+        except KeyboardInterrupt:
+            console.print("\n[cyan]Dashboard-only mode stopped.[/]")
+
+    # ------------------------------------------------------------------
+    # Status print (no broker needed)
+    # ------------------------------------------------------------------
+
+    def print_status(self) -> None:
+        """
+        Read and pretty-print the state snapshot.  No Alpaca connection needed.
+        """
+        console = Console()
+        snap_path = Path(self._snapshot_path)
+
+        if not snap_path.exists():
+            console.print(
+                f"[yellow]No snapshot found at {snap_path}. "
+                "Has a live session been run?[/]"
+            )
+            return
+
+        try:
+            with snap_path.open("r", encoding="utf-8") as fh:
+                snap: dict = json.load(fh)
+        except Exception as exc:
+            console.print(f"[red]Failed to read snapshot: {exc}[/]")
+            return
+
+        table = Table(title="Regime Trader — Status", show_header=True)
+        table.add_column("Field", style="cyan", no_wrap=True)
+        table.add_column("Value", style="white")
+
+        table.add_row("Snapshot Time", snap.get("snapshot_time", "—"))
+        table.add_row("Session ID", snap.get("session_id", "—"))
+        table.add_row("Regime", snap.get("current_regime", "—"))
+        table.add_row(
+            "Confidence", f"{float(snap.get('regime_confidence', 0)):.2%}"
+        )
+        table.add_row("Circuit Breaker", snap.get("circuit_breaker_status", "—"))
+        table.add_row(
+            "Start Equity", f"${float(snap.get('session_start_equity', 0)):,.2f}"
+        )
+        table.add_row("Peak Equity", f"${float(snap.get('peak_equity', 0)):,.2f}")
+        table.add_row("Trades Today", str(snap.get("trades_today", 0)))
+        table.add_row(
+            "Weekly P&L",
+            f"${float(snap.get('weekly_pnl', 0)):+,.2f} "
+            f"({float(snap.get('weekly_pnl_pct', 0)):+.2%})",
+        )
+        table.add_row("Last Bar", snap.get("last_bar_time", "—"))
+        table.add_row("Model Path", snap.get("hmm_model_path", "—"))
+
+        positions: dict = snap.get("positions_at_close", {})
+        if positions:
+            for sym, v in positions.items():
+                table.add_row(
+                    f"  Position: {sym}",
+                    f"qty={v.get('qty', 0):.2f}  "
+                    f"entry={v.get('entry_price', 0):.4f}  "
+                    f"stop={v.get('stop_loss', 0):.4f}",
+                )
+        else:
+            table.add_row("Positions", "flat")
+
+        console.print(table)
