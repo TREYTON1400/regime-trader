@@ -42,7 +42,9 @@ class AccountInfo:
     cash: float
     buying_power: float
     portfolio_value: float
-    daytrade_count: int
+    # None means the broker did not report a value. Deliberately NOT defaulted
+    # to 0, which would be a false "no day trades made" claim.
+    daytrade_count: Optional[int]
     pattern_day_trader: bool
     trading_blocked: bool
     account_blocked: bool
@@ -328,15 +330,54 @@ class AlpacaClient:
         self._rate_limit()
         raw = self._with_retry(self._trading.get_account)
 
+        def _money(field: str) -> float:
+            """Missing money data -> 0.0 (zero usable capital), never a crash."""
+            value = getattr(raw, field, None)
+            if value is None:
+                self._logger.warning(
+                    "Alpaca account field %s was None; treating as 0.00", field
+                )
+                return 0.0
+            return float(value)
+
+        def _blocked(field: str) -> bool:
+            """
+            Unknown block state must FAIL CLOSED.
+
+            bool(None) is False, which would silently report an account as
+            tradable when the broker never said so. None -> True instead.
+            """
+            value = getattr(raw, field, None)
+            if value is None:
+                self._logger.warning(
+                    "Alpaca account field %s was None; failing closed (treating "
+                    "account as BLOCKED)", field
+                )
+                return True
+            return bool(value)
+
+        # Informational only. This flag is NOT used as trading-safety clearance
+        # anywhere in the system; None is represented as False purely because
+        # AccountInfo.pattern_day_trader is a bool. It must not be read as a
+        # verified "not a pattern day trader" determination.
+        pdt_raw = getattr(raw, "pattern_day_trader", None)
+        if pdt_raw is None:
+            self._logger.warning(
+                "Alpaca account field pattern_day_trader was None; recorded as "
+                "False (unknown, informational only)"
+            )
+
+        dtc_raw = getattr(raw, "daytrade_count", None)
+
         return AccountInfo(
-            equity=float(raw.equity),
-            cash=float(raw.cash),
-            buying_power=float(raw.buying_power),
-            portfolio_value=float(raw.portfolio_value),
-            daytrade_count=int(raw.daytrade_count),
-            pattern_day_trader=bool(raw.pattern_day_trader),
-            trading_blocked=bool(raw.trading_blocked),
-            account_blocked=bool(raw.account_blocked),
+            equity=_money("equity"),
+            cash=_money("cash"),
+            buying_power=_money("buying_power"),
+            portfolio_value=_money("portfolio_value"),
+            daytrade_count=None if dtc_raw is None else int(dtc_raw),
+            pattern_day_trader=False if pdt_raw is None else bool(pdt_raw),
+            trading_blocked=_blocked("trading_blocked"),
+            account_blocked=_blocked("account_blocked"),
             status=str(raw.status),
         )
 
