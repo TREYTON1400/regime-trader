@@ -968,7 +968,13 @@ class Orchestrator:
                     # Update in-memory position directly (works after restart)
                     pos.stop_loss = new_stop
                     # Also attempt to update via order executor (works if order record exists)
-                    self.order_executor.modify_stop(pos.symbol, new_stop)
+                    if not self._dry_run:
+                        self.order_executor.modify_stop(pos.symbol, new_stop)
+                    else:
+                        logger.info(
+                            "[DRY RUN] Would tighten broker stop: %s %.4f -> %.4f",
+                            pos.symbol, old_stop, new_stop,
+                        )
                     logger.debug(
                         "Trailing stop tightened: %s %.4f → %.4f",
                         pos.symbol, old_stop, new_stop,
@@ -1089,12 +1095,14 @@ class Orchestrator:
                 logger.debug("tracker.stop error: %s", exc)
 
         # 5. Cancel pending orders (NOT close positions)
-        if self.order_executor is not None:
+        if self.order_executor is not None and not self._dry_run:
             try:
                 cancelled = self.order_executor.cancel_all_orders()
                 logger.info("Cancelled %d pending orders on shutdown.", cancelled)
             except Exception as exc:
                 logger.debug("cancel_all_orders error: %s", exc)
+        elif self.order_executor is not None:
+            logger.info("[DRY RUN] Skipping cancel_all_orders on shutdown.")
 
         # 6. Final snapshot
         self._save_snapshot()
