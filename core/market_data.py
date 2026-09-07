@@ -83,6 +83,44 @@ def resolve_timeframe(timeframe: str) -> TimeFrame:
         ) from None
 
 
+def canonicalize_timeframe(timeframe: str) -> str:
+    """
+    Return the canonical string form of a supported timeframe.
+
+    TF_MAP holds several aliases per frequency ("1Day", "1day", "day", "Day"),
+    so raw alias strings cannot be compared for equality. This collapses every
+    alias of one frequency to a single stable string suitable for persisting
+    as metadata and comparing later:
+
+        "1Day" / "1day" / "day" / "Day"      -> "1Day"
+        "1Hour" / "1hour" / "hour" / "Hour"  -> "1Hour"
+        "1Min" / "1min" / "min" / "Min"      -> "1Min"
+
+    The form is derived from the resolved TimeFrame's own amount and unit
+    rather than from a second alias table, so there is exactly one definition
+    of which values are supported (TF_MAP, via resolve_timeframe) and no
+    parallel map to drift. Note this deliberately compares nothing: alpaca-py's
+    TimeFrame implements no __eq__ and TimeFrame.Day returns a fresh instance
+    on each access, so `==` and `is` are both unsafe on those objects.
+
+    The return value is METADATA — a plain string. It is not a TimeFrame and
+    must not be used where a TimeFrame is expected; pass it back through
+    resolve_timeframe() for that.
+
+    Args:
+        timeframe: Any supported timeframe alias. See TF_MAP.
+
+    Returns:
+        The canonical alias string, itself a valid TF_MAP key.
+
+    Raises:
+        ValueError: *timeframe* is not supported. Propagated unchanged from
+            resolve_timeframe — there is no silent fallback.
+    """
+    tf = resolve_timeframe(timeframe)
+    return f"{tf.amount_value}{tf.unit_value.value}"
+
+
 # ---------------------------------------------------------------------------
 # Public data types
 # ---------------------------------------------------------------------------

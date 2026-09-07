@@ -20,7 +20,7 @@ import pytest
 import yaml
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-from core.market_data import TF_MAP, MarketData, resolve_timeframe
+from core.market_data import TF_MAP, MarketData, canonicalize_timeframe, resolve_timeframe
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -242,3 +242,152 @@ class TestTrainingAndBacktestRemainDaily:
     def test_performance_annualization_untouched(self):
         from core import performance
         assert performance.TRADING_DAYS == 252
+
+
+# ---------------------------------------------------------------------------
+# Canonical timeframe representation (prerequisite for model provenance)
+# ---------------------------------------------------------------------------
+
+DAY_ALIASES = ["1Day", "1day", "day", "Day"]
+HOUR_ALIASES = ["1Hour", "1hour", "hour", "Hour"]
+MIN_ALIASES = ["1Min", "1min", "min", "Min"]
+
+
+class TestCanonicalizeTimeframe:
+    """
+    One frequency must collapse to exactly one persisted string.
+
+    TF_MAP holds 4 aliases per frequency, so raw alias strings cannot be
+    compared. canonicalize_timeframe() exists so a timeframe can be stored as
+    metadata (e.g. in a model artifact) and compared later without relying on
+    alpaca-py TimeFrame equality, which is unsafe: TimeFrame implements no
+    __eq__ and TimeFrame.Day returns a fresh instance on each access.
+    """
+
+    def test_every_tf_map_alias_canonicalizes(self):
+        for alias in TF_MAP:
+            assert isinstance(canonicalize_timeframe(alias), str), alias
+
+    @pytest.mark.parametrize("alias", DAY_ALIASES)
+    def test_day_aliases_canonicalize_to_1day(self, alias):
+        assert canonicalize_timeframe(alias) == "1Day"
+
+    @pytest.mark.parametrize("alias", HOUR_ALIASES)
+    def test_hour_aliases_canonicalize_to_1hour(self, alias):
+        assert canonicalize_timeframe(alias) == "1Hour"
+
+    @pytest.mark.parametrize("alias", MIN_ALIASES)
+    def test_minute_aliases_canonicalize_to_1min(self, alias):
+        assert canonicalize_timeframe(alias) == "1Min"
+
+    def test_exactly_three_canonical_values(self):
+        assert {canonicalize_timeframe(a) for a in TF_MAP} == {"1Day", "1Hour", "1Min"}
+
+    def test_alias_groups_cover_tf_map_exactly(self):
+        """Guard against a new alias slipping in untested."""
+        assert set(DAY_ALIASES + HOUR_ALIASES + MIN_ALIASES) == set(TF_MAP)
+
+    # -- the core invariant, both directions ---------------------------------
+
+    @pytest.mark.parametrize("group", [DAY_ALIASES, HOUR_ALIASES, MIN_ALIASES])
+    def test_same_frequency_gives_same_canonical_string(self, group):
+        """Aliases of one structural frequency must agree."""
+        canon = {canonicalize_timeframe(a) for a in group}
+        assert len(canon) == 1, f"{group} disagreed: {canon}"
+        # cross-check against the structural frequency, not object equality
+        structural = {
+            (resolve_timeframe(a).amount_value, str(resolve_timeframe(a).unit_value))
+            for a in group
+        }
+        assert len(structural) == 1, f"{group} are not the same frequency: {structural}"
+
+    def test_different_frequencies_give_different_canonical_strings(self):
+        canon = [
+            canonicalize_timeframe(DAY_ALIASES[0]),
+            canonicalize_timeframe(HOUR_ALIASES[0]),
+            canonicalize_timeframe(MIN_ALIASES[0]),
+        ]
+        assert len(set(canon)) == 3, f"frequencies collided: {canon}"
+
+    def test_canonical_is_stable_under_repeated_application(self):
+        """canonicalize(canonicalize(x)) == canonicalize(x) — idempotent."""
+        for alias in TF_MAP:
+            once = canonicalize_timeframe(alias)
+            assert canonicalize_timeframe(once) == once, alias
+
+    def test_canonical_value_is_itself_a_supported_alias(self):
+        """A stored canonical string must feed back through resolve_timeframe."""
+        for alias in TF_MAP:
+            canon = canonicalize_timeframe(alias)
+            assert canon in TF_MAP
+            assert _same_timeframe(resolve_timeframe(canon), resolve_timeframe(alias))
+
+    # -- fail closed ---------------------------------------------------------
+
+    def test_5min_raises(self):
+        with pytest.raises(ValueError, match="Unsupported timeframe"):
+            canonicalize_timeframe("5Min")
+
+    def test_typo_raises(self):
+        with pytest.raises(ValueError, match="Unsupported timeframe"):
+            canonicalize_timeframe("1Dya")
+
+    @pytest.mark.parametrize(
+        "bad", ["5Min", "15Min", "1Week", "1Month", "1Dya", "daily", "", "DAY", "1D"]
+    )
+    def test_unsupported_values_raise(self, bad):
+        with pytest.raises(ValueError):
+            canonicalize_timeframe(bad)
+
+    def test_no_silent_fallback_to_1day(self):
+        """The plausible bad implementation returns '1Day' for anything."""
+        for bad in ("5Min", "1Week", "nonsense", ""):
+            try:
+                got = canonicalize_timeframe(bad)
+            except ValueError:
+                continue
+            pytest.fail(f"{bad!r} silently canonicalized to {got!r}")
+
+    def test_raw_input_is_not_returned_unchanged(self):
+        """The other plausible bad implementation is a pass-through."""
+        assert canonicalize_timeframe("day") != "day"
+        assert canonicalize_timeframe("Min") != "Min"
+
+    # -- no TimeFrame object comparison ---------------------------------------
+
+    def test_implementation_makes_no_timeframe_equality_assumption(self):
+        """
+        Static guard. TimeFrame has no __eq__ and TimeFrame.Day is a fresh
+        object per access, so any `== TimeFrame.X` / `is TimeFrame.X` in the
+        resolution path would be silently wrong.
+        """
+        import inspect
+        import re
+        from core import market_data
+
+        src = inspect.getsource(market_data.canonicalize_timeframe)
+        assert not re.search(r"(==|!=|\bis\b)\s*TimeFrame\.", src)
+        assert not re.search(r"TimeFrame\.\w+\s*(==|!=)", src)
+
+    def test_timeframe_equality_really_is_unsafe(self):
+        """Documents why: this is the trap the design avoids."""
+        from alpaca.data.timeframe import TimeFrame
+        assert TimeFrame.Day is not TimeFrame.Day
+        assert TimeFrame.__eq__ is object.__eq__
+
+
+class TestCanonicalizationDidNotDisturbResolution:
+    """This step must change no existing behaviour."""
+
+    def test_tf_map_still_exactly_twelve_aliases(self):
+        assert len(TF_MAP) == 12
+        assert set(TF_MAP) == set(DAY_ALIASES + HOUR_ALIASES + MIN_ALIASES)
+        assert "5Min" not in TF_MAP
+
+    def test_resolve_timeframe_unchanged_for_every_alias(self):
+        for alias, expected in TF_MAP.items():
+            assert _same_timeframe(resolve_timeframe(alias), expected), alias
+
+    def test_resolve_timeframe_still_fails_closed(self):
+        with pytest.raises(ValueError, match="Unsupported timeframe"):
+            resolve_timeframe("5Min")
