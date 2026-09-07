@@ -226,13 +226,22 @@ class MarketData:
         """
         Return the *n* most recent bars for *symbol*.
 
+        The window ends on the latest bar the venue has available; only the
+        start of the window moves with *n*. If fewer than *n* bars exist in the
+        buffered search window, every available bar is returned -- no data is
+        synthesised to reach *n*.
+
         Args:
             symbol:    Ticker symbol.
-            n:         Number of bars to return.
+            n:         Maximum number of bars to return (the most recent ones).
             timeframe: Alpaca timeframe string (default "1Day").
 
         Returns:
-            DataFrame with DatetimeIndex and lowercase OHLCV columns.
+            DataFrame with DatetimeIndex and lowercase OHLCV columns, holding
+            at most *n* rows and ending on the most recent available bar.
+
+        Raises:
+            ValueError: *timeframe* is unsupported (before any client work).
         """
         tf = resolve_timeframe(timeframe)
 
@@ -241,13 +250,23 @@ class MarketData:
         start_dt = datetime.utcnow() - timedelta(days=calendar_days)
         start_str = start_dt.strftime("%Y-%m-%d")
 
+        # No `limit` is sent, deliberately. Alpaca returns bars ASCENDING from
+        # `start` and applies `limit` by keeping the OLDEST matching bars, so a
+        # finite limit truncates the recent tail before it can ever be seen
+        # here. The previous `limit=n + 50` was smaller than the number of bars
+        # inside the buffered window (~1.38*n for stocks, ~2*n for crypto),
+        # which silently returned the oldest n+50 bars: get_latest_bars("SPY",
+        # 2000, "1Day") ended on 2024-02-26 while Alpaca had data through
+        # 2026-09-04. `start` already bounds the payload and the .iloc[-n:]
+        # trim below already selects the most recent n, so re-adding a limit
+        # here would only restore the defect.
+
         self._client._rate_limit()
         if self._is_crypto(symbol):
             req = CryptoBarsRequest(
                 symbol_or_symbols=symbol,
                 timeframe=tf,
                 start=start_str,
-                limit=n + 50,
             )
             raw = self._client._with_retry(
                 self._crypto_data_client.get_crypto_bars, req
@@ -257,7 +276,6 @@ class MarketData:
                 symbol_or_symbols=symbol,
                 timeframe=tf,
                 start=start_str,
-                limit=n + 50,
             )
             raw = self._client._with_retry(
                 self._client._data_client.get_stock_bars, req
