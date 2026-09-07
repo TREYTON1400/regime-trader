@@ -221,16 +221,33 @@ class TestTrainingAndBacktestRemainDaily:
         sig = inspect.signature(MarketData.get_latest_bars)
         assert sig.parameters["timeframe"].default == "1Day"
 
-    @pytest.mark.parametrize(
-        "call",
-        [
-            "bars = self.market_data.get_latest_bars(self._primary, 2000)",
-            "bars = self.market_data.get_latest_bars(sym, 2000)",
-        ],
-    )
-    def test_training_and_backtest_calls_omit_timeframe(self, call):
-        assert call in self._orchestrator_source(), (
-            "a training/backtest fetch changed shape — confirm it is still daily"
+    def test_persisted_training_paths_request_daily_explicitly(self):
+        """
+        Persisted-model training now names its timeframe rather than relying
+        on get_latest_bars' "1Day" default, so one value supplies both the
+        data request and the artifact provenance. Previously these calls
+        omitted the argument; this asserts the stronger invariant.
+        """
+        from core.orchestrator import TRAINING_TIMEFRAME
+        assert TRAINING_TIMEFRAME == "1Day"
+
+        src = self._orchestrator_source()
+        assert "bars = self.market_data.get_latest_bars(self._primary, 2000)" not in src, (
+            "a persisted training path reverted to the implicit default"
+        )
+        assert src.count("training_symbol, 2000, TRAINING_TIMEFRAME") == 3, (
+            "expected all three persisted training paths to request "
+            "TRAINING_TIMEFRAME explicitly"
+        )
+
+    def test_backtest_fetches_still_use_the_daily_default(self):
+        """
+        run_backtest / run_compare are unchanged: they omit the timeframe and
+        take the "1Day" default. Fails if a non-daily timeframe is threaded in
+        without revisiting the daily feature windows and sqrt(252) annualization.
+        """
+        assert "bars = self.market_data.get_latest_bars(sym, 2000)" in (
+            self._orchestrator_source()
         )
 
     def test_stress_test_still_hardcodes_1day(self):

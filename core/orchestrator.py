@@ -26,6 +26,16 @@ from core.regime_strategies import _compute_atr, Direction
 
 logger = logging.getLogger(__name__)
 
+# Timeframe of the bars every PERSISTED model is trained on.
+#
+# Explicit rather than relying on MarketData.get_latest_bars' "1Day" default,
+# so the one value supplies both the data request and the artifact provenance
+# and the two cannot drift. Deliberately NOT system.bar_timeframe: coupling
+# training to that key would silently change what gets trained. The daily
+# choice matches the feature windows (252-bar rolling z-score, 200-bar SMA)
+# and the sqrt(252) annualization in core/performance.py.
+TRAINING_TIMEFRAME: str = "1Day"
+
 
 class Orchestrator:
     """
@@ -288,11 +298,14 @@ class Orchestrator:
         from core.hmm_engine import HMMEngine
 
         logger.warning("Training HMM from scratch…")
-        bars = self.market_data.get_latest_bars(self._primary, 2000)
+        training_symbol = self._primary
+        bars = self.market_data.get_latest_bars(
+            training_symbol, 2000, TRAINING_TIMEFRAME
+        )
         features = self.feature_engineer.compute_features(bars)
 
         hmm = HMMEngine(self.config.get("hmm", {}))
-        hmm.fit(features)
+        hmm.fit(features, timeframe=TRAINING_TIMEFRAME, symbol=training_symbol)
 
         # Ensure output directory exists
         model_file = Path(self._model_path)
@@ -1032,11 +1045,16 @@ class Orchestrator:
 
         logger.info("Background retrain started.")
         try:
-            bars = self.market_data.get_latest_bars(self._primary, 2000)
+            training_symbol = self._primary
+            bars = self.market_data.get_latest_bars(
+                training_symbol, 2000, TRAINING_TIMEFRAME
+            )
             features = self.feature_engineer.compute_features(bars)
 
             new_hmm = HMMEngine(self.config.get("hmm", {}))
-            new_hmm.fit(features)
+            new_hmm.fit(
+                features, timeframe=TRAINING_TIMEFRAME, symbol=training_symbol
+            )
 
             with self._hmm_lock:
                 current_bic = self.hmm.bic if self.hmm is not None else float("inf")
@@ -1301,14 +1319,19 @@ class Orchestrator:
             "core.feature_engineering", fromlist=["FeatureEngineer"]
         ).FeatureEngineer(self.config)
 
-        console.print(f"Fetching {2000} bars for {self._primary}…")
-        bars = self.market_data.get_latest_bars(self._primary, 2000)
+        training_symbol = self._primary
+        console.print(
+            f"Fetching {2000} {TRAINING_TIMEFRAME} bars for {training_symbol}…"
+        )
+        bars = self.market_data.get_latest_bars(
+            training_symbol, 2000, TRAINING_TIMEFRAME
+        )
         features = self.feature_engineer.compute_features(bars)
-        console.print(f"  {self._primary}: {len(bars)} bars → {len(features)} feature rows")
+        console.print(f"  {training_symbol}: {len(bars)} bars → {len(features)} feature rows")
 
         hmm = HMMEngine(self.config.get("hmm", {}))
         console.print("Training HMM (this may take a few minutes)…")
-        hmm.fit(features)
+        hmm.fit(features, timeframe=TRAINING_TIMEFRAME, symbol=training_symbol)
 
         model_file = Path(self._model_path)
         model_file.parent.mkdir(parents=True, exist_ok=True)

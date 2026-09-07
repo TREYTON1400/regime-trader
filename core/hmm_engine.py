@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import pickle
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -108,6 +109,11 @@ class HMMEngine:
       If flicker_rate > flicker_threshold, uncertainty mode is forced.
     """
 
+    # Persisted-artifact schema version. Bump when the payload shape changes
+    # in a way a reader must know about. Artifacts written before provenance
+    # tracking carry no version field at all; see load().
+    ARTIFACT_SCHEMA_VERSION: int = 1
+
     def __init__(self, config: dict) -> None:
         """
         Args:
@@ -134,6 +140,15 @@ class HMMEngine:
         self.bic: float = float("inf")
         self.training_date: Optional[str] = None
         self._n_features: int = 0
+
+        # Provenance of the data this model was trained on. Set by fit();
+        # None until a successful fit, and None on models loaded from a legacy
+        # artifact written before provenance was recorded.
+        self.training_timeframe: Optional[str] = None
+        self.training_symbol: Optional[str] = None
+        # Schema version of a loaded artifact; None for a legacy artifact or
+        # an engine that has not loaded one.
+        self.artifact_schema_version: Optional[int] = None
 
         # Stability-filter state (live / incremental use)
         self._regime_history: list[int] = []
@@ -207,7 +222,13 @@ class HMMEngine:
         logger.info("Selected n_components=%d (BIC=%.2f).", best_n, best_bic)
         return best_n
 
-    def fit(self, features: pd.DataFrame) -> None:
+    def fit(
+        self,
+        features: pd.DataFrame,
+        *,
+        timeframe: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> None:
         """
         Train the HMM on normalized features using BIC model selection.
 
@@ -215,7 +236,28 @@ class HMMEngine:
 
         Args:
             features: Normalized feature DataFrame with ≥ min_train_bars rows.
+            timeframe: Timeframe of the bars the features were computed from,
+                recorded as provenance and canonicalized before storage. Pass
+                the SAME value used for the data request so the two cannot
+                drift. Optional so in-memory callers that never persist a
+                model (the walk-forward backtester) need not supply it.
+            symbol: Symbol whose bars produced the features. Same rationale.
+
+        Raises:
+            ValueError: too few valid bars, or *timeframe* is not a supported
+                timeframe string.
         """
+        # Local import: core.market_data pulls in core.alpaca_client, which
+        # calls load_dotenv() at module scope. Keeping it lazy avoids that
+        # side effect for callers that only need the model layer.
+        from core.market_data import canonicalize_timeframe
+
+        # Canonicalize before training so an unsupported value fails fast,
+        # rather than after minutes of fitting.
+        canonical_timeframe = (
+            canonicalize_timeframe(timeframe) if timeframe is not None else None
+        )
+
         n_valid = len(features)
         if n_valid < self.min_train_bars:
             raise ValueError(
@@ -259,6 +301,8 @@ class HMMEngine:
         n_params = self._count_params(best_n, n_features)
         self.bic = -2.0 * best_ll + n_params * np.log(n_samples)
         self.training_date = pd.Timestamp.now().isoformat()
+        self.training_timeframe = canonical_timeframe
+        self.training_symbol = symbol
 
         self.regime_labels = self.label_regimes()
         self.regime_info = self._build_regime_info(features)
@@ -551,14 +595,30 @@ class HMMEngine:
 
     def save(self, path: str) -> None:
         """
-        Serialize the fitted engine to disk with pickle.
+        Serialize the fitted engine to disk, atomically.
 
-        Saves: model, regime_labels, regime_info, BIC, training_date, config.
+        Saves: schema version, training provenance (timeframe, symbol), model,
+        regime_labels, regime_info, BIC, training_date, config, n_features.
+
+        The write goes to a temporary file in the destination's own directory
+        and is then moved into place with Path.replace(), which is atomic on
+        the same filesystem. A previously saved model therefore survives a
+        failed serialization instead of being truncated by an in-place
+        overwrite — the same pattern Orchestrator._save_snapshot uses.
 
         Args:
             path: File path for the .pkl output.
+
+        Raises:
+            Whatever pickling or the filesystem raises. The destination is
+            left untouched in that case and the temporary file is removed.
         """
         payload = {
+            # Provenance — see load(). Legacy artifacts carry none of these.
+            "artifact_schema_version": self.ARTIFACT_SCHEMA_VERSION,
+            "training_timeframe": self.training_timeframe,
+            "training_symbol": self.training_symbol,
+            # Existing fields, unchanged.
             "model": self.model,
             "n_regimes": self.n_regimes,
             "regime_labels": self.regime_labels,
@@ -568,9 +628,30 @@ class HMMEngine:
             "config": self.config,
             "n_features": self._n_features,
         }
-        with open(path, "wb") as fh:
-            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        logger.info("HMMEngine saved to %s (n_regimes=%d, BIC=%.2f).", path, self.n_regimes, self.bic)
+
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+
+        try:
+            with tmp.open("wb") as fh:
+                pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(dest)
+        except BaseException:
+            # Never leave a partial temp file behind, and never leave the
+            # destination worse than it was. BaseException so a KeyboardInterrupt
+            # mid-write still cleans up.
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        logger.info(
+            "HMMEngine saved to %s (n_regimes=%d, BIC=%.2f, timeframe=%s, symbol=%s).",
+            path, self.n_regimes, self.bic,
+            self.training_timeframe, self.training_symbol,
+        )
 
     def load(self, path: str) -> None:
         """
@@ -578,11 +659,25 @@ class HMMEngine:
 
         Stability-filter state is reset to a clean slate after loading.
 
+        Provenance fields are read opportunistically and are NOT enforced
+        here. A legacy artifact written before provenance tracking has no
+        artifact_schema_version and no training_timeframe/training_symbol;
+        it loads exactly as before, with those attributes left as None.
+        Missing, malformed, or mismatched provenance does not raise in this
+        version — matching an artifact's training frequency against the
+        runtime frequency is a separate, later change.
+
         Args:
             path: File path of the .pkl to load.
         """
         with open(path, "rb") as fh:
             payload: dict = pickle.load(fh)
+
+        # Provenance: optional metadata only. .get() so a legacy payload is
+        # indistinguishable in behaviour from today.
+        self.artifact_schema_version = payload.get("artifact_schema_version")
+        self.training_timeframe = payload.get("training_timeframe")
+        self.training_symbol = payload.get("training_symbol")
 
         self.model = payload["model"]
         self.n_regimes = payload["n_regimes"]
@@ -600,10 +695,14 @@ class HMMEngine:
         self._last_log_alpha = None
 
         logger.info(
-            "HMMEngine loaded from %s (n_regimes=%d, trained=%s).",
+            "HMMEngine loaded from %s (n_regimes=%d, trained=%s, "
+            "schema=%s, timeframe=%s, symbol=%s).",
             path,
             self.n_regimes,
             self.training_date,
+            self.artifact_schema_version,
+            self.training_timeframe,
+            self.training_symbol,
         )
 
     # ------------------------------------------------------------------
