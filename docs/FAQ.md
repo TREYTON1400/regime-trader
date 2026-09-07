@@ -430,3 +430,60 @@ broker:
 - Sector exposure checks apply if symbols are mapped to sectors in configuration
 
 **Performance note:** Each additional symbol adds WebSocket subscription overhead and increases the time required for data fetching on startup. For most use cases, 3–6 symbols is practical.
+
+---
+
+## 16. Why does startup refuse my HMM model?
+
+`--mode live` and `--mode dry-run` abort with a `CRITICAL` log line and a
+`ModelProvenanceError` when the persisted model cannot prove it matches the runtime. This is a
+deliberate refusal, not a crash.
+
+### What is being checked
+
+A saved model records what it was trained on — schema version, training timeframe, training
+symbol — and its feature count. Startup refuses when any of these is absent, malformed, or
+disagrees with what the runtime expects:
+
+| Cause | Meaning |
+|---|---|
+| **Legacy artifact** | Saved before provenance tracking; carries no `artifact_schema_version`, so its training frequency and symbol cannot be established |
+| Timeframe mismatch | Fitted on one frequency, runtime configured for another. Compared canonically, so `1Day` and `day` match; `1Hour` against `1Day` does not |
+| Symbol mismatch | Fitted on a different symbol than the runtime's primary. Compared exactly — no ticker aliasing, no case folding |
+| Feature-count mismatch | The feature set changed since the model was fitted |
+| Malformed or future schema version | Unreadable, or written by newer code |
+
+A model fitted at one frequency must not drive inference at another: the feature windows and
+volatility scale differ by roughly an order of magnitude, and the model would produce
+confident-looking nonsense rather than failing visibly.
+
+### Why it is not retrained automatically
+
+Retraining on a provenance failure would fetch market data and **overwrite the very artifact
+whose provenance was in question** — silently, and destroying the evidence of what went wrong.
+So `ModelProvenanceError` is its own exception type, excluded from the automatic recovery path.
+On refusal, startup aborts, fetches no data, and leaves the artifact untouched.
+
+Ordinary corruption is treated differently. A model file that fails to unpickle at all still
+triggers the existing automatic retrain, because there is nothing ambiguous to preserve.
+
+Model *age* cannot bypass this. Provenance is validated before the staleness check, so a legacy
+or mismatched artifact is refused whether fresh or stale. A **valid** model that is merely older
+than `system.model_max_age_days` still retrains automatically as before.
+
+### Recovery
+
+```bash
+python main.py --mode train-only
+```
+
+That path does not load the refused artifact, trains on daily bars with explicit provenance,
+and saves a schema-v1 artifact atomically. Then validate with `--mode dry-run` before
+`--mode live`. The full procedure, including keeping a copy of the old artifact first, is in
+**RUNBOOK §8a**.
+
+### Recovery is not readiness
+
+Completing this makes the code willing to start. It says nothing about whether the strategy, the
+risk controls, or the operator are ready for real capital. No go-live criteria are defined in
+this repository — see **§1a**.

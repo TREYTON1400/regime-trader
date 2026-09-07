@@ -84,7 +84,10 @@ Each α_t uses only observations up to time t. This is fundamentally different f
 
 **Output.** `predict_regime()` returns a `RegimeState` dataclass containing: label, state_id, probability (posterior of the effective state), full posterior vector, is_confirmed flag, consecutive_bars count, is_flickering flag, and transition probability row.
 
-**Persistence.** `save()` / `load()` serialize the fitted model, regime labels, regime info, BIC, training date, and config via pickle. Stability state is always reset after loading so that live predictions start fresh.
+**Persistence.** `save()` / `load()` serialize the fitted model, regime labels, regime info,
+BIC, training date, config, feature count, and **schema-v1 training provenance** via pickle.
+Stability state is always reset after loading so that live predictions start fresh. Saves are
+atomic and loads enforce provenance — see [Model Artifact Provenance](#model-artifact-provenance).
 
 ---
 
@@ -320,6 +323,155 @@ tmp_path.replace(snap_path)   # atomic on POSIX
 
 ---
 
+## Strategy Timeframe
+
+**The strategy, the model, and the backtests are daily.** This is not incidental:
+
+- `system.bar_timeframe` is `1Day`, and the live loop's decision bars come from that setting.
+- All three persisted-model training paths (`_train_hmm`, `_retrain_background`,
+  `run_train_only`) fetch `1Day` bars explicitly.
+- `run_backtest`, `run_compare`, and the stress test are daily; the stress test hardcodes `1Day`.
+- `core/performance.py` annualizes with `TRADING_DAYS = 252`, `sqrt(252)`, and a daily
+  risk-free rate. Every reported Sharpe, Sortino, alpha, and volatility figure assumes daily bars.
+- The feature windows are daily by construction: a 252-bar rolling z-score (one trading year),
+  a 200-bar SMA distance, EMA50, RSI/ADX/ATR(14), and `realized_vol × sqrt(252)`, which is
+  annualization *from daily returns*.
+- `hmm.min_train_bars: 252` and the backtest `train_window: 252` / `test_window: 126` are
+  documented as one trading year and half a year — true only at daily frequency.
+
+**Unsupported timeframes fail closed.** `core/market_data.resolve_timeframe()` raises
+`ValueError` naming the offending value and the supported set. It does **not** substitute a
+different frequency. Both `get_latest_bars()` and `get_historical_bars()` resolve through it
+before any cache read, rate-limit call, or API request, so a refused call performs no client
+work at all.
+
+`TF_MAP` supports three frequencies with four aliases each — `1Day`/`1day`/`day`/`Day`,
+`1Hour`/`1hour`/`hour`/`Hour`, `1Min`/`1min`/`min`/`Min`.
+`canonicalize_timeframe()` collapses each group to one persisted string (`1Day`, `1Hour`,
+`1Min`) so a timeframe can be stored as metadata and compared later. Alpaca `TimeFrame`
+objects are never compared with `==` or `is`: they implement no `__eq__` and `TimeFrame.Day`
+returns a fresh instance on each access.
+
+**There is no five-minute strategy.** `5Min` is not in `TF_MAP` and is rejected. Supporting it
+would require intraday training data, recalibrated feature windows, and different annualization
+constants — none of which exist here.
+
+### Trigger frequency is not model frequency
+
+The bar stream wakes the system more often than the model's data frequency. `StockDataStream`
+delivers at Alpaca's default subscription granularity (roughly one minute) and the crypto
+stream delivers one-minute bars; `_on_bar` uses that event only as a **trigger** and then
+re-fetches daily bars over REST for the actual decision.
+
+A faster trigger does **not** make the HMM an intraday model. The regime, the allocation, and
+the order price all derive from daily bars regardless of how often the loop wakes.
+
+This trigger/data split is **not** a designed intraday execution architecture — the code
+contains no intraday execution pricing, and the order price is the latest daily close. It is a
+known architectural decision still open, recorded here so the split is not mistaken for either
+a bug or a finished design.
+
+---
+
+## Model Artifact Provenance
+
+`models/hmm_model.pkl` records what it was trained on, and loads enforce it.
+
+### Schema v1
+
+| Field | Purpose |
+|-------|---------|
+| `artifact_schema_version` | `1`. Absent ⇒ a **legacy** artifact predating provenance tracking |
+| `training_timeframe` | Canonical timeframe string, currently `"1Day"` |
+| `training_symbol` | Symbol whose bars produced the training features |
+| `n_features` | Feature-vector width; pre-existing field, now **validated** on load |
+
+All previously persisted fields are retained: `model`, `n_regimes`, `regime_labels`,
+`regime_info`, `bic`, `training_date`, `config`, `n_features`.
+
+**Provenance describes the actual training operation, not an intended setting.** Each
+persisted-training path passes one `TRAINING_TIMEFRAME` value to *both* the data request and
+the artifact tag, and one `training_symbol` variable to both. There is no second place for the
+fetch and the tag to diverge, so a model cannot be labelled `1Day` while having been fitted on
+something else. Provenance is deliberately **not** read from `system.bar_timeframe` at save
+time: that would record the intent rather than the fact.
+
+`training_timeframe` is canonicalized before storage, so `fit(timeframe="day")` persists
+`"1Day"`.
+
+Feature *names* and a feature-schema version are **not** recorded. Only the count is validated,
+so a reordering of `FEATURE_NAMES` that preserved its length would not be detected. That
+remains deferred.
+
+### Load-time refusal
+
+`HMMEngine.load()` takes three **required** keyword arguments — `expected_timeframe`,
+`expected_symbol`, `expected_n_features` — supplied by the caller, never read from config
+inside `load()`. A model cannot be loaded without stating what it is expected to be. Validation
+runs before any instance state is written, so a refused artifact leaves the engine untouched.
+
+`ModelProvenanceError` is raised when:
+
+| Condition | |
+|-----------|--|
+| `artifact_schema_version` absent | legacy artifact |
+| version `> 1`, `< 1`, non-integer, or boolean | unsupported / malformed |
+| `training_timeframe` missing, malformed, or not a supported timeframe | |
+| `training_timeframe` frequency ≠ runtime frequency | either direction |
+| `training_symbol` missing, malformed, or different | exact comparison; no aliasing, no case folding |
+| `n_features` missing, malformed, or ≠ `len(FEATURE_NAMES)` | |
+
+Timeframes are compared as canonical strings, so an artifact recorded as `1Day` matches a
+runtime configured as `day`, while a `1Hour` artifact against a `1Day` runtime is refused.
+
+**A provenance refusal is not automatically recovered.** `ModelProvenanceError` is its own
+exception type, deliberately not a `ValueError`, so the orchestrator catches it *before* the
+broad handler that retrains on load failure. On refusal, startup:
+
+- aborts, logging `CRITICAL`
+- fetches **no** market data
+- **does not** overwrite or delete the artifact
+
+Retraining automatically would fetch data and overwrite the very artifact whose provenance was
+in question — silently, and destroying the evidence. Recovery is an explicit operator action
+(`--mode train-only`; see the RUNBOOK).
+
+Ordinary corruption is different and remains recoverable: a non-provenance unpickling failure
+still falls through to the existing retrain path, and a missing artifact still trains from
+scratch.
+
+### Provenance is checked before staleness
+
+Order matters, and it is not the obvious one:
+
+```
+no model file            → train from scratch
+a model file exists      → validate PROVENANCE first
+  provenance refused     → abort (no retrain, no fetch, no overwrite)
+  ordinary load failure  → retrain
+provenance valid, stale  → retrain (model_max_age_days policy)
+provenance valid, fresh  → use the loaded model
+```
+
+The staleness check previously ran *first*, so a stale artifact was retrained without ever
+being read and its provenance was never inspected. **Model age cannot bypass provenance
+validation:** a legacy or mismatched artifact is refused whether it is fresh or stale, while a
+valid artifact that is merely stale still retrains under the existing policy.
+
+### Atomic saves
+
+`HMMEngine.save()` writes to a temporary file in the destination's own directory, completes
+serialization, then moves it into place with `Path.replace()` — atomic on the same filesystem,
+and the same pattern `Orchestrator._save_snapshot` uses. A previously saved model therefore
+survives a failed serialization instead of being truncated by an in-place overwrite, and the
+temporary file is removed on both success and failure.
+
+This is not a backup or versioning system. Exactly one artifact exists at
+`system.model_save_path`; the guarantee is only that a failed write leaves the previous one
+intact.
+
+---
+
 ## No-Look-Ahead Guarantees
 
 **Rolling z-score.** All 14 features are standardized with `pandas.Series.rolling(window, min_periods=window)`. The `min_periods=window` argument means partial windows produce NaN rather than a distorted value. The rolling operation only touches bars up to and including time t. Computing on 450 bars vs. 500 bars produces identical values for the shared prefix — verified in `tests/test_look_ahead.py`.
@@ -368,5 +520,5 @@ All values below are defaults from `config/settings.yaml`. Override by editing t
 | `monitoring.alert_rate_limit_minutes` | `15` | Minimum gap between identical alert types |
 | `system.model_max_age_days` | `7` | Retrain HMM if model file is older than 7 days |
 | `system.retrain_day` | `Monday` | Day of week to check for background retrain |
-| `system.bar_timeframe` | `5Min` | Live loop bar size; `1Day` for daily strategies |
+| `system.bar_timeframe` | `1Day` | Decision-bar size for the live loop. Must be a supported value (`1Day` / `1Hour` / `1Min` and case aliases); anything else raises rather than falling back to daily |
 | `system.max_bars_without_data` | `3` | Consecutive missed bars before signals are suppressed |

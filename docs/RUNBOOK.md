@@ -286,7 +286,7 @@ python main.py --mode live
 ## 8. Model Retraining
 
 ```bash
-# Manual retrain — fetches fresh data, trains HMM, saves model
+# Manual retrain — fetches fresh daily data, trains HMM, saves model
 python main.py --mode train-only
 # Model saved to path specified in system.model_save_path (default: models/hmm_model.pkl)
 # Next live start loads the new model automatically
@@ -297,6 +297,81 @@ After retraining, validate before going live:
 python main.py --mode backtest
 python main.py --mode dry-run
 ```
+
+**What `--mode train-only` does.** It is also the recovery path in §8a, so its properties
+matter:
+
+- It does **not** load the existing persisted artifact first. It builds a fresh engine, fits,
+  and saves. A refused or corrupt model therefore does not block retraining.
+- It trains on **daily** bars, explicitly. The same value supplies the data request and the
+  artifact's recorded provenance, so the two cannot disagree.
+- It records the training symbol — the first entry in `broker.symbols`.
+- It writes a **schema-v1** artifact: `artifact_schema_version`, `training_timeframe`,
+  `training_symbol`, plus the model, regime metadata, BIC, training date, config, and feature
+  count.
+- It saves **atomically** — a temporary file in the same directory, then an atomic replace. A
+  failed serialization leaves the previous artifact intact. There is no versioned backup; keep
+  your own copy first if you want one.
+
+---
+
+## 8a. Startup Refuses the Model (Provenance)
+
+Startup can abort with a `CRITICAL` log line and a `ModelProvenanceError` naming
+`models/hmm_model.pkl`. This is a deliberate refusal, not a crash.
+
+**Why it happens.** A persisted model records the timeframe and symbol it was trained on. If
+that record is absent, malformed, or disagrees with what the runtime expects, the model is
+refused rather than used. Causes:
+
+| Cause | Meaning |
+|---|---|
+| **Legacy artifact** | Trained before provenance tracking; has no `artifact_schema_version`, so what it was trained on cannot be established |
+| Timeframe mismatch | Model fitted on one frequency, runtime configured for another |
+| Symbol mismatch | Model fitted on a different symbol than `broker.symbols[0]` |
+| Feature-count mismatch | The feature set changed since the model was fitted |
+| Malformed or future schema version | Artifact unreadable or written by newer code |
+
+**What the refusal does NOT do.** It does not retrain, does not fetch market data, and does not
+modify or delete the artifact. Automatic retraining here would overwrite the very file whose
+provenance was in question — silently, and destroying the evidence. The decision is yours.
+
+Note this is independent of model *age*: provenance is validated before the staleness check, so
+a legacy or mismatched artifact is refused whether it is fresh or stale. A **valid** model that
+is merely older than `system.model_max_age_days` still retrains automatically as before.
+
+**Recovery:**
+
+```bash
+# 1. Read the refusal — it names the specific reason
+grep -i provenance logs/main.log | tail -5
+
+# 2. Optional: keep a copy of the current artifact before replacing it
+cp models/hmm_model.pkl models/hmm_model.pkl.bak
+
+# 3. Retrain explicitly. This does not load the refused artifact.
+python main.py --mode train-only
+
+# 4. Validate, then resume
+python main.py --mode dry-run
+python main.py --mode live
+```
+
+> **Ordinary corruption is different.** A model file that fails to unpickle at all — as opposed
+> to failing its provenance check — still triggers the existing automatic retrain on startup.
+> Only provenance failures abort.
+
+> Completing this recovery makes the code willing to start. It is **not** evidence that the
+> strategy or the operator is ready for real capital — see FAQ §1a.
+
+### Local state note
+
+The `models/hmm_model.pkl` currently on this machine predates provenance tracking and is
+therefore classified **legacy**. `--mode live` and `--mode dry-run` will refuse it until it is
+retrained explicitly with the procedure above. `--mode backtest`, `--mode compare`, and
+`--mode stress-test` are unaffected: they fit their own in-memory models and never load the
+persisted artifact. The artifact has deliberately not been tagged or retrained on your behalf —
+writing provenance into it would record an assumption as if it were a fact.
 
 ---
 
@@ -403,6 +478,8 @@ Review all three outputs before considering live trading.
 | All orders rejected | CB halted or lock file present | Run `python main.py --mode status` |
 | WebSocket disconnecting repeatedly | Network instability | Bot auto-reconnects (10 attempts); check ISP/VPN |
 | Model older than 7 days | Missed Monday auto-retrain | Run `python main.py --mode train-only` manually |
+| Startup aborts: model provenance refused | Legacy artifact, or the model's timeframe/symbol/feature count disagrees with the runtime | See §8a. Retrain explicitly: `python main.py --mode train-only`. Nothing was fetched or overwritten |
+| Startup aborts: unsupported timeframe | `system.bar_timeframe` is not a supported value | Set it to `1Day` (or another `TF_MAP` value). Unsupported values raise rather than defaulting to daily |
 | Streamlit shows stale data | Bot not running | Check PID file: `kill -0 $(cat regime_trader.pid)` |
 | Signals paused, market open | `max_bars_without_data` exceeded or `hmm.min_confidence` not met | Check status; verify data feed |
 | Flicker mode active | Rapid regime changes detected | Wait — system auto-recovers when regime stabilizes |
