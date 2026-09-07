@@ -6,6 +6,7 @@ and exposes a clean interface for the rest of the system.
 """
 
 import os
+import sys
 import time
 import logging
 import collections
@@ -83,6 +84,15 @@ class AlpacaClient:
     LIVE_URL = "https://api.alpaca.markets"
     LIVE_CONFIRMATION = "YES I UNDERSTAND THE RISKS"
 
+    # Accepted ALPACA_PAPER spellings. Anything else non-empty fails closed.
+    ENV_PAPER_TRUE = frozenset({"true", "1", "yes", "on"})
+    ENV_PAPER_FALSE = frozenset({"false", "0", "no", "off"})
+
+    # Alpaca key-ID environment prefixes. See _check_key_mode_consistency:
+    # this is a VENDOR CONVENTION, not a contract.
+    PAPER_KEY_PREFIX = "PK"
+    LIVE_KEY_PREFIX = "AK"
+
     def __init__(self, config: dict, logger: Any = None) -> None:
         """
         Initialise the Alpaca REST clients.
@@ -112,15 +122,26 @@ class AlpacaClient:
         self._api_key, self._secret_key = self._load_credentials()
 
         # --- Paper vs live ---------------------------------------------------
-        # paper_trading: True in config by default.
-        # ALPACA_PAPER=false in env overrides to live.
+        # broker.paper_trading and ALPACA_PAPER are INDEPENDENT safety inputs.
+        # Neither overrides the other: an explicit disagreement refuses startup
+        # (see _resolve_trading_mode). An unset/empty ALPACA_PAPER expresses no
+        # environment opinion and defers to settings.yaml.
         config_paper: bool = bool(broker_cfg.get("paper_trading", True))
-        env_paper_str: str = os.environ.get("ALPACA_PAPER", "").strip().lower()
+        env_paper: Optional[bool] = self._parse_env_paper()
+        paper: bool = self._resolve_trading_mode(config_paper, env_paper)
 
-        if env_paper_str == "false":
-            paper: bool = False
-        else:
-            paper = config_paper
+        self._logger.warning(
+            "Trading mode resolved: paper=%s (broker.paper_trading=%s, "
+            "ALPACA_PAPER=%s)",
+            paper,
+            config_paper,
+            "unset" if env_paper is None else str(env_paper).lower(),
+        )
+
+        # Diagnostic mismatch guard. Runs before any client is constructed and
+        # before the live prompt, so an operator is never asked to confirm a
+        # session that cannot work anyway.
+        self._check_key_mode_consistency(paper)
 
         if not paper:
             self._require_live_confirmation()
@@ -152,8 +173,140 @@ class AlpacaClient:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _parse_env_paper(cls) -> Optional[bool]:
+        """
+        Parse ALPACA_PAPER into an explicit three-state opinion.
+
+        Returns:
+            True  — environment explicitly requests PAPER
+            False — environment explicitly requests LIVE
+            None  — unset or empty: no independent environment opinion
+
+        Raises:
+            RuntimeError: value is non-empty but unrecognized. Failing closed
+                is deliberate — inferring a trading destination from a
+                misspelling is how an operator ends up live by accident.
+                The offending value is never echoed: an operator may have
+                pasted a credential into the wrong variable.
+        """
+        raw = os.environ.get("ALPACA_PAPER")
+        if raw is None:
+            return None
+
+        value = raw.strip().lower()
+        if value == "":
+            return None
+        if value in cls.ENV_PAPER_TRUE:
+            return True
+        if value in cls.ENV_PAPER_FALSE:
+            return False
+
+        raise RuntimeError(
+            "ALPACA_PAPER is set to an unrecognized value. Expected one of "
+            "true/1/yes/on (paper) or false/0/no/off (live), or leave it unset "
+            "to defer to broker.paper_trading in settings.yaml. Refusing to "
+            "infer the trading mode. (The value is not echoed here on purpose.)"
+        )
+
+    @staticmethod
+    def _resolve_trading_mode(config_paper: bool, env_paper: Optional[bool]) -> bool:
+        """
+        Resolve paper vs live from two independent safety inputs.
+
+        Neither input may override the other. When both express an opinion and
+        they disagree, startup is refused rather than silently reconciled:
+        picking a winner is precisely how an operator ends up trading live
+        while believing one of the two settings still protects them.
+
+        Args:
+            config_paper: broker.paper_trading from settings.yaml.
+            env_paper:    Parsed ALPACA_PAPER, or None for "no opinion".
+
+        Returns:
+            True for paper, False for live.
+
+        Raises:
+            RuntimeError: the two inputs explicitly disagree.
+        """
+        if env_paper is None:
+            return config_paper
+
+        if env_paper != config_paper:
+            raise RuntimeError(
+                "Conflicting trading-mode configuration: "
+                f"broker.paper_trading={str(config_paper).lower()} in "
+                f"settings.yaml but ALPACA_PAPER={str(env_paper).lower()} in "
+                "the environment. These are independent safety inputs and are "
+                "never silently reconciled. Make them agree, or unset "
+                "ALPACA_PAPER to defer to settings.yaml."
+            )
+
+        return config_paper
+
+    def _check_key_mode_consistency(self, paper: bool) -> None:
+        """
+        Diagnostic guard against an obviously mismatched key/mode pairing.
+
+        Alpaca key IDs carry an environment prefix — PK for paper, AK for live.
+        This is a VENDOR CONVENTION, not a contract: Alpaca has introduced new
+        prefixes before and may do so again. An unrecognized prefix therefore
+        only warns; hard-failing on one would break a working configuration for
+        no safety gain. Only the two known-bad pairings are rejected.
+
+        Alpaca would reject a mismatched key at its endpoint regardless, so
+        this adds no new protection — it converts an opaque 401 during the
+        health check into an actionable message before any client exists.
+
+        Only the two-character prefix is read. The key value is never logged,
+        echoed, or included in an exception message.
+        """
+        prefix = self._api_key[:2].upper()
+
+        if paper and prefix == self.LIVE_KEY_PREFIX:
+            raise RuntimeError(
+                "Refusing to start: paper mode is configured but "
+                "ALPACA_API_KEY is a live key (AK-prefixed). Check which "
+                "credentials are loaded."
+            )
+
+        if not paper and prefix == self.PAPER_KEY_PREFIX:
+            raise RuntimeError(
+                "Refusing to start: live mode is configured but "
+                "ALPACA_API_KEY is a paper key (PK-prefixed). Check which "
+                "credentials are loaded."
+            )
+
+        if prefix not in (self.PAPER_KEY_PREFIX, self.LIVE_KEY_PREFIX):
+            self._logger.warning(
+                "ALPACA_API_KEY does not carry a recognized Alpaca environment "
+                "prefix (expected PK for paper or AK for live); skipping the "
+                "key/mode consistency check and proceeding with paper=%s.",
+                paper,
+            )
+
     def _require_live_confirmation(self) -> None:
-        """Print a WARNING banner and require typed confirmation for live trading."""
+        """
+        Require interactive typed confirmation before live trading.
+
+        Refuses outright when stdin is not a TTY. Relying on input() raising
+        EOFError is not enough: that is incidental behaviour, and a piped or
+        redirected stdin can satisfy it with attacker- or script-supplied text.
+        A noninteractive environment (cron, nohup, systemd, CI) must not be
+        able to reach live mode at all.
+
+        Raises:
+            RuntimeError: stdin is not interactive, or the phrase is not the
+                exact LIVE_CONFIRMATION string.
+        """
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "Live trading requires interactive typed confirmation, but "
+                "stdin is not a TTY. Refusing to enter live mode in a "
+                "noninteractive environment (cron, nohup, systemd, CI, or "
+                "piped input)."
+            )
+
         banner = (
             "\n"
             "=" * 60 + "\n"

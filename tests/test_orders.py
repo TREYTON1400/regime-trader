@@ -21,6 +21,14 @@ from core.risk_manager import (
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Fabricated credentials for offline tests. Never real values, never from .env.
+# The two-character prefix is semantically meaningful to AlpacaClient's
+# key/mode consistency guard: PK = paper, AK = live, anything else = unknown.
+PAPER_KEY   = "PKTESTPAPERKEY000000"
+LIVE_KEY    = "AKTESTLIVEKEY0000000"
+UNKNOWN_KEY = "ZZTESTUNKNOWNKEY0000"
+TEST_SECRET = "TESTSECRETNOTREAL000"
+
 BASE_BROKER_CONFIG = {
     "broker": {
         "limit_order_offset_pct": 0.001,
@@ -173,8 +181,8 @@ class TestAlpacaClientInit:
 
     def test_paper_mode_is_default(self, monkeypatch, tmp_path):
         """No config override → paper=True; no live-confirmation prompt."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
         monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
@@ -194,15 +202,16 @@ class TestAlpacaClientInit:
 
     def test_missing_secret_key_raises(self, monkeypatch):
         """ALPACA_SECRET_KEY not in env → RuntimeError."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
         monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
         with pytest.raises(RuntimeError, match="ALPACA_SECRET_KEY"):
             AlpacaClient({"broker": {"paper_trading": True}})
 
     def test_health_check_called_on_init(self, monkeypatch):
         """get_account() called during __init__ (health check)."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
             acct = MagicMock(trading_blocked=False, account_blocked=False)
@@ -212,8 +221,8 @@ class TestAlpacaClientInit:
 
     def test_trading_blocked_raises_on_health_check(self, monkeypatch):
         """Account trading_blocked=True → RuntimeError on init."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
             acct = MagicMock(trading_blocked=True, account_blocked=False)
@@ -223,23 +232,29 @@ class TestAlpacaClientInit:
 
     def test_live_mode_requires_confirmation(self, monkeypatch):
         """paper=False AND ALPACA_PAPER=false → confirmation prompt; wrong input raises."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", LIVE_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
         monkeypatch.setenv("ALPACA_PAPER", "false")
         with patch("builtins.input", return_value="wrong answer"), \
              patch("core.alpaca_client.TradingClient"), \
-             patch("core.alpaca_client.StockHistoricalDataClient"):
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin:
+            # Live mode now requires an interactive TTY; pytest captures stdin.
+            mock_stdin.isatty.return_value = True
             with pytest.raises(RuntimeError, match="not confirmed"):
                 AlpacaClient({"broker": {"paper_trading": False}})
 
     def test_live_confirmation_accepted(self, monkeypatch):
         """Correct confirmation string → client initializes successfully."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", LIVE_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
         monkeypatch.setenv("ALPACA_PAPER", "false")
         with patch("builtins.input", return_value="YES I UNDERSTAND THE RISKS"), \
              patch("core.alpaca_client.TradingClient") as MockTC, \
-             patch("core.alpaca_client.StockHistoricalDataClient"):
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin:
+            # Live mode now requires an interactive TTY; pytest captures stdin.
+            mock_stdin.isatty.return_value = True
             acct = MagicMock(trading_blocked=False, account_blocked=False)
             MockTC.return_value.get_account.return_value = acct
             client = AlpacaClient({"broker": {"paper_trading": False}})
@@ -250,8 +265,9 @@ class TestAlpacaClientMethods:
 
     def test_get_available_margin_capped_at_1_25x(self, monkeypatch):
         """buying_power=400k, equity=100k → available_margin=125k (1.25x cap)."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
             acct = MagicMock(
@@ -268,8 +284,9 @@ class TestAlpacaClientMethods:
 
     def test_connection_status_starts_connected(self, monkeypatch):
         """After successful init, status == CONNECTED."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
             acct = MagicMock(trading_blocked=False, account_blocked=False)
@@ -279,8 +296,9 @@ class TestAlpacaClientMethods:
 
     def test_ping_returns_true_on_success(self, monkeypatch):
         """ping() → True when get_clock() succeeds."""
-        monkeypatch.setenv("ALPACA_API_KEY", "key")
-        monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+        monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
             acct = MagicMock(trading_blocked=False, account_blocked=False)
@@ -635,3 +653,312 @@ class TestPositionTracker:
         tracker = PositionTracker(mock_client)
         tracker.stop()
         assert tracker._stop_event.is_set()
+
+
+# ---------------------------------------------------------------------------
+# Paper/live boundary: mode resolution, live confirmation, key/mode guard
+# ---------------------------------------------------------------------------
+
+class TestTradingModeResolution:
+    """
+    broker.paper_trading and ALPACA_PAPER are INDEPENDENT safety inputs.
+
+    Previously ALPACA_PAPER was escalate-only: the code tested `== "false"`
+    and every other value fell through to the config value, so ALPACA_PAPER=true
+    could not force paper and a malformed value silently resolved to whatever
+    config said. An explicit disagreement is now a startup refusal.
+
+    Fabricated keys only. TradingClient is always patched — no real client is
+    constructed, no network call is made, no order is placed.
+    """
+
+    @staticmethod
+    def _env(monkeypatch, api_key, env_paper):
+        monkeypatch.setenv("ALPACA_API_KEY", api_key)
+        monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+        if env_paper is None:
+            monkeypatch.delenv("ALPACA_PAPER", raising=False)
+        else:
+            monkeypatch.setenv("ALPACA_PAPER", env_paper)
+
+    @staticmethod
+    def _healthy(MockTC):
+        MockTC.return_value.get_account.return_value = MagicMock(
+            trading_blocked=False, account_blocked=False
+        )
+
+    # -- Agreement and deferral ---------------------------------------------
+
+    @pytest.mark.parametrize("env_paper", ["true", None])
+    def test_config_paper_resolves_to_paper(self, monkeypatch, env_paper):
+        """config paper + (env paper | env unset) -> PAPER, no prompt."""
+        self._env(monkeypatch, PAPER_KEY, env_paper)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("builtins.input") as mock_input:
+            self._healthy(MockTC)
+            client = AlpacaClient({"broker": {"paper_trading": True}})
+
+            assert client._paper is True
+            assert MockTC.call_args.kwargs["paper"] is True
+            assert not mock_input.called, "paper mode must never prompt"
+
+    @pytest.mark.parametrize("env_paper", ["false", None])
+    def test_config_live_is_a_live_request_requiring_confirmation(
+        self, monkeypatch, env_paper
+    ):
+        """config live + (env live | env unset) -> LIVE, confirmation demanded."""
+        self._env(monkeypatch, LIVE_KEY, env_paper)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input", return_value="nope") as mock_input:
+            mock_stdin.isatty.return_value = True
+            with pytest.raises(RuntimeError, match="not confirmed"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+
+            assert mock_input.called, "live mode must demand confirmation"
+            MockTC.assert_not_called()
+
+    # -- Conflict detection --------------------------------------------------
+
+    def test_config_paper_env_live_is_a_conflict(self, monkeypatch):
+        """An explicit LIVE env must NOT override an explicit PAPER config."""
+        self._env(monkeypatch, PAPER_KEY, "false")
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("builtins.input") as mock_input:
+            with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
+                AlpacaClient({"broker": {"paper_trading": True}})
+
+            MockTC.assert_not_called()
+            assert not mock_input.called
+
+    def test_config_live_env_paper_is_a_conflict(self, monkeypatch):
+        """An explicit LIVE config must NOT override an explicit PAPER env."""
+        self._env(monkeypatch, LIVE_KEY, "true")
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("builtins.input") as mock_input:
+            with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+
+            MockTC.assert_not_called()
+            assert not mock_input.called
+
+    # -- Malformed env -------------------------------------------------------
+
+    @pytest.mark.parametrize("bad", ["FLASE", "maybe", "2", "tru", "-1", "None"])
+    def test_malformed_env_value_refuses_startup(self, monkeypatch, bad):
+        self._env(monkeypatch, PAPER_KEY, bad)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            with pytest.raises(RuntimeError, match="ALPACA_PAPER"):
+                AlpacaClient({"broker": {"paper_trading": True}})
+            MockTC.assert_not_called()
+
+    def test_malformed_env_error_does_not_echo_the_value(self, monkeypatch):
+        """An operator may have pasted a credential into the wrong variable."""
+        secretish = "PKSHOULDNEVERAPPEAR0"
+        self._env(monkeypatch, PAPER_KEY, secretish)
+        with patch("core.alpaca_client.TradingClient"), \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            with pytest.raises(RuntimeError) as exc:
+                AlpacaClient({"broker": {"paper_trading": True}})
+        assert secretish not in str(exc.value)
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_blank_env_value_means_no_opinion(self, monkeypatch, blank):
+        """Empty/whitespace defers to config rather than failing."""
+        self._env(monkeypatch, PAPER_KEY, blank)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            self._healthy(MockTC)
+            assert AlpacaClient({"broker": {"paper_trading": True}})._paper is True
+
+    # -- Boolean synonyms ----------------------------------------------------
+
+    @pytest.mark.parametrize("truthy", ["true", "TRUE", " True ", "1", "yes", "on"])
+    def test_paper_synonyms_resolve_to_paper(self, monkeypatch, truthy):
+        self._env(monkeypatch, PAPER_KEY, truthy)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            self._healthy(MockTC)
+            assert AlpacaClient({"broker": {"paper_trading": True}})._paper is True
+
+    @pytest.mark.parametrize("falsy", ["false", "FALSE", " False ", "0", "no", "off"])
+    def test_live_synonyms_still_conflict_with_paper_config(self, monkeypatch, falsy):
+        """Synonyms must not become a back door around conflict detection."""
+        self._env(monkeypatch, PAPER_KEY, falsy)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
+                AlpacaClient({"broker": {"paper_trading": True}})
+            MockTC.assert_not_called()
+
+    @pytest.mark.parametrize("truthy", ["true", "1", "yes", "on"])
+    def test_paper_synonyms_still_conflict_with_live_config(self, monkeypatch, truthy):
+        self._env(monkeypatch, LIVE_KEY, truthy)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+            MockTC.assert_not_called()
+
+
+class TestKeyModeConsistency:
+    """
+    Diagnostic guard: refuse an obviously mismatched key/mode pairing before
+    any client is constructed. Unknown prefixes warn only — the PK/AK
+    convention is vendor-specific and may change.
+    """
+
+    @staticmethod
+    def _env(monkeypatch, api_key, env_paper):
+        TestTradingModeResolution._env(monkeypatch, api_key, env_paper)
+
+    def test_paper_mode_rejects_live_key(self, monkeypatch):
+        self._env(monkeypatch, LIVE_KEY, "true")
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            with pytest.raises(RuntimeError, match="live key"):
+                AlpacaClient({"broker": {"paper_trading": True}})
+            MockTC.assert_not_called()
+
+    def test_live_mode_rejects_paper_key(self, monkeypatch):
+        self._env(monkeypatch, PAPER_KEY, "false")
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input") as mock_input:
+            mock_stdin.isatty.return_value = True
+            with pytest.raises(RuntimeError, match="paper key"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+            MockTC.assert_not_called()
+            assert not mock_input.called, (
+                "the mismatch must be caught before the operator is prompted"
+            )
+
+    def test_mismatch_error_never_contains_the_key(self, monkeypatch):
+        self._env(monkeypatch, LIVE_KEY, "true")
+        with patch("core.alpaca_client.TradingClient"), \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            with pytest.raises(RuntimeError) as exc:
+                AlpacaClient({"broker": {"paper_trading": True}})
+        message = str(exc.value)
+        assert LIVE_KEY not in message
+        assert TEST_SECRET not in message
+
+    def test_unknown_prefix_warns_and_proceeds(self, monkeypatch, caplog):
+        """Vendor convention may change: unknown must not be a hard failure."""
+        import logging
+        self._env(monkeypatch, UNKNOWN_KEY, "true")
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"):
+            MockTC.return_value.get_account.return_value = MagicMock(
+                trading_blocked=False, account_blocked=False
+            )
+            with caplog.at_level(logging.WARNING, logger="core.alpaca_client"):
+                client = AlpacaClient({"broker": {"paper_trading": True}})
+
+        assert client._paper is True
+        assert any("recognized Alpaca environment" in r.message for r in caplog.records)
+
+
+class TestLiveConfirmationHardening:
+    """
+    Live mode requires an interactive TTY and the exact phrase.
+
+    Refusing on a non-TTY is explicit rather than relying on input() happening
+    to raise EOFError: piped or redirected stdin can satisfy input() with
+    script-supplied text.
+    """
+
+    @staticmethod
+    def _live_env(monkeypatch):
+        TestTradingModeResolution._env(monkeypatch, LIVE_KEY, "false")
+
+    def test_noninteractive_stdin_refuses_before_client_construction(self, monkeypatch):
+        self._live_env(monkeypatch)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input") as mock_input:
+            mock_stdin.isatty.return_value = False
+            with pytest.raises(RuntimeError, match="not a TTY"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+
+            MockTC.assert_not_called()
+            assert not mock_input.called, (
+                "must refuse without relying on input() raising"
+            )
+
+    @pytest.mark.parametrize("boom", [EOFError, KeyboardInterrupt])
+    def test_eof_or_interrupt_still_fails_closed(self, monkeypatch, boom):
+        self._live_env(monkeypatch)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input", side_effect=boom):
+            mock_stdin.isatty.return_value = True
+            with pytest.raises(RuntimeError, match="not confirmed"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+            MockTC.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "",
+            "yes",
+            "YES",
+            "yes i understand the risks",
+            "YES I UNDERSTAND THE RISK",
+            "YES I UNDERSTAND THE RISKS!",
+        ],
+    )
+    def test_wrong_phrase_refuses(self, monkeypatch, answer):
+        """The phrase requirement must not be weakened."""
+        self._live_env(monkeypatch)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input", return_value=answer):
+            mock_stdin.isatty.return_value = True
+            with pytest.raises(RuntimeError, match="not confirmed"):
+                AlpacaClient({"broker": {"paper_trading": False}})
+            MockTC.assert_not_called()
+
+    def test_surrounding_whitespace_is_tolerated_not_weakened(self, monkeypatch):
+        """
+        Pre-existing behaviour, unchanged here: the confirmation calls
+        input().strip(), so a padded exact phrase is accepted. Surrounding
+        whitespace is still the same phrase typed by a human; the phrase
+        requirement itself is untouched.
+        """
+        self._live_env(monkeypatch)
+        padded = f"  {AlpacaClient.LIVE_CONFIRMATION}\t"
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input", return_value=padded):
+            mock_stdin.isatty.return_value = True
+            MockTC.return_value.get_account.return_value = MagicMock(
+                trading_blocked=False, account_blocked=False
+            )
+            assert AlpacaClient({"broker": {"paper_trading": False}})._paper is False
+
+    def test_exact_phrase_permits_live_client_construction(self, monkeypatch):
+        """Only the exact phrase may let a (mocked) live client be built."""
+        self._live_env(monkeypatch)
+        with patch("core.alpaca_client.TradingClient") as MockTC, \
+             patch("core.alpaca_client.StockHistoricalDataClient"), \
+             patch("sys.stdin") as mock_stdin, \
+             patch("builtins.input", return_value=AlpacaClient.LIVE_CONFIRMATION):
+            mock_stdin.isatty.return_value = True
+            MockTC.return_value.get_account.return_value = MagicMock(
+                trading_blocked=False, account_blocked=False
+            )
+            client = AlpacaClient({"broker": {"paper_trading": False}})
+
+            assert client._paper is False
+            assert MockTC.call_args.kwargs["paper"] is False
