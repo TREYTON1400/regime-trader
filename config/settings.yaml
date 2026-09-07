@@ -72,6 +72,29 @@ risk:
   max_sector_exposure: 0.30        # Max fraction of equity in any single sector
   min_position_dollars: 100        # Minimum order value in USD
   max_spread_pct: 0.005            # Max bid-ask spread as fraction of mid-price
+  # Execution-quote age bounds (R2-B1). A quote is an INSTANT, not a period,
+  # so its age is plain elapsed seconds -- `now - quote_asof` -- with no
+  # trading-session logic at all. That is deliberate and is the difference
+  # from equity_bar_max_age_days above: R2-A1 correctly keeps Friday's daily
+  # BAR valid all weekend, but Friday's PRICE must not authorise a Monday
+  # order. Asset class selects only the maximum duration, never a different
+  # kind of rule, and neither value has anything to do with
+  # crypto_bar_max_age_hours.
+  #
+  # BOTH VALUES ARE PROVISIONAL and are NOT empirically calibrated yet. They
+  # are the Step 36 design's starting bounds; the observed age distribution
+  # of real SPY and BTC/USD quotes has not been measured (that is the later
+  # read-only venue verification) and these are expected to move once it is.
+  #
+  # Contract: a positive finite number of seconds. Fractional seconds are
+  # allowed, since a bound is a duration. Nothing is clamped or coerced.
+  #
+  # Not read by anything yet -- R2-B1 adds the policy, R2-B2 activates it.
+  equity_quote_max_age_seconds: 15   # PROVISIONAL. Shorter than
+                                     # order_timeout_seconds (30) on purpose,
+                                     # so a market retry must re-fetch.
+  crypto_quote_max_age_seconds: 60   # PROVISIONAL. Longer: single `us` feed,
+                                     # thinner pairs, 1-minute bar cadence.
   duplicate_window_seconds: 60     # Seconds within which a repeat signal is a duplicate
   overnight_gap_multiplier: 3.0    # ATR multiples used for overnight gap sizing
   overnight_gap_portfolio_pct: 0.02  # Max portfolio fraction risked per overnight gap

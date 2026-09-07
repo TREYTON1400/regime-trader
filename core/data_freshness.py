@@ -44,11 +44,26 @@ NOT in scope, deliberately:
     module must not treat a partial current-day bar as stale.
   * Persistent-stale escalation and alerting (R2-A4, with
     max_bars_without_data).
+
+EXECUTION QUOTES (R2-B1) are a THIRD clock, added below, and they follow
+neither rule above. A bar is a summary of a period; a quote is an instant at
+which someone was willing to trade. So quote age is plain elapsed time --
+`now - quote_asof` against a per-asset-class duration -- with no session
+logic whatsoever. That is not an oversight but the point: A1 correctly keeps
+Friday's DAILY BAR valid all weekend, and if a quote inherited that rule
+Friday's PRICE would authorise a Monday order. Asset class selects only the
+maximum duration, never a different kind of rule.
+
+Also still out of scope here: spread width. A crossed or absurd quote is
+refused structurally, but "is this spread too expensive to cross?" is a
+policy question answered by RiskManager as a RiskDecision (R2-B2), which is
+why there is no WideSpreadError in this module.
 """
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Union
 
 import pandas as pd
 
@@ -75,6 +90,15 @@ __all__ = [
     "equity_session_verdict",
     "regime_asof_from_state",
     "assert_regime_fresh",
+    # R2-B1 -- execution quotes
+    "InvalidQuoteError",
+    "StaleQuoteError",
+    "EQUITY_QUOTE_MAX_AGE_SECONDS",
+    "CRYPTO_QUOTE_MAX_AGE_SECONDS",
+    "QuoteVerdict",
+    "validate_quote_max_age_seconds",
+    "quote_age_bounds_from_config",
+    "assert_quote_usable",
 ]
 
 
@@ -107,6 +131,79 @@ class StaleRegimeError(RuntimeError):
     Collapsing the two into one generic "stale" would make the diagnosis
     ambiguous precisely when it matters.
     """
+
+
+class InvalidQuoteError(RuntimeError):
+    """
+    A provider quote cannot be trusted structurally or provenance-wise.
+
+    Covers: no quote at all; a missing, zero, negative, NaN or infinite bid
+    or ask; a CROSSED book (ask < bid); and a quote_asof that is missing,
+    NaT, timezone-naive, not a timestamp, or materially in the future.
+
+    Distinct from `StaleQuoteError` on purpose, and the distinction is
+    operationally load-bearing rather than cosmetic. "The feed sent me
+    something impossible" and "the feed is working but I read it too late"
+    call for different responses: the first points at the data source or the
+    entitlement, the second at latency or a hung stream. Collapsing them into
+    one generic "bad quote" would make the diagnosis ambiguous exactly when
+    an operator is trying to tell a broken feed from a slow one.
+
+    Also distinct from `NaiveTimestampError`, which R2-B0 raises inside
+    `MarketData._normalize_quote_asof`. That fires when a Quote cannot be
+    truthfully BUILT; this fires when a well-formed Quote may not be USED for
+    a decision. Two layers, two questions.
+
+    Subclasses RuntimeError, like the other errors here, so it is catchable
+    without swallowing unrelated ValueErrors.
+    """
+
+
+class StaleQuoteError(RuntimeError):
+    """
+    A structurally valid quote is too old to price a new exposure.
+
+    Raised only after every structural check has passed, so its message can
+    be trusted to be about age and nothing else.
+
+    The bound is plain elapsed time, chosen by asset class. There is
+    deliberately no session, calendar or publication-grace concept: a quote
+    from Friday's close is not "still the newest quote that exists" on Monday
+    the way Friday's daily bar genuinely is -- it is a price nobody is
+    standing behind any more.
+    """
+
+
+#: Maximum age of an EQUITY execution quote, in seconds.
+#:
+#: PROVISIONAL. Chosen in the Step 36 design as a starting bound, NOT
+#: empirically calibrated: the observed age distribution of real SPY quotes
+#: has not been measured yet (that is the later read-only venue
+#: verification). It is set here so the policy exists and is testable, and it
+#: is expected to move once real ages are known.
+#:
+#: The reasoning behind 15s rather than a round minute: during regular hours
+#: the NBBO updates continuously, so a 15-second-old quote is already
+#: suspect, while 15s sits comfortably inside the ~60s bar-callback cadence
+#: so a healthy cycle never trips it. It is also deliberately SHORTER than
+#: `broker.order_timeout_seconds` (30), which forces R2-B3's market retry to
+#: re-fetch a quote rather than silently reusing one that aged out during the
+#: limit-order poll.
+EQUITY_QUOTE_MAX_AGE_SECONDS = 15.0
+
+#: Maximum age of a CRYPTO execution quote, in seconds.
+#:
+#: PROVISIONAL, on the same footing as the equity bound above and awaiting
+#: the same measurement.
+#:
+#: Longer than equity because Alpaca serves crypto from a single `us` feed
+#: with no venue consolidation, and the thinner pairs in
+#: `broker.crypto_symbols` update less densely than SPY. 60s also matches the
+#: one-minute crypto bar cadence, so the quote is never older than the bar
+#: that triggered the cycle. It has nothing to do with
+#: CRYPTO_BAR_MAX_AGE_HOURS: 26 hours bounds a daily BAR, and a 26-hour-old
+#: quote is not a price, it is history.
+CRYPTO_QUOTE_MAX_AGE_SECONDS = 60.0
 
 
 #: How far ahead of `now` a venue timestamp may sit before it is refused.
@@ -694,3 +791,417 @@ def assert_regime_fresh(
             f"calendar is probably wrong. now={now.isoformat()}"
         )
     return asof
+
+
+# ---------------------------------------------------------------------------
+# Execution quotes (R2-B1)
+#
+# Pure functions of their arguments, as everywhere else in this module. In
+# particular this section:
+#
+#   * never reads the system clock -- `now` is always explicit, because a
+#     predicate that calls datetime.now() cannot be tested for "exactly at
+#     the bound" and "one microsecond past it" in the same run;
+#   * never retrieves a quote, and imports no Alpaca client and no
+#     MarketData. It reads a quote by attribute (structural typing), so it
+#     stays usable for the MarketData Quote model without depending on it
+#     and without a circular import;
+#   * receives `is_crypto` from its caller rather than parsing a symbol.
+#     `MarketData._is_crypto` remains the repository's one classifier;
+#     duplicating it here would be a second place for the answer to drift.
+#
+# There is deliberately NO production caller yet. R2-B2 activates this.
+# ---------------------------------------------------------------------------
+
+_MISSING = object()
+
+
+class QuoteVerdict(NamedTuple):
+    """
+    The validated facts of a usable quote.
+
+    Returned rather than a bare bool so R2-B2 can apply spread policy to
+    values that have already been proven finite and positive, instead of
+    re-deriving them from a Quote that may carry NaN in `spread_pct`.
+
+    `mid` and `spread` are recomputed here from the validated bid/ask using
+    the same canonical formula R2-B0 uses. That is not redundancy: it means
+    spread policy consumes arithmetic performed on values known to be sane.
+    """
+    symbol: str
+    bid: float
+    ask: float
+    mid: float
+    spread: float
+    quote_asof: pd.Timestamp
+    age: timedelta
+    max_age: timedelta
+    is_crypto: bool
+
+
+def validate_quote_max_age_seconds(value: object, *, key: str) -> float:
+    """
+    Validate a quote-age bound: a positive, finite number of seconds.
+
+    FRACTIONAL SECONDS ARE ALLOWED, and this is a deliberate departure from
+    `_validate_max_bars_without_data` (R2-A4), which requires a strict int.
+    The two contracts differ because the quantities differ in kind: a count
+    of consecutive failures is inherently discrete, whereas a quote-age bound
+    is a duration, and a future 5.5-second threshold is a meaningful thing to
+    want. The repository already reads other second-valued keys as floats
+    (`duplicate_window_seconds` via `float(...)`), so real-valued seconds is
+    the established convention for durations here. The contract is therefore:
+    a positive finite real number, int or float, bool excluded.
+
+    Nothing is coerced, clamped or rounded. A misconfigured safety bound
+    should be refused outright rather than quietly becoming a number nobody
+    chose -- a silently clamped freshness bound is a disabled freshness
+    bound.
+
+    Args:
+        value: Raw config value.
+        key:   Fully-qualified config key, for the message.
+
+    Returns:
+        The validated bound as a float.
+
+    Raises:
+        ValueError: not a positive finite real number.
+    """
+    # bool is a subclass of int, so `True` would otherwise become 1.0 second
+    # -- a bound so tight it would refuse every quote ever fetched.
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{key} must be a positive number of seconds, got the boolean "
+            f"{value!r}. A bool would silently become a 1-second bound."
+        )
+    if not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{key} must be a positive number of seconds, got {value!r} of "
+            f"type {type(value).__name__}. Strings are not parsed: a "
+            f"quote-age bound that depended on string coercion could differ "
+            f"between config sources."
+        )
+    seconds = float(value)
+    if math.isnan(seconds):
+        raise ValueError(
+            f"{key} must be a positive number of seconds, got NaN. Every "
+            f"comparison against NaN is False, so a NaN bound would accept "
+            f"no quote at all while looking configured."
+        )
+    if math.isinf(seconds):
+        raise ValueError(
+            f"{key} must be finite, got {value!r}. An infinite bound would "
+            f"accept a quote of any age -- a freshness check that cannot "
+            f"fail."
+        )
+    if seconds <= 0.0:
+        raise ValueError(
+            f"{key} must be > 0, got {value!r}. A bound of zero or less "
+            f"would refuse every quote, including one fetched microseconds "
+            f"ago."
+        )
+    return seconds
+
+
+def quote_age_bounds_from_config(config: object) -> "tuple[float, float]":
+    """
+    Read and validate both quote-age bounds from a full config dict.
+
+    Pure helper with NO production caller in R2-B1. It exists now, tested
+    offline, so that R2-B2 activates a bound that has already been validated
+    rather than inventing the validation at the moment it starts mattering.
+    Wiring it into startup in B1 would risk changing startup behaviour, and
+    B1 is required to be behaviour-neutral.
+
+    Args:
+        config: Full application config dict (or its `risk` sub-dict).
+
+    Returns:
+        (equity_max_age_seconds, crypto_max_age_seconds), both validated.
+
+    Raises:
+        ValueError: either key is present but not a positive finite number.
+    """
+    rc = config.get("risk", config) if isinstance(config, dict) else {}
+    if not isinstance(rc, dict):
+        rc = {}
+    equity = validate_quote_max_age_seconds(
+        rc.get("equity_quote_max_age_seconds", EQUITY_QUOTE_MAX_AGE_SECONDS),
+        key="risk.equity_quote_max_age_seconds",
+    )
+    crypto = validate_quote_max_age_seconds(
+        rc.get("crypto_quote_max_age_seconds", CRYPTO_QUOTE_MAX_AGE_SECONDS),
+        key="risk.crypto_quote_max_age_seconds",
+    )
+    return equity, crypto
+
+
+def _quote_attr(quote: object, name: str) -> object:
+    """Read one quote field, distinguishing 'absent' from 'present as None'."""
+    return getattr(quote, name, _MISSING)
+
+
+def _require_quote_price(
+    raw: object, *, label: str, side: str, quote_asof: object
+) -> float:
+    """
+    Refuse unless *raw* is a finite, strictly positive price.
+
+    Validates the price ITSELF rather than the Quote's derived `spread_pct`.
+    R2-B0 deliberately leaves `spread_pct` as NaN for a structurally broken
+    quote, and a validator that inspected the derived value could be talked
+    out of a refusal by arithmetic. bid and ask are the facts; everything
+    else is downstream of them.
+
+    Nothing is repaired. No abs(), no swap, no clamp, no substitution -- the
+    Quote is not mutated and a bad value is reported, not corrected.
+    """
+    if raw is _MISSING or raw is None:
+        raise InvalidQuoteError(
+            f"{label}: quote has no {side}, so there is no price to trade "
+            f"against. quote_asof={quote_asof!r}. It is not treated as zero: "
+            f"a fabricated zero is read downstream as 'no quote provided' "
+            f"and would PASS the spread check."
+        )
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise InvalidQuoteError(
+            f"{label}: quote {side}={raw!r} of type {type(raw).__name__} is "
+            f"not a number. quote_asof={quote_asof!r}"
+        )
+    value = float(raw)
+    if math.isnan(value):
+        raise InvalidQuoteError(
+            f"{label}: quote {side} is NaN. Every comparison against NaN is "
+            f"False, so a NaN price could slip past a naive bound check. "
+            f"quote_asof={quote_asof!r}"
+        )
+    if math.isinf(value):
+        raise InvalidQuoteError(
+            f"{label}: quote {side} is {value}, not a finite price. "
+            f"quote_asof={quote_asof!r}"
+        )
+    if value <= 0.0:
+        raise InvalidQuoteError(
+            f"{label}: quote {side}={value} is not strictly positive, so it "
+            f"cannot be a tradeable price. quote_asof={quote_asof!r}"
+        )
+    return value
+
+
+def _require_quote_asof(raw: object, *, label: str) -> pd.Timestamp:
+    """
+    Refuse unless *raw* is an aware timestamp, and return it as UTC.
+
+    `quote_asof` is the ONLY acceptable clock for a quote. `TradeSignal.
+    timestamp` is a local dedup time, `market_data_asof` is a bar clock,
+    `regime_asof` is the observation behind a regime, and the local fetch
+    time, the WebSocket callback time and the snapshot time all move
+    independently of the price. Substituting any of them would report a
+    fresh quote while the price was old, which is the whole failure this
+    exists to prevent.
+    """
+    if raw is _MISSING or raw is None:
+        raise InvalidQuoteError(
+            f"{label}: quote has no quote_asof, so its age cannot be "
+            f"established. UNKNOWN provenance is refused for new exposure "
+            f"rather than being back-filled from the current time."
+        )
+    if not isinstance(raw, datetime):
+        raise InvalidQuoteError(
+            f"{label}: quote_asof {raw!r} is {type(raw).__name__}, not a "
+            f"timestamp. It is not parsed by guesswork."
+        )
+    # pd.NaT IS an instance of datetime, so NaT must be caught before the
+    # timezone test or it would be misreported as merely naive.
+    if pd.isna(raw):
+        raise InvalidQuoteError(
+            f"{label}: quote_asof is NaT. A NaT compares False against every "
+            f"bound, so an age check that accepted it would silently fail "
+            f"OPEN."
+        )
+    asof = pd.Timestamp(raw)
+    if asof.tzinfo is None or asof.tzinfo.utcoffset(asof) is None:
+        raise InvalidQuoteError(
+            f"{label}: quote_asof {asof} is timezone-naive and is not "
+            f"localised to a guessed zone -- assuming the host zone would "
+            f"make the age depend on where this process runs, and assuming "
+            f"UTC could shift it by hours."
+        )
+    return asof.tz_convert("UTC")
+
+
+def assert_quote_usable(
+    quote: object,
+    *,
+    now: datetime,
+    is_crypto: bool,
+    symbol: Optional[str] = None,
+    equity_max_age_seconds: Union[int, float] = EQUITY_QUOTE_MAX_AGE_SECONDS,
+    crypto_max_age_seconds: Union[int, float] = CRYPTO_QUOTE_MAX_AGE_SECONDS,
+    future_skew: timedelta = FUTURE_SKEW_TOLERANCE,
+) -> QuoteVerdict:
+    """
+    Refuse unless *quote* may price a NEW or INCREASED exposure.
+
+    The single deterministic answer to "is this provider quote structurally
+    valid and fresh enough to act on?". It has no production caller in
+    R2-B1; R2-B2 activates it.
+
+    Checks run in a PINNED order, and the order is a safety property rather
+    than a style choice. Structure is settled before provenance, and both
+    are settled before age, so a malformed quote can never reach arithmetic
+    that might excuse it. The crossed-book check in particular must precede
+    anything spread-shaped: a crossed quote has a NEGATIVE spread, and
+    `negative <= max_spread_pct` is True, so a spread-width test alone would
+    wave it straight through.
+
+      1. quote exists
+      2. symbol present and non-empty
+      3. bid present            7. bid > 0
+      4. ask present            8. ask > 0
+      5. bid finite             9. ask >= bid  (crossed refused; locked OK)
+      6. ask finite
+     10. quote_asof present
+     11. quote_asof valid and timezone-aware
+     12. quote_asof not materially future
+     13. age within the asset-class bound
+
+    Steps 1-12 raise `InvalidQuoteError`; step 13 raises `StaleQuoteError`.
+
+    Age is plain elapsed time: `now - quote_asof`. `is_crypto` selects only
+    WHICH maximum duration applies -- never a different kind of rule. There
+    is no session logic, no publication grace and no 26-hour bar bound
+    anywhere below, which is what makes a Friday-evening equity quote stale
+    on Monday morning even though A1 still (correctly) accepts Friday's
+    daily bar.
+
+    Spread WIDTH is not examined. `max_spread_pct` is never read here.
+
+    Args:
+        quote:                   Any object exposing `bid`, `ask`,
+                                 `quote_asof` and (optionally) `symbol` --
+                                 the R2-B0 `MarketData.Quote`, read by
+                                 attribute so this module stays independent
+                                 of it.
+        now:                     Timezone-aware current time. Always
+                                 explicit; never read from the clock here.
+        is_crypto:               Supplied by the caller, which owns
+                                 classification (`MarketData._is_crypto`).
+        symbol:                  Optional override for diagnostics when the
+                                 quote carries no symbol of its own.
+        equity_max_age_seconds:  Bound for equities.
+        crypto_max_age_seconds:  Bound for crypto.
+        future_skew:             Repository-wide tolerance, shared with A1
+                                 and A2. Not a second skew rule.
+
+    Returns:
+        QuoteVerdict with validated facts and the measured age.
+
+    Raises:
+        InvalidQuoteError:   structural or provenance failure (steps 1-12).
+        StaleQuoteError:     structurally valid but too old (step 13).
+        ValueError:          the selected age bound is not a positive finite
+                             number.
+        NaiveTimestampError: *now* is timezone-naive.
+        TypeError:           *now* is not a datetime.
+    """
+    now_utc = _require_aware_utc(now, "now")
+
+    # 1. quote exists
+    if quote is None:
+        raise InvalidQuoteError(
+            f"{symbol or '<unknown>'}: no quote available, so no price could "
+            f"be established. now={now_utc.isoformat()}"
+        )
+
+    # 2. symbol present and non-empty. An unattributable quote cannot be
+    #    reported against an instrument or matched to a per-symbol policy,
+    #    and R2-B0 always populates this from the REQUESTED symbol, so an
+    #    empty one means the quote did not come from that path.
+    raw_symbol = _quote_attr(quote, "symbol")
+    if raw_symbol is _MISSING or raw_symbol is None:
+        raw_symbol = symbol
+    label = str(raw_symbol).strip() if raw_symbol is not None else ""
+    if not label:
+        raise InvalidQuoteError(
+            "quote carries no symbol, so it cannot be attributed to an "
+            f"instrument. now={now_utc.isoformat()}"
+        )
+
+    raw_asof = _quote_attr(quote, "quote_asof")
+    asof_for_message = None if raw_asof is _MISSING else raw_asof
+
+    # 3-8. prices present, finite and strictly positive.
+    bid = _require_quote_price(
+        _quote_attr(quote, "bid"), label=label, side="bid",
+        quote_asof=asof_for_message,
+    )
+    ask = _require_quote_price(
+        _quote_attr(quote, "ask"), label=label, side="ask",
+        quote_asof=asof_for_message,
+    )
+
+    # 9. crossed book refused; locked (ask == bid) is structurally valid.
+    if ask < bid:
+        raise InvalidQuoteError(
+            f"{label}: CROSSED quote — ask {ask} is below bid {bid}. The "
+            f"feed is internally inconsistent. Refused here, before any "
+            f"spread-width policy could see the resulting negative spread "
+            f"and accept it as narrow. quote_asof={asof_for_message!r}"
+        )
+
+    # 10-11. provenance present, valid and aware.
+    quote_asof = _require_quote_asof(raw_asof, label=label)
+
+    # 12. not materially ahead of now. Shared repository tolerance.
+    if quote_asof > now_utc + future_skew:
+        raise InvalidQuoteError(
+            f"{label}: quote_asof {quote_asof.isoformat()} is "
+            f"{quote_asof - now_utc} ahead of now {now_utc.isoformat()}, "
+            f"beyond the {future_skew} clock-skew tolerance. The timestamp "
+            f"is not clamped."
+        )
+
+    # 13. age within the asset-class bound. Elapsed time only.
+    if is_crypto:
+        max_seconds = validate_quote_max_age_seconds(
+            crypto_max_age_seconds, key="crypto_quote_max_age_seconds")
+        asset_class = "crypto"
+    else:
+        max_seconds = validate_quote_max_age_seconds(
+            equity_max_age_seconds, key="equity_quote_max_age_seconds")
+        asset_class = "equity"
+    max_age = timedelta(seconds=max_seconds)
+
+    age = now_utc - quote_asof
+    # A quote inside the future-skew window yields a NEGATIVE age. That is
+    # fresh by definition -- step 12 already accepted the timestamp, and
+    # clamping it here would silently rewrite provenance.
+    if age > max_age:
+        raise StaleQuoteError(
+            f"STALE QUOTE — {label} ({asset_class}): quote_asof "
+            f"{quote_asof.isoformat()} is {age.total_seconds():.3f}s old at "
+            f"now={now_utc.isoformat()}, over the {max_seconds:g}s bound for "
+            f"{asset_class}. Age is elapsed time only: no trading session, "
+            f"publication grace or daily-bar rule extends a quote's life."
+        )
+
+    # Guaranteed by steps 5-9: both prices finite and > 0, and ask >= bid.
+    # So mid is finite and strictly positive, and spread is finite and
+    # non-negative. Recomputed from the validated values with R2-B0's
+    # canonical formula so downstream policy never touches a NaN.
+    mid = (ask + bid) / 2.0
+    spread = ask - bid
+
+    return QuoteVerdict(
+        symbol=label,
+        bid=bid,
+        ask=ask,
+        mid=mid,
+        spread=spread,
+        quote_asof=quote_asof,
+        age=age,
+        max_age=max_age,
+        is_crypto=bool(is_crypto),
+    )

@@ -893,9 +893,15 @@ class TestBehaviorPreservation:
             assert "quote_asof" not in code
             assert "spread" not in code.lower()
 
-    def test_44_no_quote_age_config_added(self):
-        raw = _read("config/settings.yaml")
-        cfg = yaml.safe_load(raw)
+    def test_44_quote_config_is_only_the_b1_age_bounds(self):
+        """
+        Superseded scope, deliberately. In B0 this asserted that NO quote
+        config existed at all. R2-B1 legitimately adds the two age bounds, so
+        the assertion narrows to what still must not exist: any OTHER
+        quote-related key, and in particular a spread threshold, which
+        belongs to R2-B2 after measurement.
+        """
+        cfg = yaml.safe_load(_read("config/settings.yaml"))
         flat = []
 
         def _walk(node, prefix=""):
@@ -905,10 +911,13 @@ class TestBehaviorPreservation:
                     _walk(v, f"{prefix}{k}.")
 
         _walk(cfg)
-        for key in flat:
-            assert "quote" not in key.lower(), (
-                f"quote config key {key} added; quote-age config is R2-B1"
-            )
+        quote_keys = sorted(k for k in flat if "quote" in k.lower())
+        assert quote_keys == ["risk.crypto_quote_max_age_seconds",
+                              "risk.equity_quote_max_age_seconds"], quote_keys
+        assert "crypto_max_spread_pct" not in cfg["risk"], (
+            "a crypto spread threshold is R2-B2"
+        )
+        assert cfg["risk"]["max_spread_pct"] == 0.005
 
     def test_45_no_trade_signal_quote_asof(self):
         from core.risk_manager import TradeSignal
@@ -927,24 +936,49 @@ class TestBehaviorPreservation:
         rm = RiskManager({"risk": {"max_spread_pct": 0.005}})
         assert rm._max_spread_pct == 0.005
 
-    def test_46b_no_new_error_types_introduced(self):
+    def test_46b_quote_error_types_stay_out_of_the_retrieval_layer(self):
+        """
+        Superseded scope, deliberately. In B0 this asserted the quote error
+        types existed nowhere. R2-B1 adds InvalidQuoteError and
+        StaleQuoteError to core/data_freshness.py, which is the correct home:
+        that module already owns provenance policy.
+
+        What must NOT change is the boundary B0 drew -- normalization holds no
+        policy -- so the retrieval layer stays free of them. And
+        WideSpreadError must not exist at all: spread width is a
+        RiskDecision, not an exception.
+        """
         import core.market_data as md
         import core.data_freshness as df
-        for mod in (md, df):
-            names = dir(mod)
-            for forbidden in ("InvalidQuoteError", "StaleQuoteError",
-                              "WideSpreadError"):
-                assert forbidden not in names, (
-                    f"{forbidden} belongs to R2-B1, not B0"
-                )
 
-    def test_46c_forbidden_files_carry_no_quote_logic(self):
-        for path in ("core/data_freshness.py", "core/trading_calendar.py",
-                     "core/alerts.py", "core/hmm_engine.py"):
+        for forbidden in ("InvalidQuoteError", "StaleQuoteError",
+                          "WideSpreadError"):
+            assert forbidden not in dir(md), (
+                f"{forbidden} reached the retrieval layer; normalization "
+                f"must hold no decision policy"
+            )
+        assert "WideSpreadError" not in dir(df)
+        # Positive control: the types really do exist where B1 put them, so
+        # this test cannot pass because they were never created.
+        assert hasattr(df, "InvalidQuoteError")
+        assert hasattr(df, "StaleQuoteError")
+
+    def test_46c_quote_logic_stays_out_of_the_other_layers(self):
+        """
+        Superseded scope, deliberately. core/data_freshness.py is where
+        R2-B1's quote validation belongs and now legitimately mentions
+        quotes; it is therefore dropped from this list. The remaining three
+        must still carry none, and none of them may reference B1's validator.
+        """
+        for path in ("core/trading_calendar.py", "core/alerts.py",
+                     "core/hmm_engine.py"):
             code = _code_only(_read(path))
             assert "quote" not in code.lower(), (
-                f"{path} gained quote logic in B0"
+                f"{path} gained quote logic"
             )
+            for token in ("assert_quote_usable", "InvalidQuoteError",
+                          "StaleQuoteError", "QuoteVerdict"):
+                assert token not in code, f"{token} leaked into {path}"
 
 
 # ===========================================================================
