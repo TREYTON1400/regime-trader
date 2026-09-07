@@ -103,7 +103,11 @@ system:
   model_max_age_days: 7            # Retrain HMM if model file older than this
   state_snapshot_path: "state_snapshot.json"
   model_save_path: "models/hmm_model.pkl"
-  bar_timeframe: "5Min"            # Main loop bar size (live loop)
+  # Decision-bar size for the live loop. Must be a value core/market_data.py
+  # TF_MAP supports (1Day/1Hour/1Min and case aliases); anything else now
+  # raises rather than silently falling back to daily. The strategy, model
+  # training, backtests, and annualization are all daily -- see docs.
+  bar_timeframe: "1Day"            # Main loop bar size (live loop)
   retrain_day: "Monday"            # Day of week to check for weekly retrain
   pid_file: "regime_trader.pid"    # Written on startup, deleted on clean shutdown
   # Suppresses ALL broker mutations (submit / modify / cancel / close) while

@@ -51,6 +51,38 @@ TF_MAP: Dict[str, TimeFrame] = {
 }
 
 
+def resolve_timeframe(timeframe: str) -> TimeFrame:
+    """
+    Map a timeframe string to an Alpaca TimeFrame, failing closed.
+
+    Resolution is deliberately strict. A silent `TF_MAP.get(timeframe,
+    TimeFrame.Day)` fallback previously let an unsupported value resolve to
+    daily bars with no warning, which is how `system.bar_timeframe: "5Min"` --
+    a value TF_MAP has never contained -- silently drove daily-bar decisions.
+    Substituting a different frequency than the caller asked for changes the
+    strategy, so an unsupported value must stop the request instead.
+
+    Args:
+        timeframe: Timeframe string, e.g. "1Day". See TF_MAP for aliases.
+
+    Returns:
+        The mapped alpaca-py TimeFrame.
+
+    Raises:
+        ValueError: *timeframe* is not a supported value. Raised before any
+            cache read, rate-limit call, or market-data request is made.
+    """
+    try:
+        return TF_MAP[timeframe]
+    except KeyError:
+        raise ValueError(
+            f"Unsupported timeframe {timeframe!r}. Supported values: "
+            f"{', '.join(sorted(TF_MAP))}. Refusing to substitute a different "
+            f"frequency — set system.bar_timeframe (or the caller's timeframe "
+            f"argument) to a supported value."
+        ) from None
+
+
 # ---------------------------------------------------------------------------
 # Public data types
 # ---------------------------------------------------------------------------
@@ -164,7 +196,7 @@ class MarketData:
         Returns:
             DataFrame with DatetimeIndex and lowercase OHLCV columns.
         """
-        tf = TF_MAP.get(timeframe, TimeFrame.Day)
+        tf = resolve_timeframe(timeframe)
 
         # Generous calendar buffer: crypto trades 24/7, stocks need ~40% for weekends/holidays
         calendar_days = n * 2
@@ -231,7 +263,7 @@ class MarketData:
         Returns:
             DataFrame with DatetimeIndex and lowercase OHLCV columns.
         """
-        tf = TF_MAP.get(timeframe, TimeFrame.Day)
+        tf = resolve_timeframe(timeframe)
         start_dt = pd.Timestamp(start, tz="UTC")
         end_dt = pd.Timestamp(end, tz="UTC")
 
