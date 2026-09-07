@@ -256,40 +256,83 @@ class Orchestrator:
         """
         Return a fitted HMMEngine.
 
-        Logic:
-          - Model file missing → train from scratch.
-          - Model file older than model_max_age_days → retrain.
-          - Otherwise → load cached model.
+        Order matters, and differs from the obvious one:
+
+          1. No model file            → train from scratch.
+          2. A model file exists      → validate its PROVENANCE first.
+             a. provenance refused    → abort. No retrain, no market-data
+                                        fetch, no overwrite of the artifact.
+             b. ordinary load failure → retrain (existing recovery).
+          3. Provenance valid, stale  → retrain (existing staleness policy).
+          4. Provenance valid, fresh  → use the loaded model.
+
+        Provenance is checked BEFORE the staleness decision deliberately. The
+        previous order checked file age first and retrained a stale artifact
+        without ever reading it, so a legacy or mismatched model was silently
+        replaced — fetching data and overwriting the file — rather than being
+        reported. An artifact that exists must have its provenance
+        established before anything can automatically replace it.
+
+        Raises:
+            ModelProvenanceError: an artifact exists but its provenance is
+                absent, malformed, or does not match this runtime. Propagated
+                so startup aborts with an actionable message.
         """
-        from core.hmm_engine import HMMEngine
+        from core.feature_engineering import FEATURE_NAMES
+        from core.hmm_engine import HMMEngine, ModelProvenanceError
 
         model_file = Path(self._model_path)
-        if model_file.exists():
-            mtime = datetime.fromtimestamp(model_file.stat().st_mtime)
-            age_days = (datetime.now() - mtime).days
-            if age_days <= self._model_max_age_days:
-                logger.info(
-                    "Loading cached HMM model from %s (age=%d days).",
-                    self._model_path, age_days,
-                )
-                hmm = HMMEngine(self.config.get("hmm", {}))
-                try:
-                    hmm.load(self._model_path)
-                    return hmm
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to load HMM from %s: %s — retraining.",
-                        self._model_path, exc,
-                    )
-            else:
-                logger.info(
-                    "HMM model is stale (%d days old, max=%d). Retraining.",
-                    age_days, self._model_max_age_days,
-                )
-        else:
-            logger.info("No HMM model file found at %s. Training from scratch.", self._model_path)
+        if not model_file.exists():
+            logger.info(
+                "No HMM model file found at %s. Training from scratch.",
+                self._model_path,
+            )
+            return self._train_hmm()
 
-        return self._train_hmm()
+        # An artifact exists. Establish whether it is usable before any
+        # automatic decision can replace it.
+        hmm = HMMEngine(self.config.get("hmm", {}))
+        try:
+            hmm.load(
+                self._model_path,
+                expected_timeframe=TRAINING_TIMEFRAME,
+                expected_symbol=self._primary,
+                expected_n_features=len(FEATURE_NAMES),
+            )
+        except ModelProvenanceError:
+            # Deliberately NOT folded into the broad handler below. Retraining
+            # here would fetch market data and overwrite the artifact whose
+            # provenance is in question, destroying the evidence and doing it
+            # silently. The operator must decide.
+            logger.critical(
+                "Refusing to start: HMM model provenance check failed for %s. "
+                "No data was fetched and the artifact was not modified.",
+                self._model_path,
+            )
+            raise
+        except Exception as exc:
+            # Ordinary corruption / unpickling failure — recoverable.
+            logger.warning(
+                "Failed to load HMM from %s: %s — retraining.",
+                self._model_path, exc,
+            )
+            return self._train_hmm()
+
+        # Provenance is valid. Now apply the staleness policy.
+        mtime = datetime.fromtimestamp(model_file.stat().st_mtime)
+        age_days = (datetime.now() - mtime).days
+        if age_days > self._model_max_age_days:
+            logger.info(
+                "HMM model is stale (%d days old, max=%d). Retraining.",
+                age_days, self._model_max_age_days,
+            )
+            return self._train_hmm()
+
+        logger.info(
+            "Loading cached HMM model from %s (age=%d days, timeframe=%s, symbol=%s).",
+            self._model_path, age_days, hmm.training_timeframe, hmm.training_symbol,
+        )
+        return hmm
 
     def _train_hmm(self):
         """

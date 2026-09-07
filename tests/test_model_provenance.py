@@ -5,23 +5,26 @@ Newly saved HMM artifacts must record the frequency and symbol they were
 trained on, and the save must be atomic. Legacy artifacts must keep loading
 exactly as before.
 
-Scope note: this covers the WRITE side only. Missing, malformed, and
-mismatched provenance all still load successfully here — load-time refusal is
-a separate change. Several tests below pin that permissive behaviour
-deliberately, so they are expected to change when enforcement lands.
+Provenance is ENFORCED: a legacy, malformed, unsupported, or mismatched
+artifact is refused before inference, and a refusal must never trigger
+automatic retraining. TestProvenanceIsNowEnforced carries the inverted form of
+the temporary migration assertions from the previous step.
 
 Fabricated payloads and tmp_path only. The real models/hmm_model.pkl is never
 opened for writing, never deleted, and never used as a fixture.
 """
 import hashlib
 import inspect
+import os
 import pickle
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from core.hmm_engine import HMMEngine
+from core.feature_engineering import FEATURE_NAMES
+from core.hmm_engine import HMMEngine, ModelProvenanceError
 from core.market_data import canonicalize_timeframe
 from core.orchestrator import TRAINING_TIMEFRAME, Orchestrator
 
@@ -319,75 +322,214 @@ class TestPersistedTrainingPathsAreExplicitlyDaily:
 # Legacy compatibility — pinned Step 20B behaviour
 # ---------------------------------------------------------------------------
 
-class TestLegacyArtifactStillLoads:
+N_FEATURES = len(FEATURE_NAMES)
+
+
+def _load(engine, path, timeframe="1Day", symbol=TEST_SYMBOL, n_features=None):
+    """load() with the expectations it now requires."""
+    engine.load(
+        str(path),
+        expected_timeframe=timeframe,
+        expected_symbol=symbol,
+        expected_n_features=N_FEATURES if n_features is None else n_features,
+    )
+
+
+class TestProvenanceIsNowEnforced:
     """
-    Migration rule: new models gain provenance; legacy models keep loading
-    exactly as today. Enforcement is a later change, and these tests are
-    expected to be revisited then.
+    MIGRATED FROM STEP 20B. That step deliberately pinned the permissive
+    migration behaviour — legacy, mismatched, malformed, and future-schema
+    artifacts all loaded. Each of those assertions is inverted here, so the
+    transition from migration state to enforcement is explicit in history.
     """
 
-    def test_legacy_payload_loads(self, engine, tmp_path):
+    # -- was: test_legacy_payload_loads ------------------------------------
+    def test_legacy_payload_now_refused(self, engine, tmp_path):
         path = _write(tmp_path / "legacy.pkl", _legacy_payload())
-        engine.load(str(path))
-        assert engine.n_regimes == 3
-        assert engine.regime_labels[1] == "NEUTRAL"
+        with pytest.raises(ModelProvenanceError, match="LEGACY"):
+            _load(engine, path)
 
-    def test_legacy_payload_leaves_provenance_none(self, engine, tmp_path):
+    def test_legacy_refusal_message_points_to_train_only(self, engine, tmp_path):
         path = _write(tmp_path / "legacy.pkl", _legacy_payload())
-        engine.load(str(path))
-        assert engine.artifact_schema_version is None
-        assert engine.training_timeframe is None
-        assert engine.training_symbol is None
+        with pytest.raises(ModelProvenanceError) as exc:
+            _load(engine, path)
+        assert "--mode train-only" in str(exc.value)
 
-    def test_v1_matching_payload_loads(self, engine, tmp_path):
+    # -- was: test_v1_matching_payload_loads (still accepted) --------------
+    def test_v1_matching_payload_still_loads(self, engine, tmp_path):
         path = _write(tmp_path / "v1.pkl", _v1_payload("1Day", TEST_SYMBOL))
-        engine.load(str(path))
+        _load(engine, path)
         assert engine.training_timeframe == "1Day"
         assert engine.training_symbol == TEST_SYMBOL
         assert engine.artifact_schema_version == 1
 
-    def test_mismatched_timeframe_still_loads_in_this_step(self, engine, tmp_path):
-        """PINNED: refusal is not implemented yet."""
+    # -- was: test_mismatched_timeframe_still_loads_in_this_step -----------
+    def test_mismatched_timeframe_now_refused(self, engine, tmp_path):
         path = _write(tmp_path / "mismatch.pkl", _v1_payload("1Hour", TEST_SYMBOL))
-        engine.load(str(path))                      # must not raise
-        assert engine.training_timeframe == "1Hour"
+        with pytest.raises(ModelProvenanceError, match="trained on 1Hour"):
+            _load(engine, path, timeframe="1Day")
 
-    @pytest.mark.parametrize("bad", [None, "", 123, [], {"a": 1}, "5Min", "garbage"])
-    def test_malformed_provenance_still_loads_in_this_step(self, engine, tmp_path, bad):
-        """PINNED: no validation of the stored value yet."""
+    # -- was: test_malformed_provenance_still_loads_in_this_step -----------
+    @pytest.mark.parametrize("bad", [None, "", "   ", 123, 1.5, [], {"a": 1}, True])
+    def test_malformed_timeframe_now_refused(self, engine, tmp_path, bad):
         path = _write(tmp_path / "bad.pkl", _v1_payload(bad, TEST_SYMBOL))
-        engine.load(str(path))                      # must not raise
-        assert engine.training_timeframe == bad
+        with pytest.raises(ModelProvenanceError, match="malformed training_timeframe"):
+            _load(engine, path)
 
-    def test_future_schema_version_still_loads_in_this_step(self, engine, tmp_path):
-        """PINNED: version gating is not implemented yet."""
+    def test_unsupported_stored_timeframe_now_refused(self, engine, tmp_path):
+        path = _write(tmp_path / "bad.pkl", _v1_payload("5Min", TEST_SYMBOL))
+        with pytest.raises(ModelProvenanceError, match="not a supported timeframe"):
+            _load(engine, path)
+
+    # -- was: test_future_schema_version_still_loads_in_this_step ----------
+    def test_future_schema_version_now_refused(self, engine, tmp_path):
         path = _write(tmp_path / "v2.pkl", _v1_payload(schema=2))
-        engine.load(str(path))
-        assert engine.artifact_schema_version == 2
+        with pytest.raises(ModelProvenanceError, match="newer than this code"):
+            _load(engine, path)
 
-    def test_no_provenance_error_type_exists_yet(self):
+    # -- was: test_no_provenance_error_type_exists_yet ---------------------
+    def test_provenance_error_type_now_exists(self):
         import core.hmm_engine as he
-        assert not hasattr(he, "ModelProvenanceError")
+        assert hasattr(he, "ModelProvenanceError")
+        assert issubclass(he.ModelProvenanceError, Exception)
 
-    def test_load_source_contains_no_raise_statement(self):
+    def test_provenance_error_is_not_a_valueerror(self):
         """
-        Checks executable lines only — load()'s docstring legitimately uses
-        the word "raise" while explaining that it does not.
+        It must be separable from ordinary load errors so the orchestrator can
+        catch it without also catching corruption.
         """
-        import re
-        src = inspect.getsource(HMMEngine.load)
-        body = re.sub(r'"""(.*?)"""', "", src, flags=re.S)   # strip the docstring
-        assert not re.search(r"^\s*raise\b", body, flags=re.M), (
-            "load() must not refuse anything in this step"
-        )
+        assert not issubclass(ModelProvenanceError, ValueError)
+        assert not issubclass(ValueError, ModelProvenanceError)
 
-    def test_orchestrator_load_failure_handling_unchanged(self):
-        """The broad except-and-retrain behaviour must be untouched here."""
+    # -- was: test_load_source_contains_no_raise_statement -----------------
+    def test_load_now_validates_before_mutating_state(self, engine, tmp_path):
+        """A refused artifact must leave the engine untouched."""
+        path = _write(tmp_path / "legacy.pkl", _legacy_payload())
+        with pytest.raises(ModelProvenanceError):
+            _load(engine, path)
+        assert engine.model is None
+        assert engine.n_regimes == 0
+        assert engine.training_timeframe is None
+
+    # -- was: test_orchestrator_load_failure_handling_unchanged ------------
+    def test_orchestrator_now_handles_provenance_separately(self):
         body = inspect.getsource(Orchestrator._load_or_train_hmm)
+        assert "except ModelProvenanceError:" in body
         assert "except Exception as exc:" in body
-        assert "ModelProvenanceError" not in body
+        assert body.index("except ModelProvenanceError:") < body.index(
+            "except Exception as exc:"
+        ), "the provenance handler must precede the broad handler"
+
+    def test_load_requires_explicit_expectations(self, engine, tmp_path):
+        """Fail closed: a model cannot be loaded without stated expectations."""
+        path = _write(tmp_path / "v1.pkl", _v1_payload())
+        with pytest.raises(TypeError):
+            engine.load(str(path))
+
+    def test_load_does_not_read_expectations_from_config(self):
+        src = inspect.getsource(HMMEngine.load)
+        assert "bar_timeframe" not in src
+        assert "self.config" not in src
 
 
+# ---------------------------------------------------------------------------
+# Full load matrix
+# ---------------------------------------------------------------------------
+
+class TestLoadMatrix:
+    """Every row of the required accept/refuse matrix."""
+
+    def test_valid_all_match_accepts(self, engine, tmp_path):
+        path = _write(tmp_path / "a.pkl", _v1_payload("1Day", TEST_SYMBOL))
+        _load(engine, path)
+        assert engine.n_regimes == 3
+
+    @pytest.mark.parametrize("runtime_alias", ["1Day", "1day", "day", "Day"])
+    def test_canonical_equivalent_runtime_alias_accepts(
+        self, engine, tmp_path, runtime_alias
+    ):
+        """artifact "1Day" + runtime "day" must match."""
+        path = _write(tmp_path / "a.pkl", _v1_payload("1Day", TEST_SYMBOL))
+        _load(engine, path, timeframe=runtime_alias)
+        assert engine.training_timeframe == "1Day"
+
+    @pytest.mark.parametrize(
+        "artifact_tf, runtime_tf",
+        [("1Day", "1Hour"), ("1Hour", "1Day"), ("1Min", "1Day"), ("1Day", "1Min")],
+    )
+    def test_frequency_mismatch_refuses_both_directions(
+        self, engine, tmp_path, artifact_tf, runtime_tf
+    ):
+        path = _write(tmp_path / "a.pkl", _v1_payload(artifact_tf, TEST_SYMBOL))
+        with pytest.raises(ModelProvenanceError):
+            _load(engine, path, timeframe=runtime_tf)
+
+    def test_symbol_mismatch_refuses(self, engine, tmp_path):
+        path = _write(tmp_path / "a.pkl", _v1_payload("1Day", "SPY"))
+        with pytest.raises(ModelProvenanceError, match="trained on 'SPY'"):
+            _load(engine, path, symbol="QQQ")
+
+    def test_no_ticker_aliasing_is_invented(self, engine, tmp_path):
+        """SPY and any other symbol are never treated as equivalent."""
+        path = _write(tmp_path / "a.pkl", _v1_payload("1Day", "SPY"))
+        for other in ("spy", " SPY", "SPY ", "VOO", "SPXL"):
+            with pytest.raises(ModelProvenanceError):
+                _load(HMMEngine({}), path, symbol=other)
+
+    @pytest.mark.parametrize("bad", [None, "", "   ", 42, 3.5, [], {}, True])
+    def test_malformed_symbol_refuses(self, engine, tmp_path, bad):
+        payload = _v1_payload("1Day", TEST_SYMBOL)
+        payload["training_symbol"] = bad
+        path = _write(tmp_path / "a.pkl", payload)
+        with pytest.raises(ModelProvenanceError, match="malformed training_symbol"):
+            _load(engine, path)
+
+    def test_missing_symbol_key_refuses(self, engine, tmp_path):
+        payload = _v1_payload()
+        del payload["training_symbol"]
+        path = _write(tmp_path / "a.pkl", payload)
+        with pytest.raises(ModelProvenanceError, match="malformed training_symbol"):
+            _load(engine, path)
+
+    def test_feature_count_mismatch_refuses(self, engine, tmp_path):
+        payload = _v1_payload()
+        payload["n_features"] = N_FEATURES + 1
+        path = _write(tmp_path / "a.pkl", payload)
+        with pytest.raises(ModelProvenanceError, match="feature"):
+            _load(engine, path)
+
+    @pytest.mark.parametrize("bad", [None, 0, -1, "14", 14.0, [], True])
+    def test_malformed_feature_count_refuses(self, engine, tmp_path, bad):
+        payload = _v1_payload()
+        payload["n_features"] = bad
+        path = _write(tmp_path / "a.pkl", payload)
+        with pytest.raises(ModelProvenanceError, match="n_features"):
+            _load(engine, path)
+
+    @pytest.mark.parametrize("bad", [None, "1", 1.0, [], {}, 0, -1, True])
+    def test_malformed_schema_version_refuses(self, engine, tmp_path, bad):
+        path = _write(tmp_path / "a.pkl", _v1_payload(schema=bad))
+        with pytest.raises(ModelProvenanceError):
+            _load(engine, path)
+
+    def test_ordinary_corrupt_pickle_raises_ordinary_error_not_provenance(
+        self, engine, tmp_path
+    ):
+        """Corruption must stay recoverable — it is NOT a provenance failure."""
+        path = tmp_path / "corrupt.pkl"
+        path.write_bytes(b"this is not a pickle")
+        with pytest.raises(Exception) as exc:
+            _load(engine, path)
+        assert not isinstance(exc.value, ModelProvenanceError)
+
+    def test_expected_feature_count_comes_from_the_feature_schema(self):
+        """Not a magic number: it is len(FEATURE_NAMES)."""
+        body = inspect.getsource(Orchestrator._load_or_train_hmm)
+        assert "len(FEATURE_NAMES)" in body
+        assert N_FEATURES == 14
+
+
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Atomic save
 # ---------------------------------------------------------------------------
@@ -457,7 +599,12 @@ class TestAtomicSave:
         fitted_engine.save(str(dest))
 
         reloaded = HMMEngine(full_config["hmm"])
-        reloaded.load(str(dest))
+        reloaded.load(
+            str(dest),
+            expected_timeframe="1Day",
+            expected_symbol=TEST_SYMBOL,
+            expected_n_features=fitted_engine._n_features,
+        )
         assert reloaded.n_regimes == fitted_engine.n_regimes
         assert reloaded.training_timeframe == "1Day"
         assert reloaded.training_symbol == TEST_SYMBOL
@@ -491,3 +638,215 @@ class TestInMemoryCallersUnaffected:
     def test_backtester_fit_call_shape_unchanged(self):
         from core import backtester
         assert "engine.fit(is_features)" in inspect.getsource(backtester)
+
+
+# ---------------------------------------------------------------------------
+# Auto-retrain boundary + stale-artifact ordering
+# ---------------------------------------------------------------------------
+
+class _Harness:
+    """
+    Bare Orchestrator wired for _load_or_train_hmm only.
+
+    _train_hmm and market_data are mocks, so "not called" is a real assertion:
+    a provenance refusal must reach neither. No client, no network, no fit.
+    """
+
+    def __init__(self, tmp_path, payload=None, age_days=0, config=None):
+        self.dir = tmp_path
+        self.path = tmp_path / "hmm_model.pkl"
+        if payload is not None:
+            _write(self.path, payload)
+            if age_days:
+                old = time.time() - age_days * 86400
+                os.utime(self.path, (old, old))
+        self.digest_before = (
+            hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if self.path.exists() else None
+        )
+        self.mtime_before = self.path.stat().st_mtime_ns if self.path.exists() else None
+
+        orc = object.__new__(Orchestrator)
+        orc.config = config or {"hmm": {}, "system": {}, "broker": {}}
+        orc._model_path = str(self.path)
+        orc._model_max_age_days = 7
+        orc._primary = TEST_SYMBOL
+        orc.market_data = MagicMock(name="market_data")
+        orc._train_hmm = MagicMock(name="_train_hmm", return_value="RETRAINED")
+        orc.feature_engineer = MagicMock(name="feature_engineer")
+        self.orc = orc
+
+    def assert_artifact_unchanged(self):
+        assert self.path.exists(), "artifact was deleted"
+        assert hashlib.sha256(self.path.read_bytes()).hexdigest() == self.digest_before
+        assert self.path.stat().st_mtime_ns == self.mtime_before
+
+    def assert_no_retrain_and_no_fetch(self):
+        assert not self.orc._train_hmm.called, "provenance refusal triggered a retrain"
+        assert not self.orc.market_data.get_latest_bars.called, (
+            "provenance refusal fetched market data"
+        )
+        assert not self.orc.market_data.method_calls, (
+            f"market_data was touched: {self.orc.market_data.method_calls}"
+        )
+
+
+class TestAutoRetrainBoundary:
+    """
+    The critical fix. A ModelProvenanceError must abort startup — never reach
+    the broad handler that retrains, fetches data, and overwrites the file.
+    """
+
+    def test_provenance_refusal_propagates(self, tmp_path):
+        h = _Harness(tmp_path, _legacy_payload())
+        with pytest.raises(ModelProvenanceError):
+            h.orc._load_or_train_hmm()
+
+    def test_provenance_refusal_does_not_retrain(self, tmp_path):
+        h = _Harness(tmp_path, _legacy_payload())
+        with pytest.raises(ModelProvenanceError):
+            h.orc._load_or_train_hmm()
+        h.assert_no_retrain_and_no_fetch()
+
+    def test_provenance_refusal_does_not_fetch_market_data(self, tmp_path):
+        h = _Harness(tmp_path, _v1_payload("1Hour", TEST_SYMBOL))
+        with pytest.raises(ModelProvenanceError):
+            h.orc._load_or_train_hmm()
+        h.assert_no_retrain_and_no_fetch()
+
+    def test_provenance_refusal_does_not_modify_the_artifact(self, tmp_path):
+        h = _Harness(tmp_path, _v1_payload("1Day", "OTHERSYM"))
+        with pytest.raises(ModelProvenanceError):
+            h.orc._load_or_train_hmm()
+        h.assert_artifact_unchanged()
+
+    def test_ordinary_corruption_still_retrains(self, tmp_path):
+        """Recovery for genuine corruption is preserved."""
+        h = _Harness(tmp_path)
+        h.path.write_bytes(b"not a pickle")
+        h.orc._train_hmm.reset_mock()
+        assert h.orc._load_or_train_hmm() == "RETRAINED"
+        assert h.orc._train_hmm.called
+
+    def test_missing_artifact_still_trains_from_scratch(self, tmp_path):
+        h = _Harness(tmp_path)          # no payload written
+        assert h.orc._load_or_train_hmm() == "RETRAINED"
+        assert h.orc._train_hmm.called
+
+    def test_valid_fresh_artifact_is_returned_not_retrained(self, tmp_path):
+        h = _Harness(tmp_path, _v1_payload("1Day", TEST_SYMBOL), age_days=0)
+        result = h.orc._load_or_train_hmm()
+        assert result != "RETRAINED"
+        assert isinstance(result, HMMEngine)
+        assert result.training_timeframe == "1Day"
+        assert not h.orc._train_hmm.called
+
+
+class TestStaleArtifactOrdering:
+    """
+    The loophole Step 19 found: staleness was checked BEFORE load(), so a
+    stale artifact was retrained without its provenance ever being read.
+
+    The real artifact is >97 days old against a 7-day threshold, so without
+    this ordering fix enforcement would never fire on this machine.
+    """
+
+    def test_provenance_is_checked_before_the_staleness_decision(self):
+        body = inspect.getsource(Orchestrator._load_or_train_hmm)
+        assert body.index("hmm.load(") < body.index("st_mtime"), (
+            "staleness is still evaluated before provenance"
+        )
+
+    # -- the required 6-row matrix -----------------------------------------
+
+    def test_valid_fresh_loads(self, tmp_path):
+        h = _Harness(tmp_path, _v1_payload("1Day", TEST_SYMBOL), age_days=1)
+        result = h.orc._load_or_train_hmm()
+        assert isinstance(result, HMMEngine)
+        assert not h.orc._train_hmm.called
+
+    def test_valid_stale_retrains(self, tmp_path):
+        """Existing staleness policy is preserved for a VALID artifact."""
+        h = _Harness(tmp_path, _v1_payload("1Day", TEST_SYMBOL), age_days=99)
+        assert h.orc._load_or_train_hmm() == "RETRAINED"
+        assert h.orc._train_hmm.called
+
+    def test_legacy_fresh_refuses_without_retrain(self, tmp_path):
+        h = _Harness(tmp_path, _legacy_payload(), age_days=1)
+        with pytest.raises(ModelProvenanceError, match="LEGACY"):
+            h.orc._load_or_train_hmm()
+        h.assert_no_retrain_and_no_fetch()
+        h.assert_artifact_unchanged()
+
+    def test_legacy_stale_refuses_without_retrain(self, tmp_path):
+        """
+        The case that matters most: the real artifact's shape. Staleness must
+        NOT become a bypass around the provenance boundary.
+        """
+        h = _Harness(tmp_path, _legacy_payload(), age_days=99)
+        with pytest.raises(ModelProvenanceError, match="LEGACY"):
+            h.orc._load_or_train_hmm()
+        h.assert_no_retrain_and_no_fetch()
+        h.assert_artifact_unchanged()
+
+    def test_mismatched_fresh_refuses_without_retrain(self, tmp_path):
+        h = _Harness(tmp_path, _v1_payload("1Hour", TEST_SYMBOL), age_days=1)
+        with pytest.raises(ModelProvenanceError):
+            h.orc._load_or_train_hmm()
+        h.assert_no_retrain_and_no_fetch()
+        h.assert_artifact_unchanged()
+
+    def test_mismatched_stale_refuses_without_retrain(self, tmp_path):
+        h = _Harness(tmp_path, _v1_payload("1Hour", TEST_SYMBOL), age_days=99)
+        with pytest.raises(ModelProvenanceError):
+            h.orc._load_or_train_hmm()
+        h.assert_no_retrain_and_no_fetch()
+        h.assert_artifact_unchanged()
+
+
+class TestMigrationPathPreserved:
+    """
+    `--mode train-only` remains the operator-controlled recovery path. Never
+    executed against real data here — mocks and tmp_path only.
+    """
+
+    def test_train_only_never_loads_the_existing_artifact(self):
+        body = inspect.getsource(Orchestrator.run_train_only)
+        assert ".load(" not in body
+        assert "_load_or_train_hmm" not in body
+        assert "_startup" not in body
+
+    def test_train_only_saves_with_daily_provenance(self):
+        body = inspect.getsource(Orchestrator.run_train_only)
+        assert "timeframe=TRAINING_TIMEFRAME" in body
+        assert "symbol=training_symbol" in body
+        assert "hmm.save(self._model_path)" in body
+
+    def test_train_only_produces_a_loadable_v1_artifact(
+        self, fitted_engine, tmp_path
+    ):
+        """
+        End-to-end on the write/read pair train-only relies on: fit with
+        provenance, atomic save, then a load that now enforces it.
+        """
+        fitted_engine.training_timeframe = canonicalize_timeframe(TRAINING_TIMEFRAME)
+        fitted_engine.training_symbol = TEST_SYMBOL
+        dest = tmp_path / "hmm_model.pkl"
+        fitted_engine.save(str(dest))
+
+        engine = HMMEngine({})
+        engine.load(
+            str(dest),
+            expected_timeframe=TRAINING_TIMEFRAME,
+            expected_symbol=TEST_SYMBOL,
+            expected_n_features=fitted_engine._n_features,
+        )
+        assert engine.artifact_schema_version == 1
+        assert engine.training_timeframe == "1Day"
+
+    def test_refusal_message_names_the_recovery_command(self, engine, tmp_path):
+        for payload in (_legacy_payload(), _v1_payload("1Hour", TEST_SYMBOL)):
+            path = _write(tmp_path / "a.pkl", payload)
+            with pytest.raises(ModelProvenanceError) as exc:
+                _load(engine, path)
+            assert "train-only" in str(exc.value)

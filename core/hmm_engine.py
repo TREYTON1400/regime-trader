@@ -28,6 +28,19 @@ from scipy.special import logsumexp
 
 logger = logging.getLogger(__name__)
 
+
+class ModelProvenanceError(Exception):
+    """
+    A persisted model's provenance is missing, malformed, or does not match
+    what the runtime expects.
+
+    Deliberately its own type rather than ValueError: the orchestrator must
+    catch this separately from ordinary pickle/corruption failures, which are
+    recoverable by retraining. A provenance failure is NOT recoverable that
+    way — auto-retraining would fetch market data and overwrite the very
+    artifact whose provenance was in question. It must abort instead.
+    """
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -653,31 +666,174 @@ class HMMEngine:
             self.training_timeframe, self.training_symbol,
         )
 
-    def load(self, path: str) -> None:
+    @classmethod
+    def _validate_provenance(
+        cls,
+        payload: dict,
+        path: str,
+        expected_timeframe: str,
+        expected_symbol: str,
+        expected_n_features: int,
+    ) -> None:
         """
-        Load a previously saved engine from disk.
+        Refuse a payload whose provenance is absent, malformed, or mismatched.
+
+        Every failure raises ModelProvenanceError with an actionable message.
+        Nothing is repaired, upgraded, or inferred: an artifact that cannot
+        prove what it was trained on is not usable for inference.
+
+        Raises:
+            ModelProvenanceError: on any provenance problem.
+        """
+        # Local import — see fit() for why this is not module-level.
+        from core.market_data import canonicalize_timeframe
+
+        retrain_hint = (
+            "Retrain explicitly with:  python main.py --mode train-only"
+        )
+
+        # --- schema version -------------------------------------------------
+        if "artifact_schema_version" not in payload:
+            raise ModelProvenanceError(
+                f"{path} is a LEGACY model artifact: it records no "
+                f"artifact_schema_version, so the timeframe and symbol it was "
+                f"trained on cannot be established. Refusing to use it for "
+                f"inference rather than assuming its provenance. {retrain_hint}"
+            )
+
+        version = payload["artifact_schema_version"]
+        # bool is an int subclass; reject it explicitly.
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise ModelProvenanceError(
+                f"{path} has a malformed artifact_schema_version "
+                f"(type {type(version).__name__}); expected an integer. "
+                f"{retrain_hint}"
+            )
+        if version < 1:
+            raise ModelProvenanceError(
+                f"{path} has an invalid artifact_schema_version ({version}); "
+                f"expected {cls.ARTIFACT_SCHEMA_VERSION}. {retrain_hint}"
+            )
+        if version > cls.ARTIFACT_SCHEMA_VERSION:
+            raise ModelProvenanceError(
+                f"{path} was written with artifact_schema_version {version}, "
+                f"newer than this code understands "
+                f"({cls.ARTIFACT_SCHEMA_VERSION}). Refusing to guess at its "
+                f"contents — upgrade the code, or {retrain_hint.lower()}"
+            )
+
+        # --- timeframe ------------------------------------------------------
+        stored_tf = payload.get("training_timeframe")
+        if not isinstance(stored_tf, str) or not stored_tf.strip():
+            raise ModelProvenanceError(
+                f"{path} has a missing or malformed training_timeframe "
+                f"(type {type(stored_tf).__name__}); expected a timeframe "
+                f"string. {retrain_hint}"
+            )
+        try:
+            canonical_stored = canonicalize_timeframe(stored_tf)
+        except ValueError as exc:
+            raise ModelProvenanceError(
+                f"{path} records training_timeframe {stored_tf!r}, which is "
+                f"not a supported timeframe ({exc}). {retrain_hint}"
+            ) from None
+        # Expected side canonicalized too, so "day" matches an artifact's
+        # "1Day". Compared as strings — never as TimeFrame objects, which have
+        # no usable __eq__.
+        canonical_expected = canonicalize_timeframe(expected_timeframe)
+        if canonical_stored != canonical_expected:
+            raise ModelProvenanceError(
+                f"{path} was trained on {canonical_stored} bars but the "
+                f"runtime expects {canonical_expected}. A model fitted at one "
+                f"frequency must not be used for inference at another. "
+                f"{retrain_hint}"
+            )
+
+        # --- symbol ---------------------------------------------------------
+        stored_sym = payload.get("training_symbol")
+        if not isinstance(stored_sym, str) or not stored_sym.strip():
+            raise ModelProvenanceError(
+                f"{path} has a missing or malformed training_symbol "
+                f"(type {type(stored_sym).__name__}); expected a symbol "
+                f"string. {retrain_hint}"
+            )
+        # Exact comparison. No ticker aliasing, no case folding — two
+        # different symbol strings are two different training universes.
+        if stored_sym != expected_symbol:
+            raise ModelProvenanceError(
+                f"{path} was trained on {stored_sym!r} but the runtime "
+                f"expects {expected_symbol!r}. {retrain_hint}"
+            )
+
+        # --- feature count --------------------------------------------------
+        stored_nf = payload.get("n_features")
+        if isinstance(stored_nf, bool) or not isinstance(stored_nf, int) or stored_nf <= 0:
+            raise ModelProvenanceError(
+                f"{path} has a missing or malformed n_features "
+                f"({stored_nf!r}); expected a positive integer. {retrain_hint}"
+            )
+        if stored_nf != expected_n_features:
+            raise ModelProvenanceError(
+                f"{path} was trained on {stored_nf} features but the current "
+                f"feature schema produces {expected_n_features}. The feature "
+                f"set changed since this model was fitted. {retrain_hint}"
+            )
+
+    def load(
+        self,
+        path: str,
+        *,
+        expected_timeframe: str,
+        expected_symbol: str,
+        expected_n_features: int,
+    ) -> None:
+        """
+        Load a previously saved engine from disk, enforcing its provenance.
 
         Stability-filter state is reset to a clean slate after loading.
 
-        Provenance fields are read opportunistically and are NOT enforced
-        here. A legacy artifact written before provenance tracking has no
-        artifact_schema_version and no training_timeframe/training_symbol;
-        it loads exactly as before, with those attributes left as None.
-        Missing, malformed, or mismatched provenance does not raise in this
-        version — matching an artifact's training frequency against the
-        runtime frequency is a separate, later change.
+        The expectations are REQUIRED keyword arguments and must be supplied
+        by the caller. They are deliberately not read from config here: the
+        caller knows what frequency, symbol, and feature schema the runtime
+        will actually use, and making them explicit means a model cannot be
+        loaded without someone declaring what it is expected to be.
+
+        Nothing is mutated until validation passes, so a refused artifact
+        leaves this engine untouched.
 
         Args:
             path: File path of the .pkl to load.
+            expected_timeframe: Timeframe the runtime will use. Any supported
+                alias; canonicalized before comparison, so "day" matches an
+                artifact recorded as "1Day".
+            expected_symbol: Symbol the runtime will trade/infer on. Compared
+                exactly — no aliasing, no case folding.
+            expected_n_features: Width of the current feature schema.
+
+        Raises:
+            ModelProvenanceError: provenance is absent (legacy artifact),
+                malformed, unsupported, or does not match the expectations.
+                Not a subclass of the ordinary load errors, so callers can
+                distinguish "this model is wrong for this runtime" from
+                "this file is corrupt".
+            Exception: ordinary unpickling/IO failures propagate unchanged.
         """
         with open(path, "rb") as fh:
             payload: dict = pickle.load(fh)
 
-        # Provenance: optional metadata only. .get() so a legacy payload is
-        # indistinguishable in behaviour from today.
-        self.artifact_schema_version = payload.get("artifact_schema_version")
-        self.training_timeframe = payload.get("training_timeframe")
-        self.training_symbol = payload.get("training_symbol")
+        # Validate BEFORE touching any instance state, so a refusal cannot
+        # leave the engine half-populated.
+        self._validate_provenance(
+            payload,
+            path,
+            expected_timeframe=expected_timeframe,
+            expected_symbol=expected_symbol,
+            expected_n_features=expected_n_features,
+        )
+
+        self.artifact_schema_version = payload["artifact_schema_version"]
+        self.training_timeframe = payload["training_timeframe"]
+        self.training_symbol = payload["training_symbol"]
 
         self.model = payload["model"]
         self.n_regimes = payload["n_regimes"]
