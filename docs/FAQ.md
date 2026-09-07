@@ -2,35 +2,137 @@
 
 **Audience:** Operators and developers  
 **System:** HMM-based regime-detection trading bot  
-**Last Updated:** 2026-05-11
+**Last Updated:** 2026-09-06
 
 ---
 
 ## 1. How do I switch from paper to live trading?
 
-Set `paper_trading: false` in `config/settings.yaml`:
+> **Read this first.** Completing the configuration below makes the code
+> *mechanically capable of requesting* live mode. It is **not** approval, and it
+> is **not** evidence that this bot is ready for real capital. Readiness
+> criteria for real-money trading are **not defined in this repository** and
+> remain an open decision. See §1a below.
 
-```yaml
-broker:
-  paper_trading: false
+### Credential source
+
+Alpaca credentials come from **`.env`** in the project root — *not* from
+`config/credentials.yaml`. That file holds only optional alert credentials
+(SMTP and webhook) and has nothing to do with broker authentication.
+
+```
+ALPACA_API_KEY=<your key id>
+ALPACA_SECRET_KEY=<your secret>
+ALPACA_PAPER=<true | false | omit the line>
 ```
 
-On the next startup the bot will prompt:
+Keep `.env` at mode `600` and never commit it. It is gitignored.
+
+### The two mode inputs must agree
+
+The trading destination is decided by **two independent safety inputs**:
+
+| Input | Location |
+|---|---|
+| `broker.paper_trading` | `config/settings.yaml` |
+| `ALPACA_PAPER` | environment or `.env` |
+
+Neither overrides the other. If both express an opinion and they **disagree,
+startup is refused** — the system will not guess which one you meant.
+
+| `paper_trading` | `ALPACA_PAPER` | Result |
+|---|---|---|
+| `true` | `true` | PAPER |
+| `true` | unset / empty | PAPER |
+| `true` | `false` | **REFUSED — conflicting mode configuration** |
+| `false` | `true` | **REFUSED — conflicting mode configuration** |
+| `false` | `false` | LIVE request → typed confirmation required |
+| `false` | unset / empty | LIVE request → typed confirmation required |
+| any | anything else | **REFUSED — unrecognized `ALPACA_PAPER` value** |
+
+Accepted spellings are `true` / `1` / `yes` / `on` and `false` / `0` / `no` /
+`off`, case-insensitive. Any other non-empty value is refused rather than
+guessed. Unset or empty means "no environment opinion" and defers to
+`settings.yaml`.
+
+### Mechanical steps to request live mode
+
+1. Set `broker.paper_trading: false` in `config/settings.yaml`.
+2. Either set `ALPACA_PAPER=false` in `.env`, **or remove that line entirely.**
+   Leaving it at `true` produces a conflict refusal.
+3. Place live Alpaca credentials in `.env`.
+4. Decide `system.dry_run` deliberately — see §1b.
+5. Start from an **interactive terminal**.
+
+On startup you are prompted:
 
 ```
-Type "YES I UNDERSTAND THE RISKS" to confirm live trading:
+  Type 'YES I UNDERSTAND THE RISKS' to confirm:
 ```
 
-You must type the phrase exactly. If you do not confirm, the bot exits without connecting.
+The phrase must match exactly, though surrounding whitespace is trimmed.
+Anything else — an empty line, EOF, or Ctrl-C — refuses startup.
 
-**Prerequisites before switching:**
-- Run paper trading for at least 2–4 weeks in current market conditions
-- Run `python main.py --mode backtest` and `--mode stress-test` and review results
-- Set `risk.max_risk_per_trade` to a conservative value (1–2%)
-- Confirm `max_dd_from_peak` is set appropriately (10% is the default hard stop)
-- Verify credentials in `config/credentials.yaml` point to a live (non-paper) Alpaca account
+### What refuses startup
 
-> **Never run live trading without a thorough paper trading validation period. The peak drawdown halt is your last line of defense.**
+Every case below is rejected **before any Alpaca client is constructed**, so a
+refused session never authenticates and never places an order:
+
+- `paper_trading` and `ALPACA_PAPER` explicitly disagree.
+- `ALPACA_PAPER` holds an unrecognized value. The offending value is **not**
+  echoed back, in case a credential was pasted into the wrong variable.
+- **Noninteractive live request.** If live mode is requested and stdin is not
+  an interactive TTY, startup is refused. `cron`, `nohup`, `systemd`, CI, and
+  piped input therefore cannot reach live mode.
+- **Known key/mode mismatch.** Alpaca key IDs are conventionally prefixed by
+  environment: `PK…` for paper, `AK…` for live. Paper mode holding an
+  `AK`-prefixed key, or live mode holding a `PK`-prefixed key, is refused.
+  This is a *diagnostic* — Alpaca would reject the pairing at its own endpoint
+  regardless, so the check turns an opaque authentication failure into an
+  actionable message.
+- The wrong confirmation phrase, or no confirmation.
+- `trading_halted.lock` exists (see §2), or another instance is already running.
+
+An **unrecognized** key prefix produces a warning only, never a refusal, and is
+**not** treated as proof of which environment a key belongs to. The prefix
+convention is Alpaca's, not a contract, and may change.
+
+### 1a. Is the mechanical configuration the same as being ready?
+
+**No.**
+
+Satisfying every step above means only that the code will *accept* a live-mode
+request. It says nothing about whether the strategy, the risk controls, or the
+operator are ready for real capital.
+
+This repository deliberately **does not define** go-live criteria — no minimum
+paper-trading period, no performance or drawdown threshold, no capital limit,
+no approval checklist. That decision is unresolved and lives outside this
+document. Nothing in this FAQ constitutes authorization.
+
+### 1b. Does dry-run affect this?
+
+`system.dry_run` and the paper/live setting are **separate safety axes**:
+
+| Axis | Controlled by | Governs |
+|---|---|---|
+| Destination | `paper_trading` + `ALPACA_PAPER` | *which account* orders would reach |
+| Mutation | `system.dry_run` + `--mode dry-run` | *whether orders are sent at all* |
+
+`system.dry_run: true` is a **non-overridable safety floor**:
+
+```
+effective dry-run = (--mode dry-run) OR (system.dry_run)
+```
+
+An input can only *add* suppression, never clear it. In particular,
+**`--mode live` does not clear `system.dry_run: true`** — broker mutations stay
+suppressed and a `CRITICAL` line is logged saying so.
+
+Dry-run does **not** force a paper connection. With live configuration and
+`system.dry_run: true` the system still resolves to live, still requires the
+typed confirmation, and still authenticates against the live account. It simply
+submits, modifies, cancels, and closes nothing.
 
 ---
 

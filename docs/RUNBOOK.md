@@ -47,16 +47,20 @@
 
 ## 2. Starting the Bot
 
-Run these commands from the project root: `/Applications/AI Trading Bot/regime-trader/`
+Run these commands from the project root.
 
 ```bash
+cd ~/Developer/regime-trader
+
 # Step 1 — Train first if model is missing or older than 7 days
 python main.py --mode train-only
 
 # Step 2 — Dry-run to verify the full pipeline before committing
 python main.py --mode dry-run
 
-# Step 3 — Start paper trading (default: paper_trading: true in settings.yaml)
+# Step 3 — Start trading. Destination comes from broker.paper_trading in
+#          settings.yaml AND ALPACA_PAPER in .env, which must not disagree.
+#          Default configuration is PAPER. See §9a before changing it.
 python main.py --mode live
 
 # Step 4 — Start web dashboard in a separate terminal
@@ -67,7 +71,19 @@ streamlit run streamlit_app.py
 python main.py --mode status
 ```
 
-> **Note:** Never skip the dry-run step on first startup after configuration changes. The dry-run validates data feed connectivity, model load, and the full risk chain without placing any orders.
+> **Note:** Never skip the dry-run step on first startup after configuration changes.
+> The dry-run validates data feed connectivity, model load, and the full risk chain
+> without placing any orders.
+>
+> Dry-run and paper/live are **separate safety axes.** `--mode dry-run` and
+> `system.dry_run` suppress broker *mutations*; `broker.paper_trading` and
+> `ALPACA_PAPER` decide the *destination account*. Dry-run does **not** force a
+> paper connection.
+>
+> `system.dry_run: true` is a **non-overridable floor** — effective dry-run is
+> `(--mode dry-run) OR (system.dry_run)`, so **`--mode live` cannot clear it.**
+> With it set, no order is submitted, modified, cancelled, or closed even under
+> `--mode live`, and a `CRITICAL` line is logged saying so.
 
 ---
 
@@ -223,7 +239,17 @@ python main.py --mode train-only
 
 ## 7. Configuration Changes
 
-All configuration lives in `config/settings.yaml`. Credentials are in `config/credentials.yaml`.
+All runtime configuration lives in `config/settings.yaml`.
+
+**Credentials are split by purpose:**
+
+| What | Where | Loaded by |
+|------|-------|-----------|
+| Alpaca broker credentials — `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`, `ALPACA_PAPER` | project-root `.env` | `core/alpaca_client.py`, from the environment |
+| Optional alert credentials — SMTP, Slack/Discord webhooks | `config/credentials.yaml` | `core/alerts.py` |
+
+`config/credentials.yaml` is **not** the Alpaca credential source. No broker key
+is ever read from it.
 
 **Procedure for any config change:**
 1. Edit the relevant file
@@ -276,16 +302,69 @@ python main.py --mode dry-run
 
 ## 9. Credential Rotation
 
-1. Update `config/credentials.yaml` with new Alpaca API key and secret
-2. Restart the bot:
+Alpaca broker credentials live in the **project-root `.env`** file, not in
+`config/credentials.yaml`. Rotating them means editing `.env`.
+
+1. Issue new credentials in the Alpaca dashboard.
+2. Update the values in project-root `.env`:
+   ```
+   ALPACA_API_KEY=<new key id>
+   ALPACA_SECRET_KEY=<new secret>
+   ```
+   Leave `ALPACA_PAPER` alone unless you are deliberately changing the trading
+   destination — see §9a. Never paste a credential into `ALPACA_PAPER`.
+3. Confirm the new key matches the configured mode. Alpaca key IDs are
+   conventionally prefixed by environment (`PK…` paper, `AK…` live), and a known
+   mismatch — paper mode with an `AK` key, or live mode with a `PK` key — refuses
+   startup before any client is constructed. An *unrecognized* prefix only warns
+   and is not treated as proof of environment.
+4. Restart the bot:
    ```bash
    kill -TERM $(cat regime_trader.pid)
    python main.py --mode live
    ```
-3. The old session terminates cleanly; new session authenticates with new credentials
-4. The PID file ensures no duplicate sessions start simultaneously
+5. The old session terminates cleanly; the new session authenticates with the new
+   credentials. The PID file prevents duplicate sessions starting simultaneously.
+6. Verify in `logs/main.log` that the health check passed and that the logged
+   trading mode is the one you intended.
 
-> **Security note:** `config/credentials.yaml` should be mode `600` and excluded from version control. Verify `.gitignore` includes `config/credentials.yaml`.
+> **Security note.** Keep project-root `.env` owner-only:
+>
+> ```bash
+> chmod 600 .env
+> ```
+>
+> Git does **not** track file permissions for this file — `.env` is gitignored and
+> untracked, so the mode exists only on this filesystem. It must be re-established
+> by hand on a fresh machine or a fresh clone. Verify `.gitignore` still lists
+> `.env`, and never commit it.
+>
+> `config/credentials.yaml` (optional alert credentials only) should also be mode
+> `600` and gitignored, but rotating Alpaca keys does not involve it.
+
+---
+
+## 9a. Changing the Trading Destination (paper / live)
+
+`broker.paper_trading` in `settings.yaml` and `ALPACA_PAPER` in `.env` are
+**independent safety inputs**. Neither overrides the other:
+
+- If both are set and they **disagree, startup is refused** rather than silently
+  resolved.
+- A **malformed** `ALPACA_PAPER` value refuses startup; the offending value is not
+  echoed back.
+- Omitting `ALPACA_PAPER` means "no environment opinion" and defers to
+  `settings.yaml`.
+- A **known `PK`/`AK` key-prefix mismatch** refuses startup.
+- Live mode requires an **interactive TTY** and the exact typed confirmation
+  phrase. A noninteractive session — `cron`, `nohup`, `systemd`, CI, piped
+  stdin — is refused before any client is constructed.
+
+> Being **mechanically able to request live mode is not authorization** and is not
+> evidence that the system is ready for real capital.
+
+Full procedure and the complete resolution matrix: **FAQ §1**, with the
+readiness boundary in **FAQ §1a**.
 
 ---
 
@@ -304,7 +383,13 @@ python main.py --mode compare
 python main.py --mode stress-test
 ```
 
-Review all three outputs. Do not proceed to live trading if the stress test shows ruin-level drawdowns or if the walk-forward Sharpe ratio is below 0.5.
+Review all three outputs before considering live trading.
+
+> **This runbook does not define go-live criteria.** There is no minimum
+> paper-trading period, performance or drawdown threshold, capital limit, or
+> approval checklist recorded here — that decision is unresolved and lives outside
+> this document. Running these three commands is an evaluation step, not an
+> approval gate. See **FAQ §1a**.
 
 ---
 
@@ -334,7 +419,8 @@ Review all three outputs. Do not proceed to live trading if the stress test show
 | `state_snapshot.json` | Last known bot state (positions, equity, CB state) |
 | `models/hmm_model.pkl` | Trained HMM model file |
 | `config/settings.yaml` | All system configuration |
-| `config/credentials.yaml` | Alpaca API credentials (keep secret) |
+| `.env` | **Alpaca broker credentials** — keep mode `600`, gitignored |
+| `config/credentials.yaml` | Optional alert credentials only (SMTP, webhooks) — *not* Alpaca keys |
 | `logs/main.log` | System events, errors, daily summary |
 | `logs/trades.log` | All trade executions |
 | `logs/alerts.log` | All alert events |

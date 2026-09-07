@@ -4,7 +4,14 @@
 # ============================================================
 
 broker:
-  paper_trading: true              # true = paper, false = live (dangerous)
+  # Trading DESTINATION. This and ALPACA_PAPER in .env are INDEPENDENT safety
+  # inputs: if both are set and disagree, startup is REFUSED rather than
+  # silently resolved. Omitting ALPACA_PAPER defers to this value. Setting
+  # false only REQUESTS live -- interactive typed confirmation is still
+  # required, a noninteractive session (cron/CI/piped stdin) is refused, and
+  # a known PK/AK key-prefix mismatch is refused. Mechanically requesting
+  # live is NOT approval for real capital. See docs/FAQ.md section 1.
+  paper_trading: true              # true = paper, false = live request (dangerous)
   limit_order_offset_pct: 0.001    # 0.1% offset for limit orders above/below mid
   order_timeout_seconds: 30        # Cancel unfilled limit after this many seconds
   default_rr_ratio: 2.0            # Take profit = entry + rr_ratio * abs(entry - stop)
@@ -99,7 +106,12 @@ system:
   bar_timeframe: "5Min"            # Main loop bar size (live loop)
   retrain_day: "Monday"            # Day of week to check for weekly retrain
   pid_file: "regime_trader.pid"    # Written on startup, deleted on clean shutdown
-  dry_run: false                   # Orders submitted (paper_trading: true above)
+  # Suppresses ALL broker mutations (submit / modify / cancel / close) while
+  # the rest of the pipeline runs. Non-overridable SAFETY FLOOR: effective
+  # dry-run is (--mode dry-run) OR (this value), so --mode live CANNOT clear
+  # it. Controls MUTATION only -- it does not change the paper/live
+  # destination selected by broker.paper_trading above.
+  dry_run: false                   # false = orders submitted to the selected account
   max_bars_without_data: 3         # Pause signals after this many missed bars
   docs_dir: "docs/"                # Documentation directory
   integration_test_symbol: "SPY"   # Symbol used for integration tests
