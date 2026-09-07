@@ -62,7 +62,28 @@ class TradeSignal:
     sector: str = "unknown"
     bid: float = 0.0
     ask: float = 0.0
+    #: LOCAL signal-creation time, seconds since the epoch. Consumed only by
+    #: is_duplicate() as a dedup window (`now - ts < duplicate_window_seconds`)
+    #: and for observability. It is NOT provenance and must never be used to
+    #: judge freshness -- it measures how long ago the signal was built, not
+    #: how old the data behind it is. The two fields below are authoritative.
     timestamp: float = field(default_factory=time.time)
+
+    #: Newest venue market observation behind this decision (R2-A3), tz-aware
+    #: UTC, or None when unknown. Equity: the daily bar timestamp. Crypto: the
+    #: crypto daily bar timestamp -- a different feed and a different clock.
+    market_data_asof: Optional["pd.Timestamp"] = None
+
+    #: Market observation behind the regime that authorised this decision
+    #: (R2-A3), tz-aware UTC, or None when unknown. Always an EQUITY daily
+    #: observation today, because the regime comes from the equity HMM even
+    #: when the crypto path borrows it.
+    #:
+    #: None means UNKNOWN on both fields, and unknown fails closed at an
+    #: exposure-increasing execution boundary. Neither is ever back-filled
+    #: from `timestamp` or from the local clock.
+    regime_asof: Optional["pd.Timestamp"] = None
+
     # Optional enrichment fields set by Phase 6 broker layer
     regime_name: str = ""
     confidence: float = 0.0

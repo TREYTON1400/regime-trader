@@ -84,12 +84,37 @@ def _make_broker_position(symbol="SPY", qty=10.0, **kw) -> BrokerPosition:
     )
 
 
+
+
+def _fresh_provenance():
+    """
+    Truthful, currently-fresh provenance for an exposure-increasing signal
+    (R2-A3).
+
+    Derived from the latest completed NYSE session rather than a fixed date,
+    so it is self-correcting and can never itself go stale. Without it the
+    executor's freshness backstop refuses these entries -- correctly, since a
+    signal with no provenance has unknown age -- and these tests would stop
+    measuring what they were written for.
+    """
+    from datetime import datetime, timezone
+
+    import pandas as pd
+
+    from core.trading_calendar import NYSE_TZ, latest_completed_nyse_session
+
+    session = latest_completed_nyse_session(datetime.now(timezone.utc))
+    return pd.Timestamp(f"{session} 00:00", tz=NYSE_TZ).tz_convert("UTC")
+
+
 def _make_signal(symbol="SPY", side="buy", entry=450.0, stop=441.0, weight=0.10) -> TradeSignal:
+    _asof = _fresh_provenance()
     return TradeSignal(
         symbol=symbol, side=side,
         entry_price=entry, stop_loss=stop,
         proposed_weight=weight,
         sector="etf", bid=449.5, ask=450.5,
+        market_data_asof=_asof, regime_asof=_asof,
         regime_name="low_vol", confidence=0.80, leverage=1.0,
     )
 

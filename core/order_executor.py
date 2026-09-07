@@ -8,9 +8,9 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Callable, Optional
 
 from alpaca.trading.requests import (
     LimitOrderRequest,
@@ -23,6 +23,12 @@ from alpaca.trading.enums import OrderSide as alpaca_OrderSide
 from alpaca.trading.enums import OrderClass, TimeInForce
 
 from core.alpaca_client import AlpacaClient
+from core.data_freshness import (
+    StaleMarketDataError,
+    StaleRegimeError,
+    assert_market_data_asof_fresh,
+    assert_regime_fresh,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -173,6 +179,7 @@ class OrderExecutor:
         logger=None,
         *,
         dry_run: bool = False,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -184,6 +191,14 @@ class OrderExecutor:
             config:       Full application config dict.  Reads broker sub-section.
             logger:       Optional TradeLogger or stdlib logger.  All calls are
                           guarded so None is safe.
+            now_fn:       Keyword-only. Callable returning the current
+                          timezone-aware time, used only by the freshness
+                          backstop. Injected rather than read inline so the
+                          backstop is deterministically testable -- a
+                          pd.Timestamp.now() buried in each mutation method
+                          could not be frozen, and an untestable time source
+                          is how a delayed-signal check quietly stops working.
+                          Defaults to datetime.now(timezone.utc).
             dry_run:      Keyword-only. When True, every broker-mutating method
                           refuses with DryRunMutationError before contacting the
                           broker. Bound once here so a caller cannot omit it at an
@@ -200,6 +215,10 @@ class OrderExecutor:
         self._risk_manager = risk_manager
         self._logger = logger
         self._dry_run: bool = bool(dry_run)
+        self._now_fn: Callable[[], datetime] = (
+            now_fn if now_fn is not None
+            else (lambda: datetime.now(timezone.utc))
+        )
 
         # Pull broker sub-section if present
         bc = (config or {}).get("broker", config or {})
@@ -259,6 +278,97 @@ class OrderExecutor:
         )
 
     # ------------------------------------------------------------------
+    # Freshness backstop for exposure-increasing mutations (R2-A3)
+    # ------------------------------------------------------------------
+
+    def _refuse_if_stale_for_new_exposure(
+        self,
+        action: str,
+        symbol: str,
+        market_data_asof,
+        regime_asof,
+        *,
+        timeframe: str = "1Day",
+    ) -> None:
+        """
+        Refuse an exposure-INCREASING mutation whose provenance is stale.
+
+        The Orchestrator's A1 and A2 gates remain the primary mechanism and
+        are unchanged; a correctly written caller refuses early and this is
+        never reached. It fires only on a bypass, a delayed signal, or a retry
+        that aged out -- each an anomaly, hence CRITICAL rather than WARNING.
+
+        Time comes from the injected `self._now_fn`, evaluated HERE rather
+        than when the signal was built. That is the whole point: a decision
+        that was fresh at 09:30 can be stale by the time a limit order times
+        out and the market retry fires.
+
+        Asset class comes from `MarketData._is_crypto`, the repository's own
+        classifier, so equity provenance is judged by NYSE session semantics
+        and crypto by its 24/7 age bound. `regime_asof` is ALWAYS judged by
+        equity session semantics, because the regime comes from the equity
+        daily HMM even when the crypto path borrows it.
+
+        Both predicates are the ones committed for A1 and A2 -- no third rule.
+
+        Args:
+            action:           Mutation being attempted, for diagnostics.
+            symbol:           Ticker.
+            market_data_asof: Newest venue observation behind the decision.
+            regime_asof:      Observation behind the authorising regime.
+            timeframe:        For diagnostics.
+
+        Raises:
+            StaleMarketDataError: market-data provenance unknown or stale.
+            StaleRegimeError:     regime provenance unknown or stale.
+        """
+        from core.market_data import MarketData
+
+        now = self._now_fn()
+
+        try:
+            assert_market_data_asof_fresh(
+                market_data_asof,
+                now,
+                symbol=symbol,
+                timeframe=timeframe,
+                is_crypto=MarketData._is_crypto(symbol),
+            )
+        except StaleMarketDataError as exc:
+            self._log_stale_refusal(action, symbol, "market data", exc)
+            raise
+
+        try:
+            assert_regime_fresh(regime_asof, now, label=symbol)
+        except StaleRegimeError as exc:
+            self._log_stale_refusal(action, symbol, "regime", exc)
+            raise
+
+    def _log_stale_refusal(self, action: str, symbol: str, kind: str,
+                           exc: Exception) -> None:
+        """
+        Emit the durable record BEFORE the refusal propagates.
+
+        Several existing callers wrap executor calls in `except Exception`,
+        which would soften a bare raise into an error log, so the CRITICAL
+        line is what guarantees a trace. Carries no credential, account id,
+        balance or quantity.
+        """
+        message = (
+            "[STALE PROVENANCE] refusing %s for %s at the OrderExecutor "
+            "boundary: %s provenance is not fresh — no broker call was made. "
+            "The Orchestrator gates should have refused this earlier, so this "
+            "indicates a bypass, a delayed signal, or a retry that aged out. "
+            "%s"
+        )
+        logger.critical(message, action, symbol, kind, exc)
+        if self._logger is not None:
+            try:
+                self._logger.critical(message, action, symbol, kind, exc)
+            except Exception:  # pragma: no cover - logger is best-effort
+                pass
+
+    # ------------------------------------------------------------------
     # Public — signal-driven order submission
     # ------------------------------------------------------------------
 
@@ -281,6 +391,16 @@ class OrderExecutor:
             FillResult with success flag and the updated OrderRecord.
         """
         self._refuse_if_dry_run("submit_order", signal.symbol)
+
+        # Freshness backstop (R2-A3), BUY side only. A "sell" TradeSignal
+        # reduces exposure -- the crypto path emits Direction.FLAT -> "sell"
+        # -- and stale data must never trap the bot in a position.
+        if str(getattr(signal, "side", "")).lower() == "buy":
+            self._refuse_if_stale_for_new_exposure(
+                "submit_order", signal.symbol,
+                getattr(signal, "market_data_asof", None),
+                getattr(signal, "regime_asof", None),
+            )
 
         if not risk_decision.approved:
             raise ValueError(
@@ -403,6 +523,14 @@ class OrderExecutor:
             FillResult with success flag and the updated OrderRecord.
         """
         self._refuse_if_dry_run("submit_bracket_order", signal.symbol)
+
+        # Freshness backstop (R2-A3), BUY side only — see submit_order.
+        if str(getattr(signal, "side", "")).lower() == "buy":
+            self._refuse_if_stale_for_new_exposure(
+                "submit_bracket_order", signal.symbol,
+                getattr(signal, "market_data_asof", None),
+                getattr(signal, "regime_asof", None),
+            )
 
         if not risk_decision.approved:
             raise ValueError(
@@ -1003,6 +1131,19 @@ class OrderExecutor:
         """
         self._refuse_if_dry_run("_submit_market_retry", signal.symbol)
 
+        # Freshness backstop (R2-A3), re-evaluated AT RETRY TIME. This is the
+        # load-bearing case: submit_order polled for up to
+        # order_timeout_seconds before delegating here, so a decision that
+        # was fresh at first submission can have aged out. Relying on the
+        # original check would leave exactly the delayed-signal hole this
+        # step exists to close. BUY side only.
+        if alpaca_side == alpaca_OrderSide.BUY:
+            self._refuse_if_stale_for_new_exposure(
+                "_submit_market_retry", signal.symbol,
+                getattr(signal, "market_data_asof", None),
+                getattr(signal, "regime_asof", None),
+            )
+
         order_req = MarketOrderRequest(
             symbol=signal.symbol,
             qty=shares,
@@ -1098,6 +1239,9 @@ class OrderExecutor:
         qty: float,
         side: OrderSide,
         stop_loss: float = 0.0,
+        *,
+        market_data_asof=None,
+        regime_asof=None,
     ) -> OrderResult:
         """
         Submit a market order (backward-compat interface).
@@ -1112,6 +1256,13 @@ class OrderExecutor:
             OrderResult with fill details or error.
         """
         self._refuse_if_dry_run("submit_market_order", f"{symbol} qty={qty}")
+
+        # Freshness backstop (R2-A3). `side` is explicit here, so gate BUY
+        # only: a SELL market order is exposure-reducing.
+        if side == OrderSide.BUY:
+            self._refuse_if_stale_for_new_exposure(
+                "submit_market_order", symbol, market_data_asof, regime_asof,
+            )
 
         alpaca_side = (
             alpaca_OrderSide.BUY if side == OrderSide.BUY else alpaca_OrderSide.SELL
@@ -1154,6 +1305,9 @@ class OrderExecutor:
         qty: float,
         side: OrderSide,
         limit_price: float,
+        *,
+        market_data_asof=None,
+        regime_asof=None,
     ) -> OrderResult:
         """
         Submit a limit order (backward-compat interface).
@@ -1168,6 +1322,12 @@ class OrderExecutor:
             OrderResult with submission status.
         """
         self._refuse_if_dry_run("submit_limit_order", f"{symbol} qty={qty}")
+
+        # Freshness backstop (R2-A3), BUY side only.
+        if side == OrderSide.BUY:
+            self._refuse_if_stale_for_new_exposure(
+                "submit_limit_order", symbol, market_data_asof, regime_asof,
+            )
 
         alpaca_side = (
             alpaca_OrderSide.BUY if side == OrderSide.BUY else alpaca_OrderSide.SELL
@@ -1290,6 +1450,9 @@ class OrderExecutor:
         current_weights: dict,
         target_weights: dict,
         portfolio_value: float,
+        *,
+        market_data_asof=None,
+        regime_asof=None,
     ) -> list:
         """
         Submit sell orders first (to free buying power), then buys.
@@ -1304,6 +1467,19 @@ class OrderExecutor:
             List of OrderResult for every order submitted.
         """
         self._refuse_if_dry_run("execute_rebalance", f"{len(target_weights)} target weights")
+
+        # Freshness backstop (R2-A3), applied per LEG rather than to the whole
+        # call. A rebalance both buys and sells: refusing it wholesale on
+        # stale data would block the exposure-REDUCING sells too, and a
+        # data problem must never trap the bot in a position. So stale
+        # provenance drops the buy legs and keeps the sell legs.
+        buys_allowed = True
+        try:
+            self._refuse_if_stale_for_new_exposure(
+                "execute_rebalance", "<rebalance>", market_data_asof, regime_asof,
+            )
+        except (StaleMarketDataError, StaleRegimeError):
+            buys_allowed = False
 
         results: list[OrderResult] = []
         equity = portfolio_value
@@ -1320,6 +1496,15 @@ class OrderExecutor:
                 sells.append((sym, delta_w))
             else:
                 buys.append((sym, delta_w))
+
+        if not buys_allowed and buys:
+            logger.critical(
+                "[STALE PROVENANCE] execute_rebalance: dropping %d buy leg(s) "
+                "on stale provenance; %d exposure-reducing sell leg(s) "
+                "proceed. Symbols dropped: %s",
+                len(buys), len(sells), sorted(sym for sym, _ in buys),
+            )
+            buys = []
 
         for sym, delta_w in sells + buys:
             side = OrderSide.SELL if delta_w < 0 else OrderSide.BUY

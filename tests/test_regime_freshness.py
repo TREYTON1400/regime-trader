@@ -850,25 +850,43 @@ class TestBoundary:
             assert "_regime_is_fresh_for_new_exposure" not in src, name
             assert "assert_regime_fresh" not in src, name
 
-    def test_41b_executor_mutation_methods_carry_no_regime_gate(self):
+    def test_41b_risk_reducing_executor_methods_carry_no_regime_gate(self):
+        """
+        R2-A3 added a regime check to the ENTRY boundaries. The exit
+        boundaries must stay ungated: stale provenance must never trap the
+        bot in a position.
+        """
+        import inspect
+
+        from core.order_executor import OrderExecutor
+        for name in ("modify_stop", "cancel_order", "cancel_order_by_id",
+                     "cancel_all_orders", "close_position",
+                     "close_all_positions", "cancel_all"):
+            src = inspect.getsource(getattr(OrderExecutor, name))
+            assert "_refuse_if_stale_for_new_exposure" not in src, name
+
+    def test_42_a2_added_no_executor_gate_of_its_own(self):
+        """
+        A2's enforcement is Orchestrator-side. The executor backstop is A3's
+        and judges the provenance carried on a TradeSignal.
+        """
         import inspect
 
         from core.order_executor import OrderExecutor
         src = inspect.getsource(OrderExecutor)
-        assert "StaleRegimeError" not in src
-        assert "assert_regime_fresh" not in src
-        assert "regime_asof" not in src
+        assert "_regime_is_fresh_for_new_exposure" not in src
 
-    def test_42_no_order_executor_freshness_backstop_yet(self):
-        from core.order_executor import OrderExecutor
-        assert not hasattr(OrderExecutor, "_refuse_if_stale")
-
-    def test_43_tradesignal_provenance_still_belongs_to_a3(self):
+    def test_43_tradesignal_provenance_arrived_in_a3(self):
+        """
+        A2 asserted these fields did not exist yet; A3 added them. quote_asof
+        is still R2-B's, and adding it before a quote source exists would
+        create a None that must mean unknown and therefore block everything.
+        """
         from core.risk_manager import TradeSignal
         fields = set(TradeSignal.__dataclass_fields__)
-        assert "market_data_asof" not in fields
-        assert "regime_asof" not in fields
-        assert "quote_asof" not in fields
+        assert "market_data_asof" in fields
+        assert "regime_asof" in fields
+        assert "quote_asof" not in fields, "quote provenance belongs to R2-B"
 
     def test_44_max_bars_without_data_remains_inert(self):
         import inspect

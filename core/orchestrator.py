@@ -1174,6 +1174,8 @@ class Orchestrator:
             fresh_bars = self.market_data.get_latest_bars(symbol, 60, "1Day")
             if not self._bars_are_fresh(fresh_bars, symbol, "1Day"):
                 return
+            # Truthful crypto market-data provenance for this signal (R2-A3).
+            crypto_bar_asof = pd.Timestamp(fresh_bars.index[-1]).tz_convert("UTC")
 
             try:
                 sym_bars = fresh_bars
@@ -1198,12 +1200,19 @@ class Orchestrator:
                 regime_id=0,
                 regime_name=regime_label,
                 regime_probability=regime_confidence,
-                timestamp=pd.Timestamp.now(),
+                # The CRYPTO bar timestamp (R2-A3), not the local clock and
+                # not the equity regime's asof. Crypto market data and the
+                # borrowed equity regime are deliberately separate clocks:
+                # a 24/7 feed judged by age, a daily regime judged by NYSE
+                # sessions.
+                timestamp=crypto_bar_asof,
                 reasoning=f"crypto rebalance: {current_w:.3f} → {target_w:.3f}",
                 strategy_name="Orchestrator",
             )
 
-            trade_signal = self._signal_to_trade_signal(sig)
+            trade_signal = self._signal_to_trade_signal(
+                sig, market_data_asof=crypto_bar_asof
+            )
             portfolio_state = self._build_portfolio_state()
             risk_decision = self.risk_manager.validate_signal(trade_signal, portfolio_state)
 
@@ -1228,11 +1237,33 @@ class Orchestrator:
     # Signal / portfolio helpers
     # ------------------------------------------------------------------
 
-    def _signal_to_trade_signal(self, sig):
-        """Convert a regime_strategies.Signal to a risk_manager.TradeSignal."""
+    def _signal_to_trade_signal(self, sig, *, market_data_asof=None):
+        """
+        Convert a regime_strategies.Signal to a risk_manager.TradeSignal.
+
+        Carries provenance through (R2-A3). This conversion used to DROP
+        `sig.timestamp` -- the venue bar timestamp that
+        `RegimeState.timestamp` had faithfully preserved -- after which
+        `TradeSignal.timestamp` defaulted to `time.time()` and the executor
+        had no way to know how old the data behind a signal was. That is the
+        gap this closes.
+
+        Args:
+            sig:              regime_strategies.Signal.
+            market_data_asof: Newest venue observation behind the decision.
+                              Defaults to `sig.timestamp`, which for the
+                              equity path IS the bar timestamp. The crypto
+                              path passes its own crypto bar timestamp
+                              explicitly, because its market feed and its
+                              borrowed regime are different clocks.
+
+        Nothing here manufactures a timestamp: if provenance is genuinely
+        unknown it stays None and fails closed at execution.
+        """
         from core.risk_manager import TradeSignal
 
         side = "buy" if sig.direction == Direction.LONG else "sell"
+        asof = market_data_asof if market_data_asof is not None else sig.timestamp
         return TradeSignal(
             symbol=sig.symbol,
             side=side,
@@ -1242,6 +1273,8 @@ class Orchestrator:
             sector="unknown",
             bid=0.0,
             ask=0.0,
+            market_data_asof=asof,
+            regime_asof=self._current_regime_asof,
             regime_name=sig.regime_name,
             confidence=sig.confidence,
             leverage=sig.leverage,

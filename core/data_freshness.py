@@ -70,6 +70,7 @@ __all__ = [
     "CRYPTO_BAR_MAX_AGE_HOURS",
     "latest_bar_timestamp",
     "assert_bars_fresh",
+    "assert_market_data_asof_fresh",
     "EquitySessionVerdict",
     "equity_session_verdict",
     "regime_asof_from_state",
@@ -450,8 +451,79 @@ def assert_bars_fresh(
         NaiveTimestampError:  *now* is timezone-naive.
         TypeError:            *now* is not a datetime.
     """
-    now_utc = _require_aware_utc(now, "now")
     latest = latest_bar_timestamp(bars, symbol=symbol, timeframe=timeframe)
+    return assert_market_data_asof_fresh(
+        latest,
+        now,
+        symbol=symbol,
+        timeframe=timeframe,
+        is_crypto=is_crypto,
+        equity_max_age_days=equity_max_age_days,
+        equity_publication_grace=equity_publication_grace,
+        crypto_max_age=crypto_max_age,
+        future_skew=future_skew,
+    )
+
+
+def assert_market_data_asof_fresh(
+    asof: Optional[pd.Timestamp],
+    now: datetime,
+    *,
+    symbol: str,
+    timeframe: str,
+    is_crypto: bool,
+    equity_max_age_days: int = EQUITY_BAR_MAX_AGE_DAYS,
+    equity_publication_grace: timedelta = EQUITY_PUBLICATION_GRACE,
+    crypto_max_age: timedelta = timedelta(hours=CRYPTO_BAR_MAX_AGE_HOURS),
+    future_skew: timedelta = FUTURE_SKEW_TOLERANCE,
+) -> pd.Timestamp:
+    """
+    Judge a single market-data observation timestamp, without a DataFrame.
+
+    Same rule as `assert_bars_fresh` -- which now delegates here -- so there is
+    exactly one market-data freshness rule regardless of whether the caller
+    holds a bar window (the Orchestrator, R2-A1) or only the timestamp that
+    travelled with a signal (the OrderExecutor backstop, R2-A3). A third
+    subtly different rule would eventually disagree with the other two.
+
+    Args:
+        asof:      Observation timestamp, or None when provenance is unknown.
+        now:       Timezone-aware current time. Always explicit.
+        symbol:    Ticker, for diagnostics.
+        timeframe: Timeframe string, for diagnostics.
+        is_crypto: Asset class. Equity uses NYSE session semantics; crypto
+                   uses a UTC age bound.
+
+    Returns:
+        The validated observation timestamp, tz-aware UTC.
+
+    Raises:
+        StaleMarketDataError: Provenance is unknown, malformed, naive, future
+            or stale. None is never replaced with the current time.
+        NaiveTimestampError:  *now* is timezone-naive.
+    """
+    now_utc = _require_aware_utc(now, "now")
+
+    if asof is None:
+        raise StaleMarketDataError(
+            f"UNKNOWN MARKET-DATA PROVENANCE — {symbol} {timeframe}: no "
+            f"market_data_asof travelled with this decision, so the age of "
+            f"the data behind it cannot be established. now={now.isoformat()}"
+        )
+
+    latest = pd.Timestamp(asof)
+    if pd.isna(latest):
+        raise StaleMarketDataError(
+            f"UNKNOWN MARKET-DATA PROVENANCE — {symbol} {timeframe}: "
+            f"market_data_asof is NaT. now={now.isoformat()}"
+        )
+    if latest.tzinfo is None:
+        raise StaleMarketDataError(
+            f"UNKNOWN MARKET-DATA PROVENANCE — {symbol} {timeframe}: "
+            f"market_data_asof {latest} is timezone-naive and is not "
+            f"localised to a guessed zone. now={now.isoformat()}"
+        )
+    latest = latest.tz_convert("UTC")
 
     _assert_not_future(
         latest, now_utc, symbol=symbol, timeframe=timeframe,

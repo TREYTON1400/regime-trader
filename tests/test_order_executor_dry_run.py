@@ -138,7 +138,33 @@ def _signal(symbol="SPY", entry=100.0, stop=95.0):
     sig.position_size_pct = 0.1
     sig.confidence = 0.8
     sig.regime_name = "NEUTRAL"
+    sig.side = "buy"
+    # Fresh provenance so the R2-A3 freshness backstop does not refuse first:
+    # these tests are about DRY-RUN suppression, not about staleness.
+    sig.market_data_asof = _fresh_provenance()
+    sig.regime_asof = sig.market_data_asof
     return sig
+
+def _fresh_provenance():
+    """
+    Truthful, currently-fresh provenance for an exposure-increasing signal
+    (R2-A3).
+
+    Derived from the latest completed NYSE session rather than a fixed date,
+    so it is self-correcting and can never itself go stale. Without it the
+    executor's freshness backstop refuses these entries -- correctly, since a
+    signal with no provenance has unknown age -- and these tests would stop
+    measuring what they were written for.
+    """
+    from datetime import datetime, timezone
+
+    import pandas as pd
+
+    from core.trading_calendar import NYSE_TZ, latest_completed_nyse_session
+
+    session = latest_completed_nyse_session(datetime.now(timezone.utc))
+    return pd.Timestamp(f"{session} 00:00", tz=NYSE_TZ).tz_convert("UTC")
+
 
 
 def _decision(approved=True):
@@ -604,7 +630,9 @@ class TestLiveModeUnaffected:
     def test_live_execute_rebalance_reaches_broker(self):
         client = _broker_client()
         ex = _executor(dry_run=False, client=client)
-        ex.execute_rebalance({"SPY": 0.0}, {"SPY": 0.5}, 100_000.0)
+        _asof = _fresh_provenance()
+        ex.execute_rebalance({"SPY": 0.0}, {"SPY": 0.5}, 100_000.0,
+                             market_data_asof=_asof, regime_asof=_asof)
         assert client._trading.submit_order.called
 
 

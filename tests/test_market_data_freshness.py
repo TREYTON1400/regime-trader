@@ -766,24 +766,32 @@ class TestNoMarketDataLayerPolicy:
 
 class TestRiskReducingPathsUnaffected:
 
-    def test_34_executor_mutation_methods_carry_no_freshness_gate(self):
+    def test_34_risk_reducing_executor_methods_carry_no_freshness_gate(self):
         """
         Freshness gates opening and increasing exposure, never reducing it.
         Blocking a close or a cancel on stale data would turn a data problem
         into an inability to exit a position.
+
+        R2-A3 later added a backstop on the ENTRY boundaries, so this now
+        asserts the exit boundaries specifically rather than the whole file.
         """
         import inspect
         from core.order_executor import OrderExecutor
-        src = inspect.getsource(OrderExecutor)
-        assert "assert_bars_fresh" not in src
-        assert "StaleMarketDataError" not in src
-        assert "data_freshness" not in src
+        for name in ("modify_stop", "cancel_order", "cancel_order_by_id",
+                     "cancel_all_orders", "close_position",
+                     "close_all_positions", "cancel_all"):
+            src = inspect.getsource(getattr(OrderExecutor, name))
+            assert "_refuse_if_stale_for_new_exposure" not in src, name
 
-    def test_order_executor_file_unchanged_by_a1(self):
+    def test_a1_added_no_executor_gate_of_its_own(self):
+        """
+        A1's enforcement is Orchestrator-side. The executor backstop belongs
+        to A3 and judges signal provenance, not a bar window: the executor
+        must never call assert_bars_fresh.
+        """
         import inspect
         from core.order_executor import OrderExecutor
-        # The A3 backstop is not here yet.
-        assert not hasattr(OrderExecutor, "_refuse_if_stale")
+        assert "assert_bars_fresh" not in inspect.getsource(OrderExecutor)
 
     def test_risk_manager_has_no_freshness_check(self):
         import inspect
