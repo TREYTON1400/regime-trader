@@ -113,13 +113,22 @@ def orchestrator(base_config):
 
 
 def _make_regime(label="low_vol", prob=0.80, confirmed=True, state_id=0):
-    """Return a mock RegimeState-like object."""
+    """
+    Return a mock RegimeState-like object.
+
+    `timestamp` is the newest observation the bars fixture ends on, matching
+    what HMMEngine.predict_regime produces (`features.index[-1]`). It used to
+    be `pd.Timestamp.now()`, a naive local value: regime provenance (R2-A2)
+    refuses a naive or untruthful timestamp rather than storing it, so the old
+    value made `_on_bar` return before reaching the behaviour these tests
+    assert. Deriving it from the fixture keeps the two consistent.
+    """
     r = MagicMock()
     r.label = label
     r.probability = prob
     r.is_confirmed = confirmed
     r.state_id = state_id
-    r.timestamp = pd.Timestamp.now()
+    r.timestamp = _make_bars(2).index[-1]
     return r
 
 

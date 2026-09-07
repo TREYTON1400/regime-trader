@@ -453,10 +453,17 @@ class TestTimestampValidation:
         assert issubclass(StaleMarketDataError, RuntimeError)
         assert StaleMarketDataError is not RuntimeError
 
-    def test_stale_regime_error_does_not_exist_yet(self):
-        """A2 owns regime freshness; this module must not pre-empt it."""
+    def test_regime_error_is_a_separate_type(self):
+        """
+        R2-A2 added StaleRegimeError alongside this one. They must stay
+        distinct: a bar window and the regime inferred from one have separate
+        lifecycles, so collapsing them would make the diagnosis ambiguous.
+        """
         import core.data_freshness as mod
-        assert not hasattr(mod, "StaleRegimeError")
+        assert hasattr(mod, "StaleRegimeError")
+        assert mod.StaleRegimeError is not StaleMarketDataError
+        assert not issubclass(mod.StaleRegimeError, StaleMarketDataError)
+        assert not issubclass(StaleMarketDataError, mod.StaleRegimeError)
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +491,7 @@ def _orchestrator(bars, *, dry_run=False, crypto_bars=None):
     orc._last_bar_time = None
     orc._current_regime_label = ""
     orc._current_regime_confidence = 0.0
+    orc._current_regime_asof = None
     orc._regime_distribution = {}
     orc._trades_this_session = 0
     orc._hmm_lock = MagicMock()
@@ -651,6 +659,11 @@ class TestCryptoEnforcement:
         orc = _orchestrator(FRESH_BARS, crypto_bars=crypto_bars)
         orc._current_regime_label = "NEUTRAL"
         orc._current_regime_confidence = 0.8
+        # R2-A2 gates the crypto path on regime provenance as well. These
+        # tests are about MARKET-DATA freshness, so the borrowed regime is
+        # given a fresh, truthful asof; otherwise the A2 gate would refuse
+        # first and these tests would stop measuring A1.
+        orc._current_regime_asof = pd.Timestamp("2026-09-04 04:00", tz="UTC")
         orc.tracker.get_weights.return_value = {}
         orc.strategy.compute_allocation.return_value = MagicMock(
             symbol_weights={"SPY": 0.8}

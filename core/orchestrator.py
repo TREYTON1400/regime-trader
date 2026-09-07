@@ -27,7 +27,10 @@ from core.data_freshness import (
     CRYPTO_BAR_MAX_AGE_HOURS,
     EQUITY_BAR_MAX_AGE_DAYS,
     StaleMarketDataError,
+    StaleRegimeError,
     assert_bars_fresh,
+    assert_regime_fresh,
+    regime_asof_from_state,
 )
 from core.regime_strategies import _compute_atr, Direction
 
@@ -106,6 +109,16 @@ class Orchestrator:
         self._missed_bars: int = 0
         self._current_regime_label: str = ""
         self._current_regime_confidence: float = 0.0
+        # Newest market observation behind the currently stored regime,
+        # timezone-aware UTC, or None when provenance is unknown (R2-A2).
+        #
+        # This is NOT snapshot_time, NOT last_bar_time, NOT the restore time
+        # and NOT the local clock. Step 27 observed a live snapshot whose
+        # snapshot_time was 2026-09-06 while the regime it carried had been
+        # computed in June -- the two move independently, so only the
+        # observation timestamp can say how old a regime is. None means
+        # unknown, and unknown fails closed for new exposure.
+        self._current_regime_asof: Optional[pd.Timestamp] = None
         self._session_start_equity: float = 0.0
         self._session_start_time: datetime = datetime.now()
         self._trades_this_session: int = 0
@@ -420,9 +433,11 @@ class Orchestrator:
             except ValueError:
                 pass
 
-        # Always restore regime state
+        # Always restore regime state — for display and continuity. Whether
+        # it may authorise exposure is decided by regime freshness, not here.
         self._current_regime_label = snap.get("current_regime", "")
         self._current_regime_confidence = float(snap.get("regime_confidence", 0.0))
+        self._current_regime_asof = self._parse_restored_regime_asof(snap)
 
         lbt = snap.get("last_bar_time", "")
         if lbt:
@@ -516,6 +531,15 @@ class Orchestrator:
             snapshot: dict = {
                 "current_regime": self._current_regime_label,
                 "regime_confidence": self._current_regime_confidence,
+                # Explicit tz-aware ISO-8601, never an object repr. None when
+                # provenance is unknown, which restores as unknown rather
+                # than being back-filled from snapshot_time (R2-A2).
+                "regime_asof": (
+                    pd.Timestamp(self._current_regime_asof)
+                    .tz_convert("UTC").isoformat()
+                    if self._current_regime_asof is not None
+                    else None
+                ),
                 "hmm_model_path": self._model_path,
                 "last_bar_time": (
                     self._last_bar_time.isoformat()
@@ -636,6 +660,107 @@ class Orchestrator:
             self.shutdown()
 
     # ------------------------------------------------------------------
+    # Regime provenance (R2-A2)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_restored_regime_asof(snap: dict) -> Optional[pd.Timestamp]:
+        """
+        Read `regime_asof` from a restored snapshot, or return None.
+
+        Fails closed on every doubt. A legacy snapshot predating R2-A2 has no
+        `regime_asof`, and its age is NOT inferred from `snapshot_time`,
+        `last_bar_time`, the file mtime or the restore time: Step 27 observed
+        a snapshot written 2026-09-06 carrying a regime computed in June, so
+        those fields say nothing about regime age. Backward compatibility
+        means a legacy snapshot can LOAD, not that it can TRADE.
+
+        A malformed or naive value returns None with a diagnostic rather than
+        raising, so an old snapshot cannot prevent startup. The regime is
+        still restored for display; it simply cannot authorise exposure.
+
+        Args:
+            snap: Parsed snapshot dict.
+
+        Returns:
+            Timezone-aware UTC timestamp, or None when unknown.
+        """
+        raw = snap.get("regime_asof")
+        if raw is None or raw == "":
+            if snap.get("current_regime"):
+                logger.warning(
+                    "Restored regime %r has no regime_asof (legacy snapshot). "
+                    "Treating its provenance as UNKNOWN: it will be displayed "
+                    "but cannot authorise new exposure until a fresh "
+                    "inference runs.", snap.get("current_regime"),
+                )
+            return None
+
+        try:
+            ts = pd.Timestamp(raw)
+        except (TypeError, ValueError) as exc:
+            logger.error(
+                "Restored regime_asof %r is malformed (%s) — treating regime "
+                "provenance as UNKNOWN.", raw, exc,
+            )
+            return None
+
+        if pd.isna(ts):
+            logger.error(
+                "Restored regime_asof %r parsed to NaT — treating regime "
+                "provenance as UNKNOWN.", raw,
+            )
+            return None
+
+        if ts.tzinfo is None:
+            logger.error(
+                "Restored regime_asof %r is timezone-naive — treating regime "
+                "provenance as UNKNOWN rather than guessing a zone.", raw,
+            )
+            return None
+
+        return ts.tz_convert("UTC")
+
+    def _regime_is_fresh_for_new_exposure(self) -> bool:
+        """
+        True if the stored regime may authorise NEW or INCREASED exposure.
+
+        Judged by EQUITY session semantics, because the regime is produced by
+        the daily equity HMM. That holds even where the crypto path borrows
+        it: a borrowed regime is judged by the market clock that created it.
+        Applying the crypto 26-hour rule here would refuse a valid Friday
+        regime every Sunday.
+
+        Whether crypto should borrow an equity regime at all is an
+        architecture question owned by R6. This only insists the borrowed
+        value be truthfully timestamped and current.
+
+        Never raises, so a provenance problem cannot break the loop or block
+        risk-reducing work.
+        """
+        label = self._current_regime_label
+        if not label:
+            logger.debug("No regime stored yet — no new exposure.")
+            return False
+        try:
+            assert_regime_fresh(
+                self._current_regime_asof,
+                datetime.now(timezone.utc),
+                label=label,
+                max_age_days=self._equity_bar_max_age_days,
+            )
+        except StaleRegimeError as exc:
+            logger.warning("Refusing new exposure: %s", exc)
+            return False
+        except Exception as exc:
+            logger.warning(
+                "Refusing new exposure — regime freshness check failed for "
+                "%s: %s", label, exc,
+            )
+            return False
+        return True
+
+    # ------------------------------------------------------------------
     # Market-data freshness (R2-A1)
     # ------------------------------------------------------------------
 
@@ -741,9 +866,22 @@ class Orchestrator:
                 logger.warning("predict_regime failed: %s — holding last regime.", exc)
                 return
 
+            # Regime provenance (R2-A2). regime.timestamp is
+            # features.index[-1], i.e. the venue bar timestamp preserved
+            # through feature engineering. Validated before it is stored so a
+            # regime with unusable provenance never becomes the stored one.
+            try:
+                regime_asof = regime_asof_from_state(regime)
+            except StaleRegimeError as exc:
+                logger.error(
+                    "Refusing to store regime %s: %s", regime.label, exc
+                )
+                return
+
             old_label = self._current_regime_label
             self._current_regime_label = regime.label
             self._current_regime_confidence = regime.probability
+            self._current_regime_asof = regime_asof
 
             # Track regime distribution for session summary
             self._regime_distribution[regime.label] = (
@@ -968,6 +1106,14 @@ class Orchestrator:
             if not regime_label:
                 return
 
+            # Regime freshness gate (R2-A2). The crypto path borrows the
+            # equity regime, so a stale or unknown-provenance regime must not
+            # authorise a new crypto position. Step 27 saw a June regime drive
+            # this path on September 6 because nothing recorded its age.
+            if not self._regime_is_fresh_for_new_exposure():
+                return
+            regime_asof = self._current_regime_asof
+
             portfolio_value = self.tracker.get_portfolio_value()
             if portfolio_value <= 0:
                 return
@@ -978,12 +1124,15 @@ class Orchestrator:
             try:
                 import numpy as np
                 from core.hmm_engine import RegimeState
+                # timestamp is the REAL observation behind the borrowed
+                # regime, not the local clock. Stamping pd.Timestamp.now()
+                # here is what made a three-month-old regime look current.
                 dummy_regime = RegimeState(
                     label=regime_label,
                     state_id=0,
                     probability=regime_confidence,
                     state_probabilities=np.array([regime_confidence]),
-                    timestamp=pd.Timestamp.now(),
+                    timestamp=regime_asof,
                     is_confirmed=True,
                     consecutive_bars=3,
                 )

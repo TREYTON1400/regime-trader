@@ -48,7 +48,7 @@ NOT in scope, deliberately:
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import pandas as pd
 
@@ -63,12 +63,17 @@ from core.trading_calendar import (
 
 __all__ = [
     "StaleMarketDataError",
+    "StaleRegimeError",
     "FUTURE_SKEW_TOLERANCE",
     "EQUITY_PUBLICATION_GRACE",
     "EQUITY_BAR_MAX_AGE_DAYS",
     "CRYPTO_BAR_MAX_AGE_HOURS",
     "latest_bar_timestamp",
     "assert_bars_fresh",
+    "EquitySessionVerdict",
+    "equity_session_verdict",
+    "regime_asof_from_state",
+    "assert_regime_fresh",
 ]
 
 
@@ -84,6 +89,22 @@ class StaleMarketDataError(RuntimeError):
     them into one generic "stale" would make the diagnosis ambiguous exactly
     when it matters. Subclasses RuntimeError so it is catchable without
     swallowing unrelated ValueErrors.
+    """
+
+
+class StaleRegimeError(RuntimeError):
+    """
+    The regime that would authorise a trading decision has missing, invalid,
+    or too-old provenance.
+
+    Distinct from `StaleMarketDataError` on purpose. A bar window and the
+    regime inferred from one have separate lifecycles: market data can be
+    perfectly fresh while the stored regime was computed from a window months
+    old. Step 27 observed exactly that -- a live snapshot carrying
+    `snapshot_time` 2026-09-06 beside a regime computed in June, which the
+    crypto path then consumed after stamping it with `pd.Timestamp.now()`.
+    Collapsing the two into one generic "stale" would make the diagnosis
+    ambiguous precisely when it matters.
     """
 
 
@@ -200,6 +221,81 @@ def latest_bar_timestamp(
     return latest.tz_convert("UTC")
 
 
+class EquitySessionVerdict(NamedTuple):
+    """
+    Outcome of judging one observation date against the NYSE session clock.
+
+    Shared by market-data freshness (R2-A1) and regime freshness (R2-A2) so
+    there is exactly ONE equity session rule. Two subtly different rules would
+    eventually disagree about a Friday afternoon, and the disagreement would
+    surface as an intermittent refusal nobody could reproduce.
+    """
+    observation_date: date
+    expected_session: date
+    grace_session: date
+    now_et: pd.Timestamp
+    since_expected_close: timedelta
+    is_future_session: bool
+    is_expected_session: bool
+    is_within_grace: bool
+
+    @property
+    def is_fresh(self) -> bool:
+        return (not self.is_future_session
+                and (self.is_expected_session or self.is_within_grace))
+
+
+def equity_session_verdict(
+    observed: pd.Timestamp,
+    now: datetime,
+    *,
+    publication_grace: timedelta = EQUITY_PUBLICATION_GRACE,
+) -> EquitySessionVerdict:
+    """
+    Judge *observed* against the NYSE session clock as of *now*.
+
+    Accepts the latest completed session. Accepts the session immediately
+    before it only while the expected session's data could still plausibly be
+    unpublished -- within *publication_grace* of that session's close. Both
+    bounds matter: one session of slack, for at most a couple of hours. A
+    grace that were only session-bounded would still accept Friday on
+    Wednesday, because Friday remains "the previous session" indefinitely.
+
+    Pure function of its arguments; *now* is always explicit.
+
+    Args:
+        observed:          Timezone-aware observation timestamp (a bar
+                           timestamp, or the market observation behind a
+                           regime).
+        now:               Timezone-aware current time.
+        publication_grace: How long past the expected session's close the
+                           previous session remains acceptable.
+
+    Returns:
+        EquitySessionVerdict describing the comparison.
+    """
+    observation_date: date = observed.tz_convert(NYSE_TZ).date()
+    expected: date = latest_completed_nyse_session(now)
+    grace: date = previous_nyse_session(expected)
+    now_et = pd.Timestamp(now).tz_convert(NYSE_TZ)
+    expected_close = pd.Timestamp(
+        datetime.combine(expected, REGULAR_CLOSE_ET), tz=NYSE_TZ
+    )
+    since_close = now_et - expected_close
+
+    return EquitySessionVerdict(
+        observation_date=observation_date,
+        expected_session=expected,
+        grace_session=grace,
+        now_et=now_et,
+        since_expected_close=since_close,
+        is_future_session=observation_date > expected,
+        is_expected_session=observation_date == expected,
+        is_within_grace=(observation_date == grace
+                         and since_close <= publication_grace),
+    )
+
+
 def _assert_not_future(
     latest: pd.Timestamp,
     now_utc: pd.Timestamp,
@@ -241,13 +337,15 @@ def _assert_equity_daily_fresh(
     Additionally bounded by *max_age_days* in case the calendar itself is
     wrong.
     """
-    latest_bar_date: date = latest.tz_convert(NYSE_TZ).date()
-    expected: date = latest_completed_nyse_session(now)
-    grace: date = previous_nyse_session(expected)
-    now_et = pd.Timestamp(now).tz_convert(NYSE_TZ)
-    now_et_date: date = now_et.date()
+    verdict = equity_session_verdict(
+        latest, now, publication_grace=publication_grace
+    )
+    latest_bar_date = verdict.observation_date
+    expected = verdict.expected_session
+    grace = verdict.grace_session
+    now_et_date = verdict.now_et.date()
 
-    if latest_bar_date > expected:
+    if verdict.is_future_session:
         raise StaleMarketDataError(
             f"{symbol} {timeframe}: newest bar dated {latest_bar_date} is "
             f"later than the latest completed NYSE session {expected} — it is "
@@ -255,24 +353,16 @@ def _assert_equity_daily_fresh(
             f"now={now.isoformat()}"
         )
 
-    if latest_bar_date != expected:
-        expected_close = pd.Timestamp(
-            datetime.combine(expected, REGULAR_CLOSE_ET), tz=NYSE_TZ
+    if not verdict.is_fresh:
+        raise StaleMarketDataError(
+            f"STALE MARKET DATA — {symbol} {timeframe}: newest bar dated "
+            f"{latest_bar_date}, but the latest completed NYSE session is "
+            f"{expected}. The previous session {grace} is accepted only "
+            f"within {publication_grace} of the {expected} close; it is "
+            f"now {verdict.since_expected_close} past that close. "
+            f"now={now.isoformat()}. "
+            f"Refusing to base a new exposure decision on it."
         )
-        within_grace = (
-            latest_bar_date == grace
-            and (now_et - expected_close) <= publication_grace
-        )
-        if not within_grace:
-            since_close = now_et - expected_close
-            raise StaleMarketDataError(
-                f"STALE MARKET DATA — {symbol} {timeframe}: newest bar dated "
-                f"{latest_bar_date}, but the latest completed NYSE session is "
-                f"{expected}. The previous session {grace} is accepted only "
-                f"within {publication_grace} of the {expected} close; it is "
-                f"now {since_close} past that close. now={now.isoformat()}. "
-                f"Refusing to base a new exposure decision on it."
-            )
 
     age_days = (now_et_date - latest_bar_date).days
     if age_days > max_age_days:
@@ -380,3 +470,155 @@ def assert_bars_fresh(
             publication_grace=equity_publication_grace,
         )
     return latest
+
+
+# ---------------------------------------------------------------------------
+# Regime freshness (R2-A2)
+# ---------------------------------------------------------------------------
+
+def regime_asof_from_state(regime: object) -> pd.Timestamp:
+    """
+    Extract the truthful market observation behind *regime*.
+
+    `HMMEngine.predict_regime` sets `RegimeState.timestamp` to
+    `features.index[-1]`, which is the venue bar timestamp preserved through
+    feature engineering. That is the only acceptable provenance for a regime.
+
+    Args:
+        regime: A RegimeState (duck-typed: anything with `.timestamp`).
+
+    Returns:
+        The observation timestamp, tz-aware UTC.
+
+    Raises:
+        StaleRegimeError: The regime carries no usable timestamp -- missing,
+            NaT, or timezone-naive. A naive value is NOT localised: a regime
+            whose provenance cannot be placed on a clock cannot authorise
+            exposure, and guessing a zone would invent the confidence the
+            check exists to withhold.
+    """
+    ts = getattr(regime, "timestamp", None)
+    label = getattr(regime, "label", "<unknown>")
+    if ts is None:
+        raise StaleRegimeError(
+            f"Regime {label!r} carries no timestamp, so the market "
+            f"observation behind it is unknown — refusing to authorise "
+            f"exposure from it."
+        )
+    try:
+        ts = pd.Timestamp(ts)
+    except (TypeError, ValueError) as exc:
+        raise StaleRegimeError(
+            f"Regime {label!r} timestamp {ts!r} is not a usable timestamp: "
+            f"{exc}"
+        ) from None
+    if pd.isna(ts):
+        raise StaleRegimeError(
+            f"Regime {label!r} timestamp is NaT — provenance unknown."
+        )
+    if ts.tzinfo is None:
+        raise StaleRegimeError(
+            f"Regime {label!r} timestamp {ts} is timezone-naive. It is not "
+            f"localised to a guessed zone — naive provenance means something "
+            f"upstream lost its timezone."
+        )
+    return ts.tz_convert("UTC")
+
+
+def assert_regime_fresh(
+    regime_asof: Optional[pd.Timestamp],
+    now: datetime,
+    *,
+    label: str = "<unknown>",
+    publication_grace: timedelta = EQUITY_PUBLICATION_GRACE,
+    max_age_days: int = EQUITY_BAR_MAX_AGE_DAYS,
+    future_skew: timedelta = FUTURE_SKEW_TOLERANCE,
+) -> pd.Timestamp:
+    """
+    Refuse unless *regime_asof* is fresh enough to authorise new exposure.
+
+    Judged by EQUITY session semantics, using the same
+    `equity_session_verdict` as market-data freshness, because the regime is
+    produced by the daily equity HMM. That holds even when the crypto path
+    borrows the regime: a borrowed regime is judged by the market clock that
+    created it, not by the clock of whatever consumes it. Applying the crypto
+    26-hour rule here would refuse a perfectly valid Friday regime every
+    Sunday -- the mistake this whole design exists to avoid.
+
+    Whether crypto should borrow an equity regime at all is an architecture
+    question owned by R6; this function only insists the borrowed value be
+    truthfully timestamped and current.
+
+    Args:
+        regime_asof:       Observation behind the stored regime, or None when
+                           provenance is unknown (a legacy snapshot).
+        now:               Timezone-aware current time. Always explicit.
+        label:             Regime label, for diagnostics only.
+        publication_grace: Shared with R2-A1.
+        max_age_days:      Secondary calendar-age backstop.
+        future_skew:       Tolerated clock skew ahead of *now*.
+
+    Returns:
+        The validated `regime_asof`, tz-aware UTC.
+
+    Raises:
+        StaleRegimeError:    Provenance is unknown, naive, future, or stale.
+        NaiveTimestampError: *now* is timezone-naive.
+        TypeError:           *now* is not a datetime.
+    """
+    now_utc = _require_aware_utc(now, "now")
+
+    if regime_asof is None:
+        raise StaleRegimeError(
+            f"UNKNOWN REGIME PROVENANCE — regime {label!r} has no "
+            f"regime_asof, so the market observation behind it cannot be "
+            f"established. now={now.isoformat()}. A regime of unknown age "
+            f"may be displayed but may not authorise new exposure."
+        )
+
+    asof = pd.Timestamp(regime_asof)
+    if pd.isna(asof):
+        raise StaleRegimeError(
+            f"UNKNOWN REGIME PROVENANCE — regime {label!r} regime_asof is "
+            f"NaT. now={now.isoformat()}"
+        )
+    if asof.tzinfo is None:
+        raise StaleRegimeError(
+            f"UNKNOWN REGIME PROVENANCE — regime {label!r} regime_asof "
+            f"{asof} is timezone-naive and is not localised to a guessed "
+            f"zone. now={now.isoformat()}"
+        )
+    asof = asof.tz_convert("UTC")
+
+    if asof > now_utc + future_skew:
+        raise StaleRegimeError(
+            f"UNTRUSTWORTHY REGIME PROVENANCE — regime {label!r} regime_asof "
+            f"{asof.isoformat()} is {asof - now_utc} ahead of now "
+            f"{now_utc.isoformat()}, beyond the {future_skew} clock-skew "
+            f"tolerance."
+        )
+
+    verdict = equity_session_verdict(
+        asof, now, publication_grace=publication_grace
+    )
+    if not verdict.is_fresh:
+        raise StaleRegimeError(
+            f"STALE REGIME — {label!r} was computed from market data dated "
+            f"{verdict.observation_date}, but the latest completed NYSE "
+            f"session is {verdict.expected_session} (the previous session "
+            f"{verdict.grace_session} is accepted only within "
+            f"{publication_grace} of that close; it is now "
+            f"{verdict.since_expected_close} past it). "
+            f"now={now.isoformat()}. Refusing to authorise new exposure from "
+            f"a regime this old; it remains available for display."
+        )
+
+    age_days = (verdict.now_et.date() - verdict.observation_date).days
+    if age_days > max_age_days:
+        raise StaleRegimeError(
+            f"STALE REGIME — {label!r} observation {verdict.observation_date} "
+            f"is {age_days} calendar days old, over the {max_age_days}-day "
+            f"cap, even though the session rule admitted it. The trading "
+            f"calendar is probably wrong. now={now.isoformat()}"
+        )
+    return asof

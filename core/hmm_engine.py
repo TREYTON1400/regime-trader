@@ -396,6 +396,65 @@ class HMMEngine:
 
         return np.exp(log_alpha)
 
+    @staticmethod
+    def _require_observation_timestamp(features: pd.DataFrame) -> pd.Timestamp:
+        """
+        Return the newest market observation behind *features*, or refuse.
+
+        This is the provenance every downstream freshness check depends on.
+        It used to fall back to `pd.Timestamp.now()` whenever the index was
+        not a DatetimeIndex, which manufactured a *fresh-looking* timestamp
+        out of the local clock and would have made any regime-freshness check
+        pass unconditionally -- a fail-open guard sitting directly upstream of
+        the invariant it was meant to support.
+
+        Market-data freshness (R2-A1) already refuses a bar window without a
+        usable tz-aware DatetimeIndex before inference is reached, so this is
+        the second ring rather than the first. It exists because the fallback
+        was latent, not because A1 is insufficient.
+
+        The prediction math is untouched; only the timestamp is validated.
+
+        Args:
+            features: Feature frame handed to inference.
+
+        Returns:
+            Newest observation timestamp, timezone-aware.
+
+        Raises:
+            StaleRegimeError: The frame carries no usable observation
+                timestamp -- non-DatetimeIndex, empty, NaT, or naive. A naive
+                value is not localised; guessing a zone would invent the
+                provenance this check exists to establish.
+        """
+        from core.data_freshness import StaleRegimeError
+
+        index = features.index
+        if not isinstance(index, pd.DatetimeIndex):
+            raise StaleRegimeError(
+                f"Cannot establish regime provenance: feature index is "
+                f"{type(index).__name__}, not a DatetimeIndex, so the market "
+                f"observation behind this regime is unknown. Refusing to "
+                f"substitute the current time."
+            )
+        if len(index) == 0:
+            raise StaleRegimeError(
+                "Cannot establish regime provenance: feature index is empty."
+            )
+        ts = index[-1]
+        if pd.isna(ts):
+            raise StaleRegimeError(
+                "Cannot establish regime provenance: newest feature "
+                "timestamp is NaT."
+            )
+        if ts.tzinfo is None:
+            raise StaleRegimeError(
+                f"Cannot establish regime provenance: newest feature "
+                f"timestamp {ts} is timezone-naive. Refusing to localise it "
+                f"to a guessed zone."
+            )
+        return ts
+
     def predict_regime(self, features: pd.DataFrame) -> RegimeState:
         """
         Run the full forward pass, update stability-filter state, and return
@@ -427,7 +486,7 @@ class HMMEngine:
 
         is_flicker = self.is_flickering(self._regime_history)
         label = self.regime_labels.get(effective_id, "UNKNOWN")
-        ts = features.index[-1] if isinstance(features.index, pd.DatetimeIndex) else pd.Timestamp.now()
+        ts = self._require_observation_timestamp(features)
 
         state = RegimeState(
             label=label,

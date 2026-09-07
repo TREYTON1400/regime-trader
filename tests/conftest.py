@@ -127,10 +127,18 @@ def synthetic_bars_600():
     600 business-day OHLCV DataFrame with a reproducible random seed.
 
     Shape: (600, 5) columns = open, high, low, close, volume
-    Index: DatetimeIndex starting 2020-01-01, business-day frequency
+    Index: tz-aware UTC DatetimeIndex starting 2020-01-01, business-day
+    frequency.
+
+    The index is timezone-aware because MarketData always produces one --
+    `_parse_bars_response` applies `pd.to_datetime(df.index, utc=True)` -- and
+    because regime provenance (R2-A2) refuses a naive feature timestamp rather
+    than localising it to a guessed zone. A naive fixture is not a shape the
+    production path can emit, and it made `predict_regime` fall back to
+    `pd.Timestamp.now()`, manufacturing fake freshness.
     """
     np.random.seed(42)
-    dates = pd.date_range("2020-01-01", periods=600, freq="B")
+    dates = pd.date_range("2020-01-01", periods=600, freq="B", tz="UTC")
     close = 400 + np.cumsum(np.random.normal(0.05, 1.5, 600))
     close = np.maximum(close, 10)
     high = close * (1 + np.abs(np.random.normal(0, 0.008, 600)))
