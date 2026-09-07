@@ -12,7 +12,7 @@ implementation and PASS against the fixed one.
 
 Mocks only. No network, no Alpaca connection, no credentials.
 """
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -246,3 +246,146 @@ class TestExistingGuardsStillHold:
                 unguarded.append(line.strip())
 
         assert unguarded == [], f"unguarded broker mutations reachable in dry-run: {unguarded}"
+
+
+class TestConfigDryRunIsASafetyFloor:
+    """
+    system.dry_run is a FLOOR: run_live may ADD suppression, never clear it.
+
+    Before the fix run_live did `self._dry_run = dry_run`, so `--mode live`
+    (main.py passes dry_run=False) silently discarded `system.dry_run: true`
+    that the operator had set in config. An operator could see the key set,
+    see it echoed by --mode status, and still have orders submitted.
+
+    Effective state must be:  dry_run OR config['system']['dry_run']
+
+    Mocks and fabricated config only. No Alpaca client is constructed, no
+    network call is made, no order is placed.
+    """
+
+    @staticmethod
+    def _orchestrator_with_config(config_dry_run: bool):
+        """
+        Real Orchestrator from a fabricated config.
+
+        Orchestrator.__init__ is documented as cheap — no network calls — and
+        reads system/broker with defaults, so a two-key config suffices.
+        """
+        config = {"system": {"dry_run": config_dry_run}, "broker": {}}
+        return Orchestrator(
+            config=config, logger_instance=MagicMock(), session_id="test-session"
+        )
+
+    @staticmethod
+    def _resolve(orc, mode_dry_run: bool) -> bool:
+        """
+        Enter run_live only far enough to resolve the flag, then abort.
+
+        `self._dry_run` is assigned before `_startup()` is called, so patching
+        _startup to raise halts execution immediately after resolution: no
+        broker client, no bar subscription, no dashboard thread, no network.
+        run_live re-raises RuntimeError from startup, which is caught here.
+        """
+        sentinel = "halt-after-flag-resolution"
+        with patch.object(Orchestrator, "_startup", side_effect=RuntimeError(sentinel)):
+            with pytest.raises(RuntimeError, match=sentinel):
+                orc.run_live(dry_run=mode_dry_run, show_dashboard=False)
+        return orc._dry_run
+
+    # -- Truth table ---------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        "config_dry_run, mode_dry_run, expected",
+        [
+            (False, False, False),  # --mode live,    config off -> orders allowed
+            (False, True,  True),   # --mode dry-run, config off -> suppressed
+            (True,  False, True),   # --mode live,    config ON  -> THE FIX
+            (True,  True,  True),   # both                       -> suppressed
+        ],
+        ids=[
+            "config_off__mode_live__allows_orders",
+            "config_off__mode_dryrun__suppresses",
+            "config_on__mode_live__suppresses",
+            "config_on__mode_dryrun__suppresses",
+        ],
+    )
+    def test_effective_dry_run_truth_table(self, config_dry_run, mode_dry_run, expected):
+        orc = self._orchestrator_with_config(config_dry_run)
+        assert self._resolve(orc, mode_dry_run) is expected
+
+    def test_config_dry_run_survives_mode_live(self):
+        """
+        The central regression. FAILS against `self._dry_run = dry_run`.
+
+        --mode live passes dry_run=False; config says true. Config must win.
+        """
+        orc = self._orchestrator_with_config(config_dry_run=True)
+        assert self._resolve(orc, mode_dry_run=False) is True, (
+            "config system.dry_run=true was discarded by --mode live"
+        )
+
+    def test_config_dry_run_false_does_not_force_suppression(self):
+        """No over-correction: the floor must not pin dry-run on permanently."""
+        orc = self._orchestrator_with_config(config_dry_run=False)
+        assert self._resolve(orc, mode_dry_run=False) is False, (
+            "orders suppressed even though neither config nor mode asked for it"
+        )
+
+    def test_missing_config_key_defaults_to_no_suppression(self):
+        """An absent system.dry_run must behave as false, not crash."""
+        orc = Orchestrator(
+            config={"system": {}, "broker": {}},
+            logger_instance=MagicMock(),
+            session_id="test-session",
+        )
+        assert self._resolve(orc, mode_dry_run=False) is False
+
+    # -- Mutation safety -----------------------------------------------------
+
+    def test_config_forced_dry_run_calls_no_mutating_method(self):
+        """
+        Config-forced suppression must reach the GUARDS, not just the flag.
+
+        Resolves the flag through run_live (config true, mode false), then
+        drives both previously-unguarded mutation paths and asserts no
+        broker-mutating method was called. Positive controls confirm each
+        path was actually entered, so the absence assertion is not vacuous.
+        """
+        orc = self._orchestrator_with_config(config_dry_run=True)
+        assert self._resolve(orc, mode_dry_run=False) is True
+
+        orc.order_executor = MagicMock()
+        orc.tracker = MagicMock()
+        orc.market_data = MagicMock()
+        orc._bar_timeframe = "1Day"
+
+        # Path 1: _update_trailing_stops -> modify_stop
+        pos = _position(stop_loss=100.0)
+        orc.tracker.get_all_positions.return_value = [pos]
+        orc.market_data.get_latest_bars.return_value = _bars_that_force_a_tighter_stop()
+
+        orc._update_trailing_stops(_regime())
+
+        # Positive control: the in-memory stop moved, so the branch was entered.
+        assert pos.stop_loss != 100.0, (
+            "trailing-stop path was never entered — this test proves nothing"
+        )
+
+        # Path 2: shutdown -> cancel_all_orders
+        orc._shutdown_requested = False
+        orc._running = False
+        orc.client = MagicMock()
+        orc._save_snapshot = MagicMock()
+        orc._print_session_summary = MagicMock()
+
+        orc.shutdown()
+
+        # Positive control: steps 6 and 7 run after the step-5 cancel block.
+        assert orc._save_snapshot.called, (
+            "shutdown() aborted before the cancellation block was reached"
+        )
+        assert orc._print_session_summary.called
+
+        assert _no_mutation_called(orc.order_executor) == [], (
+            "config-forced dry-run reached a broker mutation"
+        )

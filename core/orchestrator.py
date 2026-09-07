@@ -457,11 +457,24 @@ class Orchestrator:
 
         Blocks until _shutdown_requested or KeyboardInterrupt.
 
+        Dry-run is a SAFETY FLOOR, not a value to overwrite. The effective
+        state is `dry_run OR config['system']['dry_run']`, so an explicit
+        input may only ADD suppression, never clear it. `system.dry_run: true`
+        therefore still holds under --mode live, which passes dry_run=False.
+
         Args:
-            dry_run:         Skip all order submission.
+            dry_run:         Request order suppression for this run. Cannot
+                             clear suppression already enabled by config.
             show_dashboard:  Launch TerminalDashboard in a daemon thread.
         """
-        self._dry_run = dry_run
+        config_dry_run = bool(self.config.get("system", {}).get("dry_run", False))
+        self._dry_run = bool(dry_run) or config_dry_run
+
+        if config_dry_run and not dry_run:
+            logger.critical(
+                "DRY RUN forced by config system.dry_run=true — no orders will "
+                "be submitted, modified, cancelled, or closed this session."
+            )
 
         try:
             self._startup()
