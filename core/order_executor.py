@@ -25,6 +25,31 @@ from alpaca.trading.enums import OrderClass, TimeInForce
 from core.alpaca_client import AlpacaClient
 
 
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+class DryRunMutationError(RuntimeError):
+    """
+    A broker mutation was attempted through OrderExecutor while the executor
+    was constructed with dry_run=True.
+
+    This is a *backstop*, not the normal dry-run mechanism. Correctly written
+    callers check their own dry-run state and skip the executor call entirely
+    (see the `if not self._dry_run:` guards in core/orchestrator.py), so this
+    error should never be raised in working code. When it is raised, a caller
+    forgot its guard and the executor refused the mutation on its behalf.
+
+    Deliberately a dedicated type rather than a generic ValueError/RuntimeError
+    so callers can distinguish "refused because we are simulating" from a real
+    broker failure, exactly as ModelProvenanceError is separable from artifact
+    corruption.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -146,6 +171,8 @@ class OrderExecutor:
         risk_manager,
         config: dict = None,
         logger=None,
+        *,
+        dry_run: bool = False,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -157,10 +184,22 @@ class OrderExecutor:
             config:       Full application config dict.  Reads broker sub-section.
             logger:       Optional TradeLogger or stdlib logger.  All calls are
                           guarded so None is safe.
+            dry_run:      Keyword-only. When True, every broker-mutating method
+                          refuses with DryRunMutationError before contacting the
+                          broker. Bound once here so a caller cannot omit it at an
+                          individual call site.
+
+        The default is False on purpose. An omitted argument must yield a *live*
+        executor: silently disabling order submission would also silently disable
+        circuit-breaker liquidation and shutdown order cancellation, which is more
+        dangerous than an ungated executor. Safety comes from there being exactly
+        one production construction site, which passes the resolved state
+        explicitly.
         """
         self._client = client
         self._risk_manager = risk_manager
         self._logger = logger
+        self._dry_run: bool = bool(dry_run)
 
         # Pull broker sub-section if present
         bc = (config or {}).get("broker", config or {})
@@ -172,6 +211,52 @@ class OrderExecutor:
 
         # Internal order log keyed by trade_id
         self._order_log: dict[str, OrderRecord] = {}
+
+    # ------------------------------------------------------------------
+    # Dry-run backstop
+    # ------------------------------------------------------------------
+
+    def _refuse_if_dry_run(self, action: str, detail: str = "") -> None:
+        """
+        Refuse a broker mutation when this executor is in dry-run mode.
+
+        Inert in live mode: returns on the first line when self._dry_run is
+        False, so live behaviour — including circuit-breaker liquidation and
+        shutdown order cancellation — is byte-for-byte unchanged.
+
+        In dry-run mode it emits a CRITICAL record *before* raising. The record
+        matters independently of the exception: several existing callers wrap
+        executor calls in `except Exception`, which would soften a bare raise to
+        an error log, so the CRITICAL line is what guarantees a durable trace of
+        the missing caller-side guard.
+
+        Args:
+            action: Name of the mutation that was attempted, e.g. "submit_order".
+            detail: Short non-sensitive context, e.g. a symbol. Never a credential
+                    or an account identifier.
+
+        Raises:
+            DryRunMutationError: Always, when self._dry_run is True.
+        """
+        if not self._dry_run:
+            return
+
+        message = (
+            "[DRY RUN] would %s %s — refused at the OrderExecutor boundary; "
+            "no broker call was made. A caller reached the executor without "
+            "checking its own dry-run state."
+        )
+        logger.critical(message, action, detail)
+        if self._logger is not None:
+            try:
+                self._logger.critical(message, action, detail)
+            except Exception:  # pragma: no cover - logger is best-effort
+                pass
+
+        raise DryRunMutationError(
+            f"dry-run: refusing to {action} {detail}".strip()
+            + " — no broker call was made"
+        )
 
     # ------------------------------------------------------------------
     # Public — signal-driven order submission
@@ -195,6 +280,8 @@ class OrderExecutor:
         Returns:
             FillResult with success flag and the updated OrderRecord.
         """
+        self._refuse_if_dry_run("submit_order", signal.symbol)
+
         if not risk_decision.approved:
             raise ValueError(
                 f"Cannot submit order for {signal.symbol}: "
@@ -315,6 +402,8 @@ class OrderExecutor:
         Returns:
             FillResult with success flag and the updated OrderRecord.
         """
+        self._refuse_if_dry_run("submit_bracket_order", signal.symbol)
+
         if not risk_decision.approved:
             raise ValueError(
                 f"Cannot submit bracket order for {signal.symbol}: "
@@ -447,6 +536,8 @@ class OrderExecutor:
         Returns:
             True if modification was submitted successfully, False otherwise.
         """
+        self._refuse_if_dry_run("modify_stop", f"{symbol} stop->{new_stop}")
+
         record = self._find_active_record(symbol)
         if record is None:
             logging.getLogger(__name__).debug(
@@ -508,6 +599,8 @@ class OrderExecutor:
         Returns:
             True if cancellation was submitted, False if not found / already terminal.
         """
+        self._refuse_if_dry_run("cancel_order", f"trade_id={trade_id}")
+
         record = self._order_log.get(trade_id)
         if record is None:
             return False
@@ -542,6 +635,8 @@ class OrderExecutor:
         Returns:
             Number of orders cancelled as reported by the broker.
         """
+        self._refuse_if_dry_run("cancel_all_orders")
+
         count = self._client.cancel_all_orders()
 
         # Mark any in-flight records so local state is consistent
@@ -567,6 +662,8 @@ class OrderExecutor:
         Returns:
             FillResult indicating success or failure.
         """
+        self._refuse_if_dry_run("close_position", f"{symbol} (reason={reason})")
+
         position = self._client.get_position(symbol)
         if position is None:
             trade_id = self._generate_trade_id()
@@ -700,6 +797,8 @@ class OrderExecutor:
         Returns:
             List of FillResult objects — one per closure order.
         """
+        self._refuse_if_dry_run("close_all_positions", f"(reason={reason})")
+
         log = logging.getLogger(__name__)
         log.warning("close_all_positions triggered: reason=%s", reason)
 
@@ -902,6 +1001,8 @@ class OrderExecutor:
 
         Reuses the same trade_id so the caller sees a single logical trade.
         """
+        self._refuse_if_dry_run("_submit_market_retry", signal.symbol)
+
         order_req = MarketOrderRequest(
             symbol=signal.symbol,
             qty=shares,
@@ -1010,6 +1111,8 @@ class OrderExecutor:
         Returns:
             OrderResult with fill details or error.
         """
+        self._refuse_if_dry_run("submit_market_order", f"{symbol} qty={qty}")
+
         alpaca_side = (
             alpaca_OrderSide.BUY if side == OrderSide.BUY else alpaca_OrderSide.SELL
         )
@@ -1064,6 +1167,8 @@ class OrderExecutor:
         Returns:
             OrderResult with submission status.
         """
+        self._refuse_if_dry_run("submit_limit_order", f"{symbol} qty={qty}")
+
         alpaca_side = (
             alpaca_OrderSide.BUY if side == OrderSide.BUY else alpaca_OrderSide.SELL
         )
@@ -1110,6 +1215,8 @@ class OrderExecutor:
         Returns:
             True if successfully cancelled, False otherwise.
         """
+        self._refuse_if_dry_run("cancel_order_by_id", f"order_id={order_id}")
+
         try:
             self._client._trading.cancel_order_by_id(order_id)
             # Also mark any matching record in the log
@@ -1196,6 +1303,8 @@ class OrderExecutor:
         Returns:
             List of OrderResult for every order submitted.
         """
+        self._refuse_if_dry_run("execute_rebalance", f"{len(target_weights)} target weights")
+
         results: list[OrderResult] = []
         equity = portfolio_value
 

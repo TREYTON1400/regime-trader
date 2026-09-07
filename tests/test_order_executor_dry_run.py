@@ -1,0 +1,830 @@
+"""
+tests/test_order_executor_dry_run.py
+
+OrderExecutor must refuse every broker mutation when constructed with
+dry_run=True, even if the caller forgot its own dry-run guard.
+
+Why this exists. Step 27's live dry-run validation passed, but it passed
+because five `if not self._dry_run:` guards in core/orchestrator.py happen to
+be correct. That is a property of today's code, not of the system: a sixth
+mutation call site added later without a guard would submit a real order in
+dry-run, and nothing in OrderExecutor would stop it. Eight of the twelve
+mutation boundaries are currently unreachable from the orchestrator — dormant
+but fully functional broker-mutating code — so the unguarded surface is about
+twice the size of the surface anyone is watching.
+
+This is a SECOND ring. The caller-side guards remain the primary mechanism and
+are still asserted by tests/test_dry_run_safety.py. In correctly guarded code
+this gate is never reached; when it fires, a guard is missing.
+
+Assertions are made on the BROKER mock (self._client._trading.* and the
+AlpacaClient mutation wrappers), not on return values. "No mutation reached
+Alpaca" is only a real claim if the thing that would have been called is
+proven uncalled.
+
+Mocked clients only. No AlpacaClient construction, no credentials, no network.
+"""
+import ast
+import inspect
+import logging
+from unittest.mock import MagicMock, call
+
+import pytest
+
+from core.order_executor import (
+    DryRunMutationError,
+    OrderExecutor,
+    OrderSide,
+    OrderStatus,
+)
+
+
+BROKER_CONFIG = {
+    "broker": {
+        "limit_order_offset_pct": 0.001,
+        "order_timeout_seconds": 1,
+        "default_rr_ratio": 2.0,
+        "retry_as_market": True,
+    }
+}
+
+# The twelve methods that reach the broker directly. Kept explicit here so a
+# drifting inventory is visible; TestSurfaceIsComplete cross-checks it against
+# the source so the list cannot silently fall behind the code.
+MUTATION_BOUNDARIES = (
+    "submit_order",
+    "submit_bracket_order",
+    "submit_market_order",
+    "submit_limit_order",
+    "_submit_market_retry",
+    "modify_stop",
+    "cancel_order",
+    "cancel_order_by_id",
+    "close_position",
+    "close_all_positions",
+    "execute_rebalance",
+    "cancel_all_orders",
+)
+
+READ_ONLY_METHODS = (
+    "_poll_for_fill", "_finalize_fill", "get_order_status", "wait_for_fill",
+    "get_order_log", "get_order_by_trade_id", "get_fills_today",
+    "_find_active_record", "_compute_limit_price", "_resolve_shares",
+    "_generate_trade_id",
+)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures / helpers
+# ---------------------------------------------------------------------------
+
+def _broker_client():
+    """
+    A MagicMock AlpacaClient whose every mutation entry point is observable.
+
+    Both layers are wired: the raw SDK surface (`_trading.*`, which most of
+    OrderExecutor actually uses) and the AlpacaClient wrappers used by
+    cancel_all_orders / close_all_positions.
+    """
+    client = MagicMock(name="AlpacaClient")
+    client._api_key = "PKTESTPAPERKEY000000"
+    client._secret_key = "TESTSECRETNOTREAL000"
+
+    trading = MagicMock(name="TradingClient")
+    # Reported as already filled so live-mode positive controls do not spend
+    # order_timeout_seconds inside _poll_for_fill.
+    order = MagicMock()
+    order.id = "order-id-1"
+    order.status = "filled"
+    order.filled_qty = "10"
+    order.filled_avg_price = "100"
+    trading.submit_order.return_value = order
+    trading.get_order_by_id.return_value = order
+    trading.cancel_order_by_id.return_value = None
+    trading.replace_order_by_id.return_value = order
+    client._trading = trading
+
+    client._with_retry.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
+    client.cancel_all_orders.return_value = 0
+    client.liquidate_all.return_value = []
+    client.get_positions.return_value = []
+    # close_position reads attributes (position.side / .qty), not dict keys.
+    position = MagicMock(name="Position")
+    position.qty = 10.0   # close_position does abs(position.qty)
+    position.side = "long"
+    position.market_value = "1000.0"
+    client.get_position.return_value = position
+    return client
+
+
+def _executor(dry_run, client=None, logger=None):
+    return OrderExecutor(
+        client if client is not None else _broker_client(),
+        MagicMock(name="RiskManager"),
+        config=BROKER_CONFIG,
+        logger=logger if logger is not None else MagicMock(name="TradeLogger"),
+        dry_run=dry_run,
+    )
+
+
+def _signal(symbol="SPY", entry=100.0, stop=95.0):
+    sig = MagicMock(name="TradeSignal")
+    sig.symbol = symbol
+    sig.entry_price = entry
+    sig.stop_loss = stop
+    sig.take_profit = None
+    sig.direction = MagicMock()
+    sig.direction.value = "long"
+    sig.position_size_pct = 0.1
+    sig.confidence = 0.8
+    sig.regime_name = "NEUTRAL"
+    return sig
+
+
+def _decision(approved=True):
+    dec = MagicMock(name="RiskDecision")
+    dec.approved = approved
+    dec.adjusted_size = 10.0
+    dec.proposed_weight = 0.1
+    dec.reason = MagicMock()
+    dec.reason.value = "approved"
+    return dec
+
+
+def _record(symbol="SPY", status=OrderStatus.SUBMITTED):
+    """A fully-populated OrderRecord — every field is required (no defaults)."""
+    from datetime import datetime
+    from core.order_executor import OrderRecord
+    return OrderRecord(
+        trade_id="t1",
+        symbol=symbol,
+        side="buy",
+        order_type="limit",
+        qty=10.0,
+        limit_price=100.0,
+        stop_loss=95.0,
+        take_profit=None,
+        submitted_at=datetime(2026, 9, 6, 12, 0, 0),
+        filled_at=None,
+        filled_qty=0.0,
+        filled_avg_price=0.0,
+        status=status,
+        alpaca_order_id="order-id-1",
+        regime_at_entry="NEUTRAL",
+        confidence_at_entry=0.8,
+        risk_decision_id="rd1",
+        modifications=[],
+    )
+
+
+def _mutation_calls(client):
+    """Every broker-mutating call recorded on the client, at either layer."""
+    t = client._trading
+    found = []
+    for name in ("submit_order", "cancel_order_by_id", "cancel_orders",
+                 "close_position", "close_all_positions", "replace_order_by_id"):
+        mock = getattr(t, name, None)
+        if mock is not None and mock.called:
+            found.append(f"_trading.{name}")
+    for name in ("cancel_all_orders", "liquidate_all"):
+        mock = getattr(client, name, None)
+        if mock is not None and mock.called:
+            found.append(f"client.{name}")
+    return found
+
+
+def _invoke(executor, name):
+    """Call *name* with arguments valid for its signature."""
+    fn = getattr(executor, name)
+    if name in ("submit_order", "submit_bracket_order"):
+        return fn(_signal(), _decision())
+    if name == "_submit_market_retry":
+        from alpaca.trading.enums import OrderSide as _AlpacaSide
+        return fn(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+    if name == "submit_market_order":
+        return fn("SPY", 10.0, OrderSide.BUY)
+    if name == "submit_limit_order":
+        return fn("SPY", 10.0, OrderSide.BUY, 100.0)
+    if name == "modify_stop":
+        return fn("SPY", 99.0)
+    if name == "cancel_order":
+        return fn("t1")
+    if name == "cancel_order_by_id":
+        return fn("order-id-1")
+    if name == "close_position":
+        return fn("SPY", reason="test")
+    if name == "close_all_positions":
+        return fn(reason="circuit_breaker")
+    if name == "execute_rebalance":
+        return fn({"SPY": 0.0}, {"SPY": 0.5}, 100_000.0)
+    if name in ("cancel_all_orders", "cancel_all"):
+        return fn()
+    raise AssertionError(f"no invocation recipe for {name}")
+
+
+# ---------------------------------------------------------------------------
+# 1-8, 10-13, 15-16. Every boundary refuses, and reaches no broker
+# ---------------------------------------------------------------------------
+
+class TestEveryBoundaryRefusesUnderDryRun:
+
+    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    def test_raises_dry_run_mutation_error(self, method):
+        ex = _executor(dry_run=True)
+        with pytest.raises(DryRunMutationError):
+            _invoke(ex, method)
+
+    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    def test_no_broker_mutation_reached(self, method):
+        """
+        Deliberately NOT wrapped in pytest.raises. The subject here is the
+        broker mock, not the exception: if this were inside pytest.raises it
+        would fail with "DID NOT RAISE" against an ungated executor and never
+        reach the assertion below, so the failure would not show that a
+        mutation actually went through. Exception-agnostic, the failure names
+        the broker calls that happened.
+        """
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        try:
+            _invoke(ex, method)
+        except DryRunMutationError:
+            pass
+        assert _mutation_calls(client) == [], (
+            f"{method} reached the broker under dry-run: {_mutation_calls(client)}"
+        )
+
+    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    def test_error_names_the_action(self, method):
+        ex = _executor(dry_run=True)
+        with pytest.raises(DryRunMutationError) as exc:
+            _invoke(ex, method)
+        msg = str(exc.value)
+        assert method in msg, f"error does not name the refused action: {msg}"
+        assert "no broker call was made" in msg
+
+    def test_error_is_a_dedicated_type(self):
+        assert issubclass(DryRunMutationError, RuntimeError)
+        assert DryRunMutationError is not RuntimeError
+        assert not issubclass(DryRunMutationError, ValueError)
+
+    def test_error_is_catchable_separately_from_broker_failure(self):
+        """A caller must be able to distinguish refusal from a real failure."""
+        ex = _executor(dry_run=True)
+        try:
+            ex.submit_order(_signal(), _decision())
+        except DryRunMutationError:
+            caught = "dry_run"
+        except Exception:
+            caught = "generic"
+        assert caught == "dry_run"
+
+
+class TestRefusalPrecedesPreparatoryReads:
+    """
+    Under dry-run the intended mutation is invalid, so there is no reason to
+    query broker state solely in preparation for it.
+    """
+
+    def test_close_position_refuses_before_get_position(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        with pytest.raises(DryRunMutationError):
+            ex.close_position("SPY", reason="test")
+        assert not client.get_position.called, "queried the position anyway"
+
+    def test_close_all_positions_refuses_before_get_positions(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        with pytest.raises(DryRunMutationError):
+            ex.close_all_positions(reason="circuit_breaker")
+        assert not client.get_positions.called, "queried positions anyway"
+        assert not client.liquidate_all.called
+
+    def test_execute_rebalance_refuses_before_its_order_loop(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        with pytest.raises(DryRunMutationError):
+            ex.execute_rebalance({"SPY": 0.0, "QQQ": 0.0},
+                                 {"SPY": 0.4, "QQQ": 0.4}, 100_000.0)
+        assert client._trading.submit_order.call_count == 0, (
+            "the rebalance loop submitted orders under dry-run"
+        )
+
+    def test_cancel_order_refuses_before_touching_the_order_log(self):
+        ex = _executor(dry_run=True)
+        ex._order_log["t1"] = _record()
+        with pytest.raises(DryRunMutationError):
+            ex.cancel_order("t1")
+        assert ex._order_log["t1"].status == OrderStatus.SUBMITTED, (
+            "local state was mutated despite refusal"
+        )
+
+    def test_cancel_all_orders_does_not_mark_records_cancelled(self):
+        ex = _executor(dry_run=True)
+        ex._order_log["t1"] = _record()
+        with pytest.raises(DryRunMutationError):
+            ex.cancel_all_orders()
+        assert ex._order_log["t1"].status == OrderStatus.SUBMITTED
+
+
+# ---------------------------------------------------------------------------
+# 9. The pure wrapper cannot bypass
+# ---------------------------------------------------------------------------
+
+class TestWrapperCannotBypass:
+
+    def test_cancel_all_is_refused_through_the_delegate(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        with pytest.raises(DryRunMutationError):
+            ex.cancel_all()
+        assert not client.cancel_all_orders.called
+
+    def test_cancel_all_still_delegates_rather_than_duplicating_the_gate(self):
+        """
+        cancel_all has no independent broker reach, so it is deliberately NOT
+        gated itself — one attempted action must produce one refusal record,
+        not two.
+        """
+        src = inspect.getsource(OrderExecutor.cancel_all)
+        assert "_refuse_if_dry_run" not in src, (
+            "cancel_all gates itself as well as its delegate, which would emit "
+            "a duplicate CRITICAL for a single attempted action"
+        )
+        assert "self.cancel_all_orders()" in src
+
+    def test_wrapper_emits_exactly_one_critical(self):
+        log = MagicMock(name="TradeLogger")
+        ex = _executor(dry_run=True, logger=log)
+        with pytest.raises(DryRunMutationError):
+            ex.cancel_all()
+        assert log.critical.call_count == 1, (
+            f"expected one refusal record, got {log.critical.call_count}"
+        )
+
+    def test_cancel_all_works_in_live_mode(self):
+        client = _broker_client()
+        client.cancel_all_orders.return_value = 3
+        ex = _executor(dry_run=False, client=client)
+        assert ex.cancel_all() == 3
+        assert client.cancel_all_orders.called
+
+
+# ---------------------------------------------------------------------------
+# 13-14. Retry path — load-bearing
+# ---------------------------------------------------------------------------
+
+class TestRetryPathCannotBypass:
+    """
+    submit_order may delegate to _submit_market_retry, which submits
+    independently. Gating only the public method would leave a live broker
+    call reachable through the retry route.
+    """
+
+    def test_direct_submit_market_retry_refuses(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        from alpaca.trading.enums import OrderSide as _AlpacaSide
+        with pytest.raises(DryRunMutationError):
+            ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+        assert not client._trading.submit_order.called
+
+    def test_submit_order_with_retry_as_market_reaches_no_submission(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        assert ex._retry_as_market is True, "fixture must exercise the retry path"
+        with pytest.raises(DryRunMutationError):
+            ex.submit_order(_signal(), _decision())
+        assert client._trading.submit_order.call_count == 0, (
+            "the retry path submitted an order under dry-run"
+        )
+
+    def test_retry_helper_is_gated_independently_of_its_caller(self):
+        """
+        Structural: the gate is inside _submit_market_retry itself, so a future
+        internal caller cannot reach the broker through it.
+        """
+        src = inspect.getsource(OrderExecutor._submit_market_retry)
+        assert "_refuse_if_dry_run" in src
+
+    def test_retry_helper_still_submits_in_live_mode(self):
+        client = _broker_client()
+        ex = _executor(dry_run=False, client=client)
+        from alpaca.trading.enums import OrderSide as _AlpacaSide
+        ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+        assert client._trading.submit_order.called
+
+
+# ---------------------------------------------------------------------------
+# 17. Observability — the record precedes the refusal
+# ---------------------------------------------------------------------------
+
+class TestObservability:
+
+    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    def test_critical_logged_for_every_boundary(self, method):
+        log = MagicMock(name="TradeLogger")
+        ex = _executor(dry_run=True, logger=log)
+        with pytest.raises(DryRunMutationError):
+            _invoke(ex, method)
+        assert log.critical.called, f"{method} refused without a CRITICAL record"
+
+    def test_critical_happens_before_the_raise(self):
+        """
+        Ordering matters: several existing callers wrap executor calls in
+        `except Exception`, which softens the exception to an error log. The
+        CRITICAL record is what survives that, so it must be emitted first.
+        """
+        order = []
+        log = MagicMock(name="TradeLogger")
+        log.critical.side_effect = lambda *a, **kw: order.append("critical")
+        ex = _executor(dry_run=True, logger=log)
+        try:
+            ex.submit_order(_signal(), _decision())
+        except DryRunMutationError:
+            order.append("raise")
+        assert order == ["critical", "raise"], order
+
+    def test_critical_reaches_the_stdlib_logger_too(self, caplog):
+        """Durable even when no TradeLogger was injected."""
+        ex = _executor(dry_run=True, logger=None)
+        with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
+            with pytest.raises(DryRunMutationError):
+                ex.submit_order(_signal(), _decision())
+        assert any(r.levelno == logging.CRITICAL for r in caplog.records)
+
+    def test_message_states_dry_run_and_no_broker_call(self, caplog):
+        ex = _executor(dry_run=True, logger=None)
+        with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
+            with pytest.raises(DryRunMutationError):
+                ex.close_all_positions(reason="circuit_breaker")
+        text = caplog.text
+        assert "[DRY RUN]" in text
+        assert "close_all_positions" in text
+        assert "OrderExecutor boundary" in text
+        assert "no broker call was made" in text
+
+    def test_message_carries_no_credentials(self, caplog):
+        ex = _executor(dry_run=True, logger=None)
+        with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
+            with pytest.raises(DryRunMutationError):
+                ex.submit_order(_signal(), _decision())
+        text = caplog.text
+        assert "PKTESTPAPERKEY000000" not in text
+        assert "TESTSECRETNOTREAL000" not in text
+
+    def test_a_broken_logger_does_not_swallow_the_refusal(self):
+        """The refusal must not depend on logging succeeding."""
+        log = MagicMock(name="TradeLogger")
+        log.critical.side_effect = RuntimeError("logger exploded")
+        ex = _executor(dry_run=True, logger=log)
+        with pytest.raises(DryRunMutationError):
+            ex.submit_order(_signal(), _decision())
+
+    def test_live_mode_emits_no_refusal_record(self):
+        log = MagicMock(name="TradeLogger")
+        ex = _executor(dry_run=False, logger=log)
+        ex.cancel_all_orders()
+        assert not log.critical.called, "live mode logged a dry-run refusal"
+
+
+# ---------------------------------------------------------------------------
+# 18. Read-only methods stay usable under dry-run
+# ---------------------------------------------------------------------------
+
+class TestReadOnlyMethodsPreserved:
+
+    @pytest.mark.parametrize("name", READ_ONLY_METHODS)
+    def test_read_only_method_is_not_gated(self, name):
+        src = inspect.getsource(getattr(OrderExecutor, name))
+        assert "_refuse_if_dry_run" not in src, (
+            f"{name} is read-only but was gated; dry-run would lose it"
+        )
+
+    def test_get_order_log_usable_in_dry_run(self):
+        ex = _executor(dry_run=True)
+        ex._order_log["t1"] = _record()
+        assert len(ex.get_order_log()) == 1
+
+    def test_get_order_by_trade_id_usable_in_dry_run(self):
+        ex = _executor(dry_run=True)
+        ex._order_log["t1"] = _record()
+        assert ex.get_order_by_trade_id("t1") is not None
+
+    def test_get_fills_today_usable_in_dry_run(self):
+        ex = _executor(dry_run=True)
+        assert ex.get_fills_today() == []
+
+    def test_get_order_status_usable_in_dry_run(self):
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client)
+        ex.get_order_status("order-id-1")
+        assert client._trading.get_order_by_id.called
+        assert _mutation_calls(client) == []
+
+    def test_compute_limit_price_usable_in_dry_run(self):
+        ex = _executor(dry_run=True)
+        assert ex._compute_limit_price(100.0, "buy") > 0
+
+    def test_generate_trade_id_usable_in_dry_run(self):
+        assert _executor(dry_run=True)._generate_trade_id()
+
+    def test_find_active_record_usable_in_dry_run(self):
+        ex = _executor(dry_run=True)
+        ex._order_log["t1"] = _record()
+        assert ex._find_active_record("SPY") is not None
+
+
+# ---------------------------------------------------------------------------
+# 19-22. Live mode is completely unaffected
+# ---------------------------------------------------------------------------
+
+class TestLiveModeUnaffected:
+    """
+    Positive controls. Without these, every dry-run test above would also pass
+    against an executor that refuses unconditionally.
+    """
+
+    def test_default_is_live(self):
+        ex = OrderExecutor(_broker_client(), MagicMock(), config=BROKER_CONFIG)
+        assert ex._dry_run is False, (
+            "an omitted dry_run must yield a LIVE executor — defaulting to True "
+            "would silently disable circuit-breaker liquidation"
+        )
+
+    def test_gate_is_inert_in_live_mode(self):
+        ex = _executor(dry_run=False)
+        assert ex._refuse_if_dry_run("submit_order", "SPY") is None
+
+    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    def test_live_mode_never_raises_the_dry_run_error(self, method):
+        ex = _executor(dry_run=False)
+        try:
+            _invoke(ex, method)
+        except DryRunMutationError:
+            pytest.fail(f"{method} refused in LIVE mode")
+        except Exception:
+            pass  # unrelated mock-shape failures are fine; the gate is the subject
+
+    def test_live_submit_order_reaches_the_broker(self):
+        client = _broker_client()
+        ex = _executor(dry_run=False, client=client)
+        ex.submit_order(_signal(), _decision())
+        assert client._trading.submit_order.called
+
+    def test_live_circuit_breaker_close_all_positions_reaches_broker(self):
+        """The emergency liquidation path must be untouched."""
+        client = _broker_client()
+        client.liquidate_all.return_value = [{"symbol": "SPY"}]
+        ex = _executor(dry_run=False, client=client)
+        ex.close_all_positions(reason="circuit_breaker")
+        assert client.liquidate_all.called
+
+    def test_live_shutdown_cancel_all_orders_reaches_broker(self):
+        client = _broker_client()
+        client.cancel_all_orders.return_value = 3
+        ex = _executor(dry_run=False, client=client)
+        assert ex.cancel_all_orders() == 3
+        assert client.cancel_all_orders.called
+
+    def test_live_modify_stop_reaches_broker(self):
+        client = _broker_client()
+        ex = _executor(dry_run=False, client=client)
+        ex._order_log["t1"] = _record()
+        ex.modify_stop("SPY", 99.0)
+        assert client._trading.replace_order_by_id.called
+
+    def test_live_close_position_reaches_broker(self):
+        client = _broker_client()
+        ex = _executor(dry_run=False, client=client)
+        ex.close_position("SPY", reason="manual")
+        assert client._trading.submit_order.called
+
+    def test_live_execute_rebalance_reaches_broker(self):
+        client = _broker_client()
+        ex = _executor(dry_run=False, client=client)
+        ex.execute_rebalance({"SPY": 0.0}, {"SPY": 0.5}, 100_000.0)
+        assert client._trading.submit_order.called
+
+
+# ---------------------------------------------------------------------------
+# 23-25. Orchestrator wiring and existing guards
+# ---------------------------------------------------------------------------
+
+class TestOrchestratorWiring:
+
+    @staticmethod
+    def _startup_source():
+        from core.orchestrator import Orchestrator
+        return inspect.getsource(Orchestrator._startup)
+
+    def test_production_construction_passes_the_resolved_dry_run_state(self):
+        src = self._startup_source()
+        i = src.index("OrderExecutor(")
+        block = src[i:src.index(")", src.index("logger=self._trade_logger", i))]
+        assert "dry_run=self._dry_run" in block, (
+            "the sole production construction site must pass the already-"
+            "resolved effective dry-run state"
+        )
+
+    def test_wiring_is_keyword_not_positional(self):
+        sig = inspect.signature(OrderExecutor.__init__)
+        param = sig.parameters["dry_run"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is False
+
+    def test_orderexecutor_reads_no_cli_env_or_global_state(self):
+        src = inspect.getsource(OrderExecutor)
+        for forbidden in ("os.environ", "getenv", "sys.argv", "argparse",
+                          "load_dotenv"):
+            assert forbidden not in src, (
+                f"OrderExecutor reads external state ({forbidden})"
+            )
+
+    def test_r4_resolution_logic_unchanged(self):
+        from core.orchestrator import Orchestrator
+        src = inspect.getsource(Orchestrator.run_live)
+        assert "self._dry_run = bool(dry_run) or config_dry_run" in src, (
+            "the committed R4 safety floor was altered"
+        )
+
+    def test_all_five_caller_side_guards_remain(self):
+        """
+        The executor gate is additive. Removing a caller-side guard would make
+        dry-run rely on exceptions rather than on skipping the call.
+        """
+        from core.orchestrator import Orchestrator
+        src = inspect.getsource(Orchestrator)
+        assert src.count("if not self._dry_run:") >= 4
+        assert "not self._dry_run" in src
+
+    def test_every_orchestrator_mutation_call_is_still_guarded(self):
+        from core.orchestrator import Orchestrator
+        lines = inspect.getsource(Orchestrator).split("\n")
+        sites = [(i, l) for i, l in enumerate(lines)
+                 if "self.order_executor." in l and "(" in l
+                 and not l.strip().startswith("#")
+                 and "self.order_executor = " not in l
+                 and "is not None" not in l]
+        assert sites, "no mutation call sites found — the audit went blind"
+        unguarded = []
+        for i, line in sites:
+            if not any("not self._dry_run" in lines[j]
+                       for j in range(i - 1, max(0, i - 40), -1)):
+                unguarded.append(line.strip())
+        assert unguarded == [], f"unguarded caller-side mutation: {unguarded}"
+
+
+# ---------------------------------------------------------------------------
+# The regression this ring exists for
+# ---------------------------------------------------------------------------
+
+class TestForgottenCallerGuardIsStillBlocked:
+    """
+    The decisive scenario: a future Orchestrator call site added WITHOUT a
+    caller-side guard. Only the executor-level gate can catch this.
+    """
+
+    def test_unguarded_caller_is_refused_by_the_executor(self):
+        from core.orchestrator import Orchestrator
+
+        client = _broker_client()
+        orc = object.__new__(Orchestrator)
+        orc._dry_run = True
+        orc.order_executor = _executor(dry_run=True, client=client)
+
+        # A future caller that forgot its own dry-run check.
+        # Broker-mock assertion first and exception-agnostic, so a failure
+        # reports the mutation that reached Alpaca rather than a missing raise.
+        try:
+            orc.order_executor.submit_order(_signal(), _decision())
+        except DryRunMutationError:
+            pass
+        assert _mutation_calls(client) == [], (
+            "a forgotten caller-side guard let a mutation reach the broker: "
+            f"{_mutation_calls(client)}"
+        )
+        with pytest.raises(DryRunMutationError):
+            orc.order_executor.submit_order(_signal(), _decision())
+
+    def test_unguarded_caller_is_refused_for_every_boundary(self):
+        from core.orchestrator import Orchestrator
+        for method in MUTATION_BOUNDARIES:
+            client = _broker_client()
+            orc = object.__new__(Orchestrator)
+            orc._dry_run = True
+            orc.order_executor = _executor(dry_run=True, client=client)
+            try:
+                _invoke(orc.order_executor, method)
+            except DryRunMutationError:
+                pass
+            assert _mutation_calls(client) == [], (
+                f"{method} reached the broker via an unguarded caller: "
+                f"{_mutation_calls(client)}"
+            )
+
+    def test_a_correctly_guarded_caller_never_reaches_the_gate(self):
+        """
+        The gate is a backstop, not the normal mechanism: guarded dry-run paths
+        skip the executor entirely and so emit no refusal record.
+        """
+        log = MagicMock(name="TradeLogger")
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client, logger=log)
+
+        dry_run = True
+        if not dry_run:                      # the shape of the real guard
+            ex.submit_order(_signal(), _decision())
+
+        assert not log.critical.called, (
+            "a correctly guarded caller produced a backstop refusal record"
+        )
+        assert _mutation_calls(client) == []
+
+
+# ---------------------------------------------------------------------------
+# Surface-drift protection
+# ---------------------------------------------------------------------------
+
+class TestSurfaceIsComplete:
+    """
+    Derived from the source, not from method names: a name-based rule would
+    misclassify read-only helpers such as get_order_status (reads
+    _trading.get_order_by_id) and would miss _submit_market_retry.
+
+    A NEW method that reaches a broker mutation without the gate fails here.
+    """
+
+    MUTATING_SDK = {
+        "submit_order", "cancel_order_by_id", "cancel_orders", "close_position",
+        "close_all_positions", "replace_order_by_id", "exercise_options_position",
+    }
+    MUTATING_CLIENT = {"cancel_all_orders", "liquidate_all"}
+
+    @classmethod
+    def _boundaries_from_source(cls):
+        """
+        Return {method_name: gated?} for every OrderExecutor method whose body
+        reaches a broker-mutating call.
+        """
+        import core.order_executor as mod
+        src = inspect.getsource(mod)
+        tree = ast.parse(src)
+        klass = next(n for n in tree.body
+                     if isinstance(n, ast.ClassDef) and n.name == "OrderExecutor")
+        found = {}
+        for fn in klass.body:
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            if fn.name == "_refuse_if_dry_run":
+                continue
+            mutates = False
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.Attribute):
+                    continue
+                # self._client._trading.<mutator>
+                if node.attr in cls.MUTATING_SDK:
+                    v = node.value
+                    if isinstance(v, ast.Attribute) and v.attr == "_trading":
+                        mutates = True
+                # self._client.<mutator>
+                if node.attr in cls.MUTATING_CLIENT:
+                    v = node.value
+                    if isinstance(v, ast.Attribute) and v.attr == "_client":
+                        mutates = True
+            if mutates:
+                found[fn.name] = "_refuse_if_dry_run" in ast.dump(fn)
+        return found
+
+    def test_source_derived_surface_matches_the_declared_list(self):
+        derived = set(self._boundaries_from_source())
+        assert derived == set(MUTATION_BOUNDARIES), (
+            f"inventory drift — only in source: {sorted(derived - set(MUTATION_BOUNDARIES))}; "
+            f"only in list: {sorted(set(MUTATION_BOUNDARIES) - derived)}"
+        )
+
+    def test_every_source_derived_boundary_is_gated(self):
+        ungated = [n for n, gated in self._boundaries_from_source().items()
+                   if not gated]
+        assert ungated == [], (
+            f"broker-mutating methods without a dry-run gate: {ungated}"
+        )
+
+    def test_detector_is_not_vacuous(self):
+        """A positive control: the detector must actually find boundaries."""
+        derived = self._boundaries_from_source()
+        assert len(derived) == 12, f"detector found {len(derived)} boundaries"
+        assert "_submit_market_retry" in derived, (
+            "detector missed the private retry path — the exact gap a "
+            "name-based rule would leave"
+        )
+        assert "execute_rebalance" in derived
+
+    def test_detector_excludes_read_only_helpers(self):
+        derived = set(self._boundaries_from_source())
+        for name in ("get_order_status", "wait_for_fill", "_poll_for_fill",
+                     "_finalize_fill", "cancel_all"):
+            assert name not in derived, (
+                f"{name} is not a broker-mutation boundary but was classified as one"
+            )

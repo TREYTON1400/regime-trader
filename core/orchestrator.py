@@ -186,6 +186,10 @@ class Orchestrator:
             self.risk_manager,
             config=self.config,
             logger=self._trade_logger,
+            # Second safety ring. The caller-side guards at every mutation
+            # call site below remain the primary mechanism; this makes the
+            # executor itself refuse a mutation if one of them is ever missed.
+            dry_run=self._dry_run,
         )
 
         self.alert_manager = AlertManager(self.config)

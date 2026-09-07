@@ -19,10 +19,17 @@ import pytest
 from core.orchestrator import Orchestrator
 
 
+# Every OrderExecutor method that reaches a broker mutation, plus the pure
+# wrapper (cancel_all) which delegates to one. Previously this list omitted
+# execute_rebalance and _submit_market_retry -- the private retry path is
+# exactly the kind of boundary a name-based rule or a hand-maintained list
+# loses track of. TestMutationSurfaceHasNotDrifted below re-derives the set
+# from the source so the list cannot silently fall behind the code again.
 MUTATING_METHODS = [
     "submit_order", "submit_bracket_order", "submit_market_order",
-    "submit_limit_order", "modify_stop", "cancel_order", "cancel_all_orders",
-    "cancel_all", "cancel_order_by_id", "close_position", "close_all_positions",
+    "submit_limit_order", "_submit_market_retry", "modify_stop",
+    "cancel_order", "cancel_all_orders", "cancel_all", "cancel_order_by_id",
+    "close_position", "close_all_positions", "execute_rebalance",
 ]
 
 
@@ -227,9 +234,11 @@ class TestExistingGuardsStillHold:
         import inspect, re
         lines = inspect.getsource(Orchestrator).split("\n")
         pattern = re.compile(
-            r"order_executor\.(submit_order|submit_bracket_order|cancel_order|"
-            r"cancel_all_orders|cancel_order_by_id|close_position|"
-            r"close_all_positions|modify_stop)\("
+            r"order_executor\.(submit_order|submit_bracket_order|"
+            r"submit_market_order|submit_limit_order|_submit_market_retry|"
+            r"cancel_order|cancel_all_orders|cancel_all|cancel_order_by_id|"
+            r"close_position|close_all_positions|execute_rebalance|"
+            r"modify_stop)\("
         )
         unguarded = []
         for i, line in enumerate(lines):
@@ -389,3 +398,102 @@ class TestConfigDryRunIsASafetyFloor:
         assert _no_mutation_called(orc.order_executor) == [], (
             "config-forced dry-run reached a broker mutation"
         )
+
+
+class TestMutationSurfaceHasNotDrifted:
+    """
+    Self-maintaining inventory.
+
+    A hand-written list of mutation methods drifts from the code it guards --
+    this file's own list had lost execute_rebalance and _submit_market_retry.
+    A name-based rule ("anything containing submit/cancel/close") is not the
+    fix either: it would classify get_order_status and _poll_for_fill as
+    mutations (they call _trading.get_order_by_id) and would still miss
+    _submit_market_retry's role.
+
+    Instead the surface is derived by AST inspection of what each method
+    actually calls on the broker. A NEW method that reaches a broker mutation
+    without a dry-run gate fails these tests.
+    """
+
+    MUTATING_SDK = {
+        "submit_order", "cancel_order_by_id", "cancel_orders", "close_position",
+        "close_all_positions", "replace_order_by_id", "exercise_options_position",
+    }
+    MUTATING_CLIENT = {"cancel_all_orders", "liquidate_all"}
+
+    @classmethod
+    def _derive(cls):
+        """{method: is_gated} for every OrderExecutor broker-mutation boundary."""
+        import ast
+        import inspect
+
+        import core.order_executor as mod
+        from core.order_executor import OrderExecutor
+
+        tree = ast.parse(inspect.getsource(mod))
+        klass = next(n for n in tree.body
+                     if isinstance(n, ast.ClassDef) and n.name == OrderExecutor.__name__)
+        out = {}
+        for fn in klass.body:
+            if not isinstance(fn, ast.FunctionDef) or fn.name == "_refuse_if_dry_run":
+                continue
+            mutates = False
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.Attribute):
+                    continue
+                parent = node.value
+                if (node.attr in cls.MUTATING_SDK
+                        and isinstance(parent, ast.Attribute)
+                        and parent.attr == "_trading"):
+                    mutates = True
+                if (node.attr in cls.MUTATING_CLIENT
+                        and isinstance(parent, ast.Attribute)
+                        and parent.attr == "_client"):
+                    mutates = True
+            if mutates:
+                out[fn.name] = "_refuse_if_dry_run" in ast.dump(fn)
+        return out
+
+    def test_every_broker_mutation_boundary_has_a_dry_run_gate(self):
+        ungated = sorted(n for n, gated in self._derive().items() if not gated)
+        assert ungated == [], (
+            "OrderExecutor methods reach a broker mutation with no dry-run "
+            f"gate: {ungated}. Add self._refuse_if_dry_run(...) as the first "
+            "statement, and add the method to MUTATING_METHODS."
+        )
+
+    def test_derived_surface_is_covered_by_the_declared_inventory(self):
+        derived = set(self._derive())
+        missing = sorted(derived - set(MUTATING_METHODS))
+        assert missing == [], (
+            f"MUTATING_METHODS has drifted; missing boundaries: {missing}"
+        )
+
+    def test_detector_is_not_vacuous(self):
+        """Positive control: an empty derivation would make the above pass."""
+        derived = self._derive()
+        assert len(derived) >= 12, f"detector found only {len(derived)} boundaries"
+        assert "_submit_market_retry" in derived
+        assert "execute_rebalance" in derived
+
+    def test_detector_does_not_misclassify_read_only_helpers(self):
+        derived = set(self._derive())
+        for name in ("get_order_status", "wait_for_fill", "_poll_for_fill",
+                     "_finalize_fill", "get_order_log", "cancel_all"):
+            assert name not in derived, (
+                f"{name} does not mutate the broker but was classified as a boundary"
+            )
+
+    def test_wrapper_reaches_a_gated_delegate(self):
+        """
+        cancel_all has no independent broker reach and is intentionally not
+        gated itself, so prove it cannot bypass the guard on its delegate.
+        """
+        import inspect
+
+        from core.order_executor import OrderExecutor
+        src = inspect.getsource(OrderExecutor.cancel_all)
+        assert "self.cancel_all_orders()" in src
+        assert "_refuse_if_dry_run" not in src
+        assert self._derive().get("cancel_all_orders") is True
