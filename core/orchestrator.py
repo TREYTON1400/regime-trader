@@ -15,7 +15,7 @@ import stat as stat_module
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -23,6 +23,12 @@ import pandas as pd
 from rich.console import Console
 from rich.table import Table
 
+from core.data_freshness import (
+    CRYPTO_BAR_MAX_AGE_HOURS,
+    EQUITY_BAR_MAX_AGE_DAYS,
+    StaleMarketDataError,
+    assert_bars_fresh,
+)
 from core.regime_strategies import _compute_atr, Direction
 
 logger = logging.getLogger(__name__)
@@ -83,6 +89,15 @@ class Orchestrator:
         self._model_max_age_days: int = int(sc.get("model_max_age_days", 7))
         self._retrain_day: str = sc.get("retrain_day", "Monday")
         self._max_missed_bars: int = int(sc.get("max_bars_without_data", 3))
+
+        # Market-data freshness bounds (R2-A1). Equity freshness is
+        # session-based; these are the bounds layered on top of that rule.
+        self._equity_bar_max_age_days: int = int(
+            sc.get("equity_bar_max_age_days", EQUITY_BAR_MAX_AGE_DAYS)
+        )
+        self._crypto_bar_max_age: timedelta = timedelta(
+            hours=float(sc.get("crypto_bar_max_age_hours", CRYPTO_BAR_MAX_AGE_HOURS))
+        )
 
         # Runtime state
         self._shutdown_requested: bool = False
@@ -621,6 +636,59 @@ class Orchestrator:
             self.shutdown()
 
     # ------------------------------------------------------------------
+    # Market-data freshness (R2-A1)
+    # ------------------------------------------------------------------
+
+    def _bars_are_fresh(self, bars, symbol: str, timeframe: str) -> bool:
+        """
+        True if *bars* may back a NEW or INCREASED exposure decision.
+
+        Refuses on a stale, missing, malformed, naive or materially future
+        newest venue timestamp, logs why, and returns False so the caller can
+        skip its decision cycle. Never raises: a data problem must not take
+        down the loop, and it must not block risk-REDUCING work either.
+
+        The authoritative clock is `bars.index[-1]`, the venue timestamp. It
+        is deliberately not `self._last_bar_time`, which is
+        `pd.Timestamp.now()` at callback arrival and moves even when the data
+        does not -- the live snapshot currently carries a June `last_bar_time`
+        beside a September `snapshot_time` for exactly that reason.
+
+        `now` is passed explicitly to keep the predicate itself testable.
+        """
+        from core.market_data import MarketData
+
+        try:
+            latest = assert_bars_fresh(
+                bars,
+                symbol=symbol,
+                timeframe=timeframe,
+                now=datetime.now(timezone.utc),
+                is_crypto=MarketData._is_crypto(symbol),
+                equity_max_age_days=self._equity_bar_max_age_days,
+                crypto_max_age=self._crypto_bar_max_age,
+            )
+        except StaleMarketDataError as exc:
+            # WARNING, not CRITICAL: one stale reading is an ordinary market
+            # or vendor condition. Persistent-stale escalation is R2-A4.
+            logger.warning(
+                "Refusing decision on stale market data: %s", exc
+            )
+            return False
+        except Exception as exc:      # malformed `now`, unexpected shape
+            logger.warning(
+                "Refusing decision — market-data freshness check failed for "
+                "%s %s: %s", symbol, timeframe, exc,
+            )
+            return False
+
+        logger.debug(
+            "Market data fresh: %s %s newest=%s", symbol, timeframe,
+            latest.isoformat(),
+        )
+        return True
+
+    # ------------------------------------------------------------------
     # Bar handler (WebSocket callback)
     # ------------------------------------------------------------------
 
@@ -650,6 +718,17 @@ class Orchestrator:
 
             # 2. Fetch recent bars and compute features (strict no-lookahead: n=1500)
             bars = self.market_data.get_latest_bars(self._primary, 1500, self._bar_timeframe)
+
+            # 2a. Market-data freshness gate (R2-A1). Placed BEFORE feature
+            # engineering so stale bars cannot reach the FeatureEngineer, the
+            # HMM, the current regime, signal generation, risk validation or
+            # the executor. Skipping the cycle holds the last regime and
+            # leaves existing positions and their stops alone.
+            if not self._bars_are_fresh(
+                bars, self._primary, self._bar_timeframe
+            ):
+                return
+
             features = self.feature_engineer.compute_features(bars)
 
             # 3. Predict regime (thread-safe read of self.hmm)
@@ -934,8 +1013,21 @@ class Orchestrator:
 
             side = "buy" if target_w > current_w else "sell"
 
+            # Market-data freshness gate (R2-A1) for this symbol's own daily
+            # window. Deliberately OUTSIDE the try below: that block swallows
+            # every exception and falls back to the stream bar or a literal
+            # 1.0 price, so a refusal raised inside it would be discarded and
+            # the signal built anyway.
+            #
+            # Alpaca returns the current in-progress UTC day for crypto, and
+            # that partial bar is accepted here -- it is maximally fresh. Its
+            # incompleteness is a separate defect owned by R6.
+            fresh_bars = self.market_data.get_latest_bars(symbol, 60, "1Day")
+            if not self._bars_are_fresh(fresh_bars, symbol, "1Day"):
+                return
+
             try:
-                sym_bars = self.market_data.get_latest_bars(symbol, 60, "1Day")
+                sym_bars = fresh_bars
                 entry_price = float(sym_bars["close"].iloc[-1]) if not sym_bars.empty else float(bar.get("close", 1.0))
                 atr = _compute_atr(sym_bars, window=14) if not sym_bars.empty else entry_price * 0.02
                 stop_loss = entry_price - 2.0 * atr

@@ -124,8 +124,29 @@ def _make_regime(label="low_vol", prob=0.80, confirmed=True, state_id=0):
 
 
 def _make_bars(n=100):
-    """Return a minimal OHLCV DataFrame."""
-    idx = pd.date_range("2024-01-01", periods=n, freq="B")
+    """
+    Return a minimal OHLCV DataFrame shaped like real MarketData output.
+
+    The index is timezone-aware UTC and ends on the latest completed NYSE
+    session, because that is what MarketData produces:
+    `_parse_bars_response` always applies `pd.to_datetime(df.index, utc=True)`,
+    and the live loop only ever sees recent windows.
+
+    It used to be a naive index starting 2024-01-01. That is not a shape
+    MarketData can return, and once market-data freshness enforcement (R2-A1)
+    landed those bars were refused twice over -- naive timestamps and a
+    two-year-old window, the latter being the exact incident the enforcement
+    exists to catch. Anchoring to the latest completed session keeps these
+    tests exercising the downstream `_on_bar` behaviour they were written for,
+    and is self-correcting: it can never itself go stale.
+    """
+    from datetime import datetime, timezone
+
+    from core.trading_calendar import NYSE_TZ, latest_completed_nyse_session
+
+    last_session = latest_completed_nyse_session(datetime.now(timezone.utc))
+    end = pd.Timestamp(f"{last_session} 00:00", tz=NYSE_TZ)
+    idx = pd.date_range(end=end, periods=n, freq="B", tz=NYSE_TZ).tz_convert("UTC")
     return pd.DataFrame(
         {
             "open":  [150.0] * n,

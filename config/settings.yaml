@@ -117,6 +117,15 @@ system:
   # destination selected by broker.paper_trading above.
   dry_run: false                   # false = orders submitted to the selected account
   max_bars_without_data: 3         # Pause signals after this many missed bars
+  # Market-data freshness (R2-A1). A trading decision may only be based on a
+  # recent bar window; a stale, missing, malformed or future timestamp is
+  # refused and the cycle is skipped. Enforced in the live/dry-run decision
+  # paths only -- training, backtests and compare still read historical
+  # windows freely. Equity freshness is SESSION-based (see
+  # core/trading_calendar.py), so a Friday bar stays valid all weekend and
+  # through a holiday; these two values are the bounds on top of that rule.
+  equity_bar_max_age_days: 7       # Backstop cap if the session calendar is wrong
+  crypto_bar_max_age_hours: 26     # Crypto trades 24/7, so age not sessions
   docs_dir: "docs/"                # Documentation directory
   integration_test_symbol: "SPY"   # Symbol used for integration tests
   integration_test_start: "2022-01-01"  # Integration test data start date
