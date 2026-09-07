@@ -8,7 +8,10 @@ No real broker connections — all mocked.
 """
 from __future__ import annotations
 
+import inspect
 import json
+import os
+import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -338,3 +341,193 @@ class TestLockFileStartup:
         ):
             with pytest.raises(RuntimeError, match="trading_halted.lock"):
                 orch._startup()
+
+
+# ---------------------------------------------------------------------------
+# Snapshot permissions (umask-independent)
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REAL_SNAPSHOT = REPO_ROOT / "state_snapshot.json"
+
+
+def _mode(path) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def _real_snapshot_fingerprint():
+    """(exists, size, mtime_ns, mode) — never reads the contents."""
+    if not REAL_SNAPSHOT.exists():
+        return (False, None, None, None)
+    st = os.stat(REAL_SNAPSHOT)
+    return (True, st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode))
+
+
+@pytest.fixture(autouse=True)
+def _real_snapshot_must_not_change():
+    """
+    The live state_snapshot.json must never be written by these tests. Every
+    test in this module redirects system.state_snapshot_path into tmp_path,
+    but that is asserted rather than assumed.
+    """
+    before = _real_snapshot_fingerprint()
+    yield
+    assert _real_snapshot_fingerprint() == before, (
+        "the real state_snapshot.json was modified by a test"
+    )
+
+
+def _snapshot_writer(base_config, tmp_path):
+    """
+    Orchestrator wired so _save_snapshot() is the only thing exercised.
+    Snapshot path already points inside tmp_path via base_config.
+    """
+    orch = Orchestrator(config=base_config, session_id="test-perms")
+    orch.tracker = None
+    orch.circuit_breaker = None
+    return orch
+
+
+class TestSnapshotIsOwnerOnly:
+    """
+    A persisted snapshot must be 0o600 regardless of umask.
+
+    _save_snapshot writes a same-directory temp with tmp_path.open("w"), which
+    honours the umask (0o644 under the common 022), and Path.replace() carries
+    that mode onto the destination. Without an explicit chmod the live snapshot
+    silently became world-readable on the first write of any session — and it
+    holds equity, peak equity, weekly PnL, and every open position with
+    quantity, entry price and stop level.
+    """
+
+    def test_new_snapshot_is_600(self, base_config, tmp_path):
+        orch = _snapshot_writer(base_config, tmp_path)
+        orch._save_snapshot()
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        assert snap.exists()
+        assert _mode(snap) == 0o600, oct(_mode(snap))
+
+    @pytest.mark.parametrize("umask_value", [0o000, 0o022, 0o002, 0o077])
+    def test_600_under_any_umask(self, base_config, tmp_path, umask_value):
+        orch = _snapshot_writer(base_config, tmp_path)
+        previous = os.umask(umask_value)
+        try:
+            orch._save_snapshot()
+        finally:
+            os.umask(previous)
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        assert _mode(snap) == 0o600, f"umask {oct(umask_value)} -> {oct(_mode(snap))}"
+
+    def test_replacing_a_600_snapshot_stays_600(self, base_config, tmp_path):
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        snap.write_text('{"old": true}', encoding="utf-8")
+        os.chmod(snap, 0o600)
+        _snapshot_writer(base_config, tmp_path)._save_snapshot()
+        assert _mode(snap) == 0o600
+
+    def test_replacing_a_644_snapshot_becomes_600(self, base_config, tmp_path):
+        """The state the live file would have been left in without the fix."""
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        snap.write_text('{"old": true}', encoding="utf-8")
+        os.chmod(snap, 0o644)
+        assert _mode(snap) == 0o644
+        _snapshot_writer(base_config, tmp_path)._save_snapshot()
+        assert _mode(snap) == 0o600, "a loose existing mode was preserved"
+
+    def test_chmod_precedes_replace(self):
+        """
+        Static: hardening must happen on the temp, before the replacement.
+        Doing it after leaves the destination briefly loose, and a chmod
+        failure then arrives after the old snapshot is already gone.
+        """
+        src = inspect.getsource(Orchestrator._save_snapshot)
+        assert "os.chmod(tmp_path" in src, "temp file is not hardened"
+        assert src.index("os.chmod(tmp_path") < src.index("tmp_path.replace(snap_path)"), (
+            "chmod must precede the replace"
+        )
+        from core.orchestrator import SNAPSHOT_MODE
+        assert SNAPSHOT_MODE == 0o600
+
+    def test_snapshot_data_round_trips(self, base_config, tmp_path):
+        """Permission work must not disturb the payload."""
+        orch = _snapshot_writer(base_config, tmp_path)
+        orch._current_regime_label = "NEUTRAL"
+        orch._current_regime_confidence = 0.61
+        orch._save_snapshot()
+
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        data = json.loads(snap.read_text(encoding="utf-8"))
+        assert _REQUIRED_SNAPSHOT_KEYS.issubset(data.keys())
+        assert data["current_regime"] == "NEUTRAL"
+        assert data["regime_confidence"] == pytest.approx(0.61)
+        assert data["session_id"] == "test-perms"
+        assert _mode(snap) == 0o600
+
+
+class TestSnapshotFailureSemantics:
+    """
+    _save_snapshot logs and swallows failures by design — losing a snapshot
+    must not stop the trading loop. The previous snapshot must survive, and no
+    temp file may be left behind.
+    """
+
+    @staticmethod
+    def _existing(base_config):
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        snap.write_text('{"previous": true}', encoding="utf-8")
+        os.chmod(snap, 0o600)
+        return snap, snap.read_bytes()
+
+    def test_failed_serialization_preserves_previous(self, base_config, tmp_path):
+        snap, before = self._existing(base_config)
+        orch = _snapshot_writer(base_config, tmp_path)
+        with patch("core.orchestrator.json.dump", side_effect=RuntimeError("boom")):
+            orch._save_snapshot()          # must not raise
+
+        assert snap.exists(), "previous snapshot was destroyed"
+        assert snap.read_bytes() == before
+        assert _mode(snap) == 0o600
+
+    def test_failed_chmod_preserves_previous(self, base_config, tmp_path):
+        snap, before = self._existing(base_config)
+        orch = _snapshot_writer(base_config, tmp_path)
+        with patch("core.orchestrator.os.chmod", side_effect=PermissionError("nope")):
+            orch._save_snapshot()          # must not raise
+
+        assert snap.exists(), "previous snapshot was destroyed"
+        assert snap.read_bytes() == before, "previous snapshot was modified"
+        assert _mode(snap) == 0o600
+
+    def test_failed_replace_preserves_previous(self, base_config, tmp_path):
+        snap, before = self._existing(base_config)
+        orch = _snapshot_writer(base_config, tmp_path)
+        with patch("pathlib.Path.replace", side_effect=OSError("cross-device")):
+            orch._save_snapshot()          # must not raise
+
+        assert snap.exists()
+        assert snap.read_bytes() == before
+        assert _mode(snap) == 0o600
+
+    @pytest.mark.parametrize(
+        "target, exc",
+        [
+            ("core.orchestrator.json.dump", RuntimeError("boom")),
+            ("core.orchestrator.os.chmod", PermissionError("nope")),
+            ("pathlib.Path.replace", OSError("cross-device")),
+        ],
+    )
+    def test_failures_clean_up_temp(self, base_config, tmp_path, target, exc):
+        self._existing(base_config)
+        orch = _snapshot_writer(base_config, tmp_path)
+        with patch(target, side_effect=exc):
+            orch._save_snapshot()
+
+        leftovers = list(Path(base_config["system"]["state_snapshot_path"]).parent.glob("*.tmp"))
+        assert leftovers == [], f"temp left behind: {leftovers}"
+
+    def test_success_leaves_no_temp(self, base_config, tmp_path):
+        orch = _snapshot_writer(base_config, tmp_path)
+        orch._save_snapshot()
+        snap = Path(base_config["system"]["state_snapshot_path"])
+        assert snap.exists()
+        assert list(snap.parent.glob("*.tmp")) == []

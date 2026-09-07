@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pickle
+import stat as stat_module
 import sys
 import threading
 import time
@@ -35,6 +36,12 @@ logger = logging.getLogger(__name__)
 # choice matches the feature windows (252-bar rolling z-score, 200-bar SMA)
 # and the sqrt(252) annualization in core/performance.py.
 TRAINING_TIMEFRAME: str = "1Day"
+
+# Permission every persisted state snapshot must end up with, independent of
+# the process umask. state_snapshot.json holds equity, peak equity, weekly PnL,
+# and every open position with quantity, entry price and stop level, so it is
+# owner-only like the other durable runtime artifacts.
+SNAPSHOT_MODE: int = stat_module.S_IRUSR | stat_module.S_IWUSR   # 0o600
 
 
 class Orchestrator:
@@ -436,7 +443,22 @@ class Orchestrator:
     def _save_snapshot(self) -> None:
         """
         Atomically write the current state to the snapshot file.
-        Uses write-then-rename to prevent partial reads.
+
+        Uses write-then-rename to prevent partial reads: the snapshot is
+        serialized to a same-directory temporary file, hardened to
+        SNAPSHOT_MODE (0o600), then moved into place with Path.replace().
+
+        The chmod happens before the replacement, not after. Path.replace()
+        carries the temp file's mode onto the destination, and a freshly
+        created temp file inherits the process umask (0o644 under the common
+        022) — so hardening afterwards would leave a window in which the live
+        snapshot is group/world readable, and a chmod failure at that point
+        would arrive too late to matter. Hardening the temp first means the
+        destination is never observable at a looser mode.
+
+        Failures are logged, never raised: losing a snapshot must not stop the
+        trading loop. The previous snapshot is left intact in that case,
+        because the destination is never opened directly.
         """
         try:
             positions_at_close: dict = {}
@@ -498,10 +520,19 @@ class Orchestrator:
             tmp_path = snap_path.with_suffix(".tmp")
             with tmp_path.open("w", encoding="utf-8") as fh:
                 json.dump(snapshot, fh, indent=2, default=str)
+            os.chmod(tmp_path, SNAPSHOT_MODE)
             tmp_path.replace(snap_path)
 
         except Exception as exc:
             logger.error("_save_snapshot failed: %s", exc, exc_info=True)
+            # Never leave a partial temp file behind. The path is recomputed
+            # rather than reused from above because the failure may have
+            # occurred while building the snapshot dict, before tmp_path was
+            # bound. The destination is untouched either way.
+            try:
+                Path(self._snapshot_path).with_suffix(".tmp").unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Live trading loop
