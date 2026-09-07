@@ -1103,12 +1103,16 @@ class TestBoundary:
         assert "StaleMarketDataError" not in src
         assert "StaleRegimeError" not in src
 
-    def test_max_bars_without_data_still_inert(self):
-        from core.orchestrator import Orchestrator
-        src = inspect.getsource(Orchestrator)
-        assert [] == [l for l in src.splitlines()
-                      if "_max_missed_bars" in l
-                      and any(o in l for o in (">", "<", "=="))]
+    def test_max_bars_without_data_does_not_gate_execution(self):
+        """
+        A3 asserted this control was inert. R2-A4 gave it real semantics, but
+        purely as feed-health observability: it must not appear anywhere in
+        the executor, or a degraded feed could block an exit.
+        """
+        from core.order_executor import OrderExecutor
+        src = inspect.getsource(OrderExecutor)
+        for token in ("_max_missed_bars", "_missed_bars", "_feed_degraded"):
+            assert token not in src, token
 
     def test_quote_spread_and_sector_unchanged(self):
         from core.orchestrator import Orchestrator

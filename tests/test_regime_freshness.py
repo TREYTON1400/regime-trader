@@ -392,6 +392,13 @@ def _orc(tmp_path, **kw):
     orc._current_regime_asof = None
     orc._last_bar_time = None
     orc._missed_bars = 0
+    # R2-A4 feed-health state. Production __init__ always sets these; these
+    # harnesses build the Orchestrator with object.__new__, so without them
+    # the recovery path raises AttributeError, _on_bar swallows it, and the
+    # cycle aborts before the behaviour under test.
+    orc._max_missed_bars = 3
+    orc._stale_since = None
+    orc._feed_degraded = False
     orc._trades_this_session = 0
     orc._session_start_equity = 100_000.0
     orc._regime_distribution = {}
@@ -888,15 +895,25 @@ class TestBoundary:
         assert "regime_asof" in fields
         assert "quote_asof" not in fields, "quote provenance belongs to R2-B"
 
-    def test_44_max_bars_without_data_remains_inert(self):
+    def test_44_max_bars_without_data_is_not_a_regime_counter(self):
+        """
+        A2 asserted this control was entirely inert. R2-A4 gave it real
+        semantics -- consecutive A1 MARKET-DATA freshness failures -- so what
+        matters now is that regime staleness does not feed it. A stale stored
+        regime and a dead feed are different faults, and counting both would
+        make the DATA_FEED_DOWN alert ambiguous.
+        """
         import inspect
+        import re
 
         from core.orchestrator import Orchestrator
-        src = inspect.getsource(Orchestrator)
-        comparisons = [l for l in src.splitlines()
-                       if "_max_missed_bars" in l
-                       and any(op in l for op in (">", "<", "=="))]
-        assert comparisons == [], comparisons
+        TQ = chr(34) * 3
+        for name in ("_regime_is_fresh_for_new_exposure",
+                     "_parse_restored_regime_asof", "_on_crypto_bar"):
+            src = re.sub(TQ + ".*?" + TQ, "",
+                         inspect.getsource(getattr(Orchestrator, name)), flags=re.S)
+            for token in ("_missed_bars", "_max_missed_bars", "_feed_degraded"):
+                assert token not in src, (name, token)
 
     def test_risk_manager_has_no_regime_freshness_check(self):
         import inspect

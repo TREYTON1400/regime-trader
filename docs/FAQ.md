@@ -246,7 +246,7 @@ Several conditions can pause signal generation while the market is open:
 
 | Condition | Check |
 |-----------|-------|
-| `max_bars_without_data` consecutive bars missed | Data feed issue — check WebSocket connectivity |
+| `max_bars_without_data` consecutive market-data freshness failures | The equity feed has stopped advancing. Note this counts **stale** windows, not missing bars: the WebSocket can be delivering normally while the fetched window is old — that is exactly the failure that returned data ending 2024-02-26 in September 2026. Check the newest bar date in the log first, then feed connectivity |
 | `hmm.min_confidence` threshold not met | Regime probability too low — model uncertain |
 | Circuit breaker HALTED state | CB tripped — check CB status |
 | `trading_halted.lock` exists | Peak DD halt — requires manual clearance |

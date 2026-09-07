@@ -488,6 +488,13 @@ def _orchestrator(bars, *, dry_run=False, crypto_bars=None):
     orc._equity_bar_max_age_days = EQUITY_BAR_MAX_AGE_DAYS
     orc._crypto_bar_max_age = timedelta(hours=CRYPTO_BAR_MAX_AGE_HOURS)
     orc._missed_bars = 0
+    # R2-A4 feed-health state. Production __init__ always sets these; these
+    # harnesses build the Orchestrator with object.__new__, so without them
+    # the recovery path raises AttributeError, _on_bar swallows it, and the
+    # cycle aborts before the behaviour under test.
+    orc._max_missed_bars = 3
+    orc._stale_since = None
+    orc._feed_degraded = False
     orc._last_bar_time = None
     orc._current_regime_label = ""
     orc._current_regime_confidence = 0.0
@@ -873,7 +880,13 @@ class TestEnforcementPlacementIsStructural:
         assert "logger.warning" in src
         assert "logger.critical" not in src
 
-    def test_max_bars_without_data_untouched(self):
+    def test_max_bars_without_data_not_touched_by_a1_itself(self):
+        """
+        R2-A4 later gave this control real semantics, but the counter is
+        driven by the RESULT of the A1 gate in _on_bar, never from inside the
+        freshness predicate. A1 stays a pure predicate.
+        """
         src = self._src("_bars_are_fresh")
         assert "_missed_bars" not in src
         assert "_max_missed_bars" not in src
+        assert "_feed_degraded" not in src

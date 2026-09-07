@@ -116,7 +116,16 @@ system:
   # it. Controls MUTATION only -- it does not change the paper/live
   # destination selected by broker.paper_trading above.
   dry_run: false                   # false = orders submitted to the selected account
-  max_bars_without_data: 3         # Pause signals after this many missed bars
+  # Consecutive R2-A1 EQUITY market-data freshness failures before the feed is
+  # declared persistently degraded (CRITICAL + DATA_FEED_DOWN alert). This is
+  # NOT the point at which stale data stops new exposure: freshness refuses
+  # the very first stale cycle. It is the persistence threshold, so an
+  # operator can tell one transient stale reading from a feed that has
+  # stopped advancing. Self-clearing -- one fresh cycle resets it and fires
+  # DATA_FEED_RESTORED. Equity only; crypto and regime staleness are not
+  # counted. Session-scoped: not persisted across a restart. Must be a
+  # positive integer; a bad value stops startup rather than being coerced.
+  max_bars_without_data: 3         # Consecutive equity freshness failures -> degraded
   # Market-data freshness (R2-A1). A trading decision may only be based on a
   # recent bar window; a stale, missing, malformed or future timestamp is
   # refused and the cycle is skipped. Enforced in the live/dry-run decision

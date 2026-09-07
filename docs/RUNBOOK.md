@@ -150,7 +150,7 @@ python main.py --mode live
    ```bash
    grep data_feed_down logs/alerts.log | tail -5
    ```
-2. The bot pauses signals after `max_bars_without_data` consecutive missed bars (configurable in `settings.yaml`). Existing positions are held but no new entries are made.
+2. New entries stop at the **first** stale market-data cycle, not at a threshold — the market-data freshness gate refuses the cycle immediately (R2-A1). After `max_bars_without_data` **consecutive** freshness failures (configurable in `settings.yaml`, default 3) the equity feed is additionally declared **degraded**: a `CRITICAL` is logged once and a `DATA_FEED_DOWN` alert fires once. The threshold changes what you are told, not what is blocked. Existing positions are held throughout, and stop tightening, cancellation, closing and liquidation all remain available. One fresh cycle clears the state and fires `DATA_FEED_RESTORED` with the downtime; processing resumes in that same cycle. The counter tracks equity freshness failures only — crypto cycles and stale regimes do not increment it — and it is not persisted across a restart.
 3. Verify Alpaca WebSocket status at https://status.alpaca.markets
 4. Restart the bot — WebSocket reconnects automatically on startup:
    ```bash
@@ -481,7 +481,10 @@ Review all three outputs before considering live trading.
 | Startup aborts: model provenance refused | Legacy artifact, or the model's timeframe/symbol/feature count disagrees with the runtime | See §8a. Retrain explicitly: `python main.py --mode train-only`. Nothing was fetched or overwritten |
 | Startup aborts: unsupported timeframe | `system.bar_timeframe` is not a supported value | Set it to `1Day` (or another `TF_MAP` value). Unsupported values raise rather than defaulting to daily |
 | Streamlit shows stale data | Bot not running | Check PID file: `kill -0 $(cat regime_trader.pid)` |
-| Signals paused, market open | `max_bars_without_data` exceeded or `hmm.min_confidence` not met | Check status; verify data feed |
+| No new entries, market open, `STALE MARKET DATA` in the log | Market-data freshness refused the cycle (R2-A1) — refused from the **first** stale cycle, regardless of `max_bars_without_data` | Compare the newest bar date in the log against the latest completed NYSE session; verify the data feed |
+| `EQUITY MARKET-DATA FEED DEGRADED` + `DATA_FEED_DOWN` alert | `max_bars_without_data` consecutive freshness failures reached — the feed has stopped advancing, not just one bad reading | Investigate the feed. Exposure was already blocked from failure #1; exits remain available |
+| `EQUITY MARKET-DATA FEED RESTORED` + `DATA_FEED_RESTORED` alert | A fresh cycle returned; state cleared and normal processing resumed in that cycle | Informational — no action |
+| No new entries, market open, no staleness in the log | `hmm.min_confidence` not met, or a risk check rejected the signal | Check status and the risk-rejection reason |
 | Flicker mode active | Rapid regime changes detected | Wait — system auto-recovers when regime stabilizes |
 | Duplicate PID file on startup | Previous crash; stale PID | Verify no process running, delete PID file, restart |
 

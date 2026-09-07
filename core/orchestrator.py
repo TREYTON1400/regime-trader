@@ -30,6 +30,7 @@ from core.data_freshness import (
     StaleRegimeError,
     assert_bars_fresh,
     assert_regime_fresh,
+    latest_bar_timestamp,
     regime_asof_from_state,
 )
 from core.regime_strategies import _compute_atr, Direction
@@ -51,6 +52,49 @@ TRAINING_TIMEFRAME: str = "1Day"
 # and every open position with quantity, entry price and stop level, so it is
 # owner-only like the other durable runtime artifacts.
 SNAPSHOT_MODE: int = stat_module.S_IRUSR | stat_module.S_IWUSR   # 0o600
+
+
+def _validate_max_bars_without_data(value: object) -> int:
+    """
+    Validate `system.max_bars_without_data` (R2-A4).
+
+    It is the number of CONSECUTIVE R2-A1 equity market-data freshness
+    failures before the equity feed is declared persistently degraded. It is
+    not a count of missing WebSocket bars, not a regime-staleness counter and
+    not a crypto counter.
+
+    Must be a positive integer. A 0 would declare the feed degraded before
+    any failure had occurred; a float or a string would silently coerce into
+    a threshold nobody chose. Nothing is clamped or coerced -- a
+    misconfigured safety threshold should stop startup, not quietly become a
+    different number. Follows the repository's existing config-validation
+    style (`ValueError` at ingestion, see main.py load_config).
+
+    Args:
+        value: Raw config value.
+
+    Returns:
+        The validated threshold.
+
+    Raises:
+        ValueError: Not a positive integer.
+    """
+    # bool is a subclass of int in Python, so it must be rejected explicitly
+    # or `True` would silently become a threshold of 1.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"system.max_bars_without_data must be a positive integer, got "
+            f"{value!r} of type {type(value).__name__}. It is the number of "
+            f"consecutive equity market-data freshness failures before the "
+            f"feed is declared degraded."
+        )
+    if value < 1:
+        raise ValueError(
+            f"system.max_bars_without_data must be >= 1, got {value}. A "
+            f"threshold below 1 would declare the feed degraded before any "
+            f"failure had been observed."
+        )
+    return value
 
 
 class Orchestrator:
@@ -91,7 +135,24 @@ class Orchestrator:
         self._model_path: str = sc.get("model_save_path", "models/hmm_model.pkl")
         self._model_max_age_days: int = int(sc.get("model_max_age_days", 7))
         self._retrain_day: str = sc.get("retrain_day", "Monday")
-        self._max_missed_bars: int = int(sc.get("max_bars_without_data", 3))
+        self._max_missed_bars: int = _validate_max_bars_without_data(
+            sc.get("max_bars_without_data", 3)
+        )
+        # Equity feed-health state (R2-A4). Session-scoped by design: it is
+        # NOT persisted and NOT part of the snapshot schema, so a restart
+        # starts from a clean slate and re-earns degraded status from
+        # observation rather than inheriting a stale verdict.
+        #
+        # Wall-clock instant when the current consecutive-refusal run began.
+        # Local time is correct here and only here: it measures how long WE
+        # have been refusing, not how old the data is. Using a venue
+        # timestamp for it would be the mirror of the mistake R2-A1 exists to
+        # prevent.
+        self._stale_since: Optional[pd.Timestamp] = None
+        #: Whether the persistent-degradation transition has already fired,
+        #: so the CRITICAL and the DATA_FEED_DOWN alert happen exactly once
+        #: per outage rather than on every subsequent failure.
+        self._feed_degraded: bool = False
 
         # Market-data freshness bounds (R2-A1). Equity freshness is
         # session-based; these are the bounds layered on top of that rule.
@@ -814,6 +875,125 @@ class Orchestrator:
         return True
 
     # ------------------------------------------------------------------
+    # Equity feed health (R2-A4)
+    # ------------------------------------------------------------------
+
+    def _failed_observation_label(self, bars) -> object:
+        """
+        Best-effort truthful venue provenance for a refused equity cycle.
+
+        Returns the newest venue observation in *bars* when the frame is
+        structurally valid -- which it usually is, since a merely STALE window
+        parses perfectly well -- and the string "unavailable" when it is not.
+
+        Deliberately never `self._last_bar_time`: that is
+        `pd.Timestamp.now()` at callback arrival and moves even when the data
+        does not. The live snapshot currently carries a June `last_bar_time`
+        beside a September `snapshot_time` for exactly that reason, so
+        reporting it as the failed observation would be worse than reporting
+        nothing. Never `snapshot_time`, and never a manufactured current time.
+        """
+        try:
+            return latest_bar_timestamp(
+                bars, symbol=self._primary, timeframe=self._bar_timeframe
+            )
+        except Exception:
+            return "unavailable"
+
+    def _record_equity_feed_failure(self, bars) -> None:
+        """
+        Count one consecutive R2-A1 equity market-data failure and escalate
+        once at the configured threshold.
+
+        This changes NO exposure decision. A1 already refused this cycle, and
+        it refused the first one too -- new exposure has been blocked since
+        failure #1. What A4 adds is persistent feed-health state, a single
+        escalation, and recovery observability, so an operator can tell one
+        transient stale reading from a feed that has stopped advancing.
+
+        Equity only. `_on_crypto_bar` never calls this: crypto has its own
+        24/7 clock and fires per symbol per minute, so mixing it into one
+        counter would hit the threshold within three minutes of a hiccup
+        while a genuine equity outage took three sessions. Only A1
+        market-data failures count -- a stale regime, an HMM error, a risk
+        rejection or a dry-run refusal are different faults.
+        """
+        self._missed_bars += 1
+        if self._missed_bars == 1:
+            self._stale_since = pd.Timestamp.now()
+
+        if self._missed_bars < self._max_missed_bars:
+            # A1's WARNING is the ordinary record for a single stale cycle.
+            return
+
+        if self._feed_degraded:
+            # Already degraded: keep counting, but do not repeat the CRITICAL
+            # or re-fire the alert on every subsequent bar.
+            return
+
+        self._feed_degraded = True
+        observed = self._failed_observation_label(bars)
+        logger.critical(
+            "EQUITY MARKET-DATA FEED DEGRADED — %s %s: %d consecutive "
+            "freshness failures (threshold %d). Newest venue observation: "
+            "%s. New exposure has already been refused since failure #1 by "
+            "the market-data freshness gate; this is the persistence "
+            "threshold, not the point at which blocking began. "
+            "Risk-reducing operations — stop tightening, cancellation, "
+            "closing and liquidation — remain available.",
+            self._primary, self._bar_timeframe, self._missed_bars,
+            self._max_missed_bars, observed,
+        )
+        if self.alert_manager is not None:
+            try:
+                self.alert_manager.data_feed_down(self._missed_bars, observed)
+            except Exception as exc:      # alerting must not break the loop
+                logger.warning("data_feed_down alert failed: %s", exc)
+
+    def _record_equity_feed_recovery(self) -> None:
+        """
+        Clear feed-health state after a fresh R2-A1 equity cycle.
+
+        Self-clearing by design: one fresh cycle is enough, and the caller
+        continues its normal decision path in the same cycle. Nothing latches
+        and nothing persists, so a restart re-earns degraded status from
+        observation.
+
+        A DATA_FEED_RESTORED alert fires only if the degradation threshold was
+        actually reached. A run of one or two failures that recovers on its
+        own resets silently -- alerting on it would train an operator to
+        ignore the channel.
+        """
+        previous_count = self._missed_bars
+        if previous_count == 0 and not self._feed_degraded:
+            return
+
+        if self._feed_degraded:
+            downtime_minutes = 0.0
+            if self._stale_since is not None:
+                downtime_minutes = max(
+                    (pd.Timestamp.now() - self._stale_since).total_seconds() / 60.0,
+                    0.0,
+                )
+            logger.info(
+                "EQUITY MARKET-DATA FEED RESTORED — %s %s: fresh venue data "
+                "returned after %d consecutive freshness failures and %.1f "
+                "minutes. Normal new-exposure processing resumes in this "
+                "cycle.",
+                self._primary, self._bar_timeframe, previous_count,
+                downtime_minutes,
+            )
+            if self.alert_manager is not None:
+                try:
+                    self.alert_manager.data_feed_restored(downtime_minutes)
+                except Exception as exc:
+                    logger.warning("data_feed_restored alert failed: %s", exc)
+
+        self._missed_bars = 0
+        self._stale_since = None
+        self._feed_degraded = False
+
+    # ------------------------------------------------------------------
     # Bar handler (WebSocket callback)
     # ------------------------------------------------------------------
 
@@ -839,7 +1019,6 @@ class Orchestrator:
         try:
             # 1. Timing
             self._last_bar_time = pd.Timestamp.now()
-            self._missed_bars = 0
 
             # 2. Fetch recent bars and compute features (strict no-lookahead: n=1500)
             bars = self.market_data.get_latest_bars(self._primary, 1500, self._bar_timeframe)
@@ -849,10 +1028,21 @@ class Orchestrator:
             # HMM, the current regime, signal generation, risk validation or
             # the executor. Skipping the cycle holds the last regime and
             # leaves existing positions and their stops alone.
+            #
+            # The feed-health counter (R2-A4) is updated from the RESULT of
+            # this gate, not from the fact that _on_bar was invoked. The reset
+            # used to sit above this gate, which meant a refused cycle still
+            # cleared the counter and the threshold could never be reached.
             if not self._bars_are_fresh(
                 bars, self._primary, self._bar_timeframe
             ):
+                self._record_equity_feed_failure(bars)
                 return
+
+            # A1 passed: the feed is healthy. Recover feed-health state and
+            # continue the normal decision path in this SAME cycle -- recovery
+            # must not cost an extra bar.
+            self._record_equity_feed_recovery()
 
             features = self.feature_engineer.compute_features(bars)
 

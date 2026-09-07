@@ -521,4 +521,4 @@ All values below are defaults from `config/settings.yaml`. Override by editing t
 | `system.model_max_age_days` | `7` | Retrain HMM if model file is older than 7 days |
 | `system.retrain_day` | `Monday` | Day of week to check for background retrain |
 | `system.bar_timeframe` | `1Day` | Decision-bar size for the live loop. Must be a supported value (`1Day` / `1Hour` / `1Min` and case aliases); anything else raises rather than falling back to daily |
-| `system.max_bars_without_data` | `3` | Consecutive missed bars before signals are suppressed |
+| `system.max_bars_without_data` | `3` | Consecutive equity market-data freshness failures before the feed is declared degraded (escalation threshold, **not** where blocking begins) |
