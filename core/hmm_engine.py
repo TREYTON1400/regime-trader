@@ -16,7 +16,9 @@ LOOK-AHEAD-FREE DESIGN
 from __future__ import annotations
 
 import logging
+import os
 import pickle
+import stat as stat_module
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -126,6 +128,11 @@ class HMMEngine:
     # in a way a reader must know about. Artifacts written before provenance
     # tracking carry no version field at all; see load().
     ARTIFACT_SCHEMA_VERSION: int = 1
+
+    # Permission the persisted artifact must end up with, independent of the
+    # process umask. Matches the other local runtime artifacts (data/*.parquet,
+    # state_snapshot.json, logs/*.log, .env) which are all owner-only.
+    ARTIFACT_MODE: int = stat_module.S_IRUSR | stat_module.S_IWUSR   # 0o600
 
     def __init__(self, config: dict) -> None:
         """
@@ -613,11 +620,19 @@ class HMMEngine:
         Saves: schema version, training provenance (timeframe, symbol), model,
         regime_labels, regime_info, BIC, training_date, config, n_features.
 
-        The write goes to a temporary file in the destination's own directory
-        and is then moved into place with Path.replace(), which is atomic on
-        the same filesystem. A previously saved model therefore survives a
-        failed serialization instead of being truncated by an in-place
-        overwrite — the same pattern Orchestrator._save_snapshot uses.
+        The write goes to a temporary file in the destination's own directory,
+        is hardened to ARTIFACT_MODE (0o600), and is then moved into place with
+        Path.replace(), which is atomic on the same filesystem. A previously
+        saved model therefore survives a failed serialization instead of being
+        truncated by an in-place overwrite.
+
+        The chmod happens before the replacement so the destination is never
+        observable at a looser mode: Path.replace() carries the temp file's
+        permissions across, and a freshly created temp file would otherwise
+        inherit the process umask (0o644 under the common 022). The resulting
+        mode does not depend on umask, and an existing destination's mode is
+        replaced rather than preserved — so a previously 0o644 artifact becomes
+        0o600 on the next save.
 
         Args:
             path: File path for the .pkl output.
@@ -649,11 +664,19 @@ class HMMEngine:
         try:
             with tmp.open("wb") as fh:
                 pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            # Harden BEFORE the replacement, not after. Path.replace() carries
+            # the temp file's mode onto the destination, and tmp.open() creates
+            # with the process umask (0o644 under the common 022). Hardening
+            # after the replace would leave a window in which the active model
+            # is group/world readable; hardening the temp first means the
+            # artifact is never visible at a looser mode.
+            os.chmod(tmp, self.ARTIFACT_MODE)
             tmp.replace(dest)
         except BaseException:
             # Never leave a partial temp file behind, and never leave the
             # destination worse than it was. BaseException so a KeyboardInterrupt
-            # mid-write still cleans up.
+            # mid-write still cleans up. Applies equally to a chmod or replace
+            # failure: the destination has not been touched at that point.
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:

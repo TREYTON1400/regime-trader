@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import os
 import pickle
+import stat
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -850,3 +851,146 @@ class TestMigrationPathPreserved:
             with pytest.raises(ModelProvenanceError) as exc:
                 _load(engine, path)
             assert "train-only" in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Artifact permissions (umask-independent)
+# ---------------------------------------------------------------------------
+
+def _mode(path) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+class TestSavedArtifactIsOwnerOnly:
+    """
+    A saved model must end up 0o600 regardless of the process umask.
+
+    The atomic save creates a temporary file with tmp.open("wb"), which honours
+    the umask (0o644 under the common 022), and Path.replace() carries that
+    mode onto the destination. Without an explicit chmod the artifact silently
+    became world-readable — observed on the first real save after atomicity
+    was introduced. The chmod must also happen BEFORE the replace, so the
+    destination is never briefly visible at a looser mode.
+    """
+
+    def test_new_save_is_600(self, fitted_engine, tmp_path):
+        dest = tmp_path / "m.pkl"
+        fitted_engine.save(str(dest))
+        assert _mode(dest) == 0o600, oct(_mode(dest))
+
+    @pytest.mark.parametrize("umask_value", [0o000, 0o022, 0o002, 0o077])
+    def test_600_under_any_umask(self, fitted_engine, tmp_path, umask_value):
+        """Permissive umasks must not loosen the artifact."""
+        dest = tmp_path / "m.pkl"
+        previous = os.umask(umask_value)
+        try:
+            fitted_engine.save(str(dest))
+        finally:
+            os.umask(previous)
+        assert _mode(dest) == 0o600, f"umask {oct(umask_value)} -> {oct(_mode(dest))}"
+
+    def test_replacing_a_600_artifact_stays_600(self, fitted_engine, tmp_path):
+        dest = _write(tmp_path / "m.pkl", _v1_payload())
+        os.chmod(dest, 0o600)
+        fitted_engine.save(str(dest))
+        assert _mode(dest) == 0o600
+
+    def test_replacing_a_644_artifact_becomes_600(self, fitted_engine, tmp_path):
+        """The exact situation the real artifact was in after migration."""
+        dest = _write(tmp_path / "m.pkl", _v1_payload())
+        os.chmod(dest, 0o644)
+        assert _mode(dest) == 0o644
+        fitted_engine.save(str(dest))
+        assert _mode(dest) == 0o600, "a loose existing mode was preserved"
+
+    def test_mode_is_declared_not_inherited(self):
+        """Static: the implementation must chmod, not rely on umask."""
+        src = inspect.getsource(HMMEngine.save)
+        assert "os.chmod(tmp" in src, "temp file is not hardened"
+        assert src.index("os.chmod(tmp") < src.index("tmp.replace(dest)"), (
+            "chmod must precede the replace, or the destination is briefly loose"
+        )
+        assert HMMEngine.ARTIFACT_MODE == 0o600
+
+    def test_contents_and_provenance_survive_hardening(self, fitted_engine, tmp_path):
+        """Permission work must not disturb the payload."""
+        fitted_engine.training_timeframe = "1Day"
+        fitted_engine.training_symbol = TEST_SYMBOL
+        dest = tmp_path / "m.pkl"
+        fitted_engine.save(str(dest))
+
+        assert _mode(dest) == 0o600
+        engine = HMMEngine({})
+        engine.load(
+            str(dest),
+            expected_timeframe="1Day",
+            expected_symbol=TEST_SYMBOL,
+            expected_n_features=fitted_engine._n_features,
+        )
+        assert engine.artifact_schema_version == 1
+        assert engine.training_timeframe == "1Day"
+        assert engine.n_regimes == fitted_engine.n_regimes
+
+
+class TestPermissionFailureSemantics:
+    """A chmod or replace failure must leave the previous artifact intact."""
+
+    @staticmethod
+    def _existing(tmp_path):
+        dest = _write(tmp_path / "m.pkl", _v1_payload("1Day", "PREVIOUS"))
+        os.chmod(dest, 0o600)
+        return dest, dest.read_bytes()
+
+    def test_failed_chmod_preserves_destination(self, fitted_engine, tmp_path):
+        dest, before = self._existing(tmp_path)
+        with patch("core.hmm_engine.os.chmod", side_effect=PermissionError("nope")):
+            with pytest.raises(PermissionError):
+                fitted_engine.save(str(dest))
+
+        assert dest.exists(), "previous artifact was destroyed"
+        assert dest.read_bytes() == before
+        assert _read(dest)["training_symbol"] == "PREVIOUS"
+        assert _mode(dest) == 0o600
+
+    def test_failed_chmod_cleans_up_temp(self, fitted_engine, tmp_path):
+        dest, _ = self._existing(tmp_path)
+        with patch("core.hmm_engine.os.chmod", side_effect=PermissionError("nope")):
+            with pytest.raises(PermissionError):
+                fitted_engine.save(str(dest))
+        assert list(tmp_path.glob("*.tmp")) == [], "temp left behind after chmod failure"
+
+    def test_failed_replace_preserves_destination(self, fitted_engine, tmp_path):
+        dest, before = self._existing(tmp_path)
+        with patch("pathlib.Path.replace", side_effect=OSError("cross-device")):
+            with pytest.raises(OSError):
+                fitted_engine.save(str(dest))
+
+        assert dest.exists()
+        assert dest.read_bytes() == before
+        assert _mode(dest) == 0o600
+
+    def test_failed_replace_cleans_up_temp(self, fitted_engine, tmp_path):
+        dest, _ = self._existing(tmp_path)
+        with patch("pathlib.Path.replace", side_effect=OSError("cross-device")):
+            with pytest.raises(OSError):
+                fitted_engine.save(str(dest))
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_failed_serialization_preserves_destination_and_mode(
+        self, fitted_engine, tmp_path
+    ):
+        dest, before = self._existing(tmp_path)
+        with patch("core.hmm_engine.pickle.dump", side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError):
+                fitted_engine.save(str(dest))
+
+        assert dest.read_bytes() == before
+        assert _mode(dest) == 0o600
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_successful_save_leaves_no_temp_and_hardens(self, fitted_engine, tmp_path):
+        dest = tmp_path / "m.pkl"
+        fitted_engine.save(str(dest))
+        assert dest.exists()
+        assert _mode(dest) == 0o600
+        assert list(tmp_path.glob("*.tmp")) == []
