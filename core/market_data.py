@@ -5,6 +5,7 @@ Handles caching, rate limits, data validation, and WebSocket streams.
 """
 
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -127,13 +128,48 @@ def canonicalize_timeframe(timeframe: str) -> str:
 
 @dataclass
 class Quote:
+    """
+    One normalized provider quote for a single symbol.
+
+    Holds FACTS as the provider reported them, plus arithmetic derived from
+    those facts. It holds no policy: nothing here decides whether a quote is
+    fresh enough, wide enough, or structurally usable for trading. Those are
+    separate decisions (R2-B1 freshness/structural validation, R2-B2 spread
+    policy) deliberately kept out of the retrieval layer, exactly as Step 32
+    kept freshness policy out of `get_latest_bars`.
+
+    Consequences of "facts only" that callers must expect:
+
+    * `bid` may exceed `ask` (a crossed provider quote). It is NOT reordered.
+    * values may be negative, NaN or inf if the provider sent them.
+    * `spread_pct` is NaN when the denominator is not a usable positive
+      finite number -- never 0.0, which would read as a perfect spread.
+    * `quote_asof` may be None, meaning the provider supplied no timestamp.
+      None means UNKNOWN. It is never the local clock.
+    """
     symbol: str
     bid: float
     ask: float
     mid: float
     spread: float
     spread_pct: float
-    timestamp: datetime
+    #: Provider-supplied quote instant, normalised to timezone-aware UTC, or
+    #: None when the provider supplied no timestamp at all (UNKNOWN).
+    #:
+    #: Named `quote_asof` rather than `timestamp` on purpose. R2-A2/A3
+    #: established that a generic `timestamp` field becomes ambiguous the
+    #: moment several clocks coexist: `TradeSignal.timestamp` is a LOCAL
+    #: dedup time, `market_data_asof` is a venue bar time, `regime_asof` is
+    #: the observation behind a regime. A quote carries a fourth, distinct
+    #: clock -- an execution-time instant -- and conflating it with any of the
+    #: others is how a fresh-looking stale price reaches an order.
+    #:
+    #: It comes ONLY from the provider's quote timestamp. Never
+    #: datetime.now(), pd.Timestamp.now(), the local fetch time, a WebSocket
+    #: callback time, a snapshot time, or a file mtime. Each of those moves
+    #: independently of the price and would report fresh while the quote was
+    #: old.
+    quote_asof: Optional[pd.Timestamp]
 
 
 @dataclass
@@ -143,6 +179,213 @@ class Snapshot:
     latest_quote: Quote
     daily_change_pct: float
     prev_close: float
+
+
+# ---------------------------------------------------------------------------
+# Quote normalization (R2-B0)
+#
+# Separated from retrieval so the normalization rules are unit-testable with
+# fabricated provider objects and no client, no mocks and no network. Kept
+# module-level rather than folded into get_latest_quote for the same reason
+# the repository keeps its freshness predicates in their own module: a rule
+# buried in an I/O method is a rule that only gets exercised when the
+# network is up.
+#
+# Note the deliberate absence of any import from the freshness module. This
+# file must not depend on it -- an A1 test asserts exactly that, because a
+# retrieval layer that reached for decision policy is how a gate acquires a
+# bypass flag.
+#
+# These functions normalise. They do NOT judge. A quote that no strategy
+# should ever trade on -- crossed, zero, NaN -- still normalises into a Quote,
+# because refusing to REPRESENT it would leave R2-B1 nothing to inspect and
+# would push structural policy into the retrieval layer. The single exception
+# is a value that cannot be represented truthfully at all (below).
+# ---------------------------------------------------------------------------
+
+
+def _normalize_quote_price(value: Any, *, symbol: str, field: str) -> float:
+    """
+    Convert one provider price field to float, preserving the provider fact.
+
+    Deliberately does NOT repair anything. Negative values keep their sign,
+    NaN and inf pass through, and a crossed pair is not reordered -- the
+    caller of a quote needs to know what the provider actually said, and
+    every "helpful" repair here would erase the evidence that something is
+    wrong with the feed.
+
+    The one thing it refuses to do is invent a number. A missing field
+    becomes an error, not 0.0: a fabricated zero is indistinguishable from a
+    genuinely-reported zero, and `RiskManager.check_spread` currently treats
+    a zero bid/ask as "not provided" and PASSES. Silently producing 0.0 here
+    would therefore manufacture, at the retrieval layer, exactly the inert
+    spread check R2-B2 exists to remove.
+
+    Args:
+        value:  Raw provider value.
+        symbol: Ticker, for the message.
+        field:  Provider field name, for the message.
+
+    Returns:
+        float, including nan/inf/negative when that is what the provider sent.
+
+    Raises:
+        ValueError: *value* is None (absent) or not convertible to a number.
+    """
+    if value is None:
+        raise ValueError(
+            f"{symbol}: provider quote is missing {field}. It is NOT "
+            f"substituted with 0.0 -- a fabricated zero is indistinguishable "
+            f"from a real zero price, and a zero bid/ask is currently read "
+            f"downstream as 'no quote provided'."
+        )
+    if isinstance(value, bool):
+        # bool is a subclass of int, so float(True) == 1.0 would silently
+        # turn a flag into a price. Refuse rather than convert.
+        raise ValueError(
+            f"{symbol}: provider quote {field} is a bool ({value!r}), not a "
+            f"price."
+        )
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{symbol}: provider quote {field}={value!r} "
+            f"({type(value).__name__}) is not convertible to a price."
+        ) from exc
+
+
+def _normalize_quote_asof(value: Any, *, symbol: str) -> Optional[pd.Timestamp]:
+    """
+    Normalise a provider quote timestamp to tz-aware UTC, or refuse.
+
+    Three outcomes, and the difference between the first two is the whole
+    point of this function:
+
+    * absent (None)  -> None. The provider supplied no timestamp, so the
+      instant is genuinely UNKNOWN and is preserved as UNKNOWN. B0 does not
+      decide whether UNKNOWN is tradeable; there are still zero trading
+      consumers, and that decision belongs to R2-B1's fail-closed validation.
+    * NaT / not a datetime -> raise. This is NOT the same as absent. NaT is a
+      corrupt value wearing a timestamp's type, and every comparison against
+      it evaluates False -- which is precisely how a fail-closed age check
+      turns into a fail-open one. It must never be mistaken for a real
+      instant, so it fails normalization outright.
+    * timezone-aware -> converted to UTC, instant preserved exactly.
+
+    A naive provider timestamp raises rather than being localised. Guessing
+    is unsafe in both directions: assuming the host zone makes the answer
+    depend on where this process runs, and assuming UTC silently shifts the
+    instant by hours. `NaiveTimestampError` is reused from
+    core.trading_calendar rather than introduced here -- the repository
+    already has exactly one name for this failure, and it subclasses
+    ValueError so existing handlers still catch it.
+
+    Args:
+        value:  Raw provider timestamp.
+        symbol: Ticker, for the message.
+
+    Returns:
+        tz-aware UTC pd.Timestamp, or None when the provider supplied none.
+
+    Raises:
+        NaiveTimestampError: *value* is a timezone-naive datetime.
+        ValueError:          *value* is NaT or is not a datetime at all.
+    """
+    from core.trading_calendar import NaiveTimestampError
+
+    if value is None:
+        return None
+
+    # pd.NaT IS an instance of datetime, so this check must come first or a
+    # NaT would fall through and be reported as merely "naive".
+    if not isinstance(value, datetime):
+        raise ValueError(
+            f"{symbol}: provider quote timestamp {value!r} is "
+            f"{type(value).__name__}, not a datetime. It is not parsed by "
+            f"guesswork and not replaced with the current time."
+        )
+    if pd.isna(value):
+        raise ValueError(
+            f"{symbol}: provider quote timestamp is NaT. A NaT compares "
+            f"False against every bound, so it is refused here rather than "
+            f"carried forward as an instant, and it is not replaced with the "
+            f"current time."
+        )
+
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is None or ts.tzinfo.utcoffset(ts) is None:
+        raise NaiveTimestampError(
+            f"{symbol}: provider quote timestamp {ts} is timezone-naive. It "
+            f"is not localised to a guessed zone -- assuming the host zone "
+            f"would make the instant depend on where this process runs, and "
+            f"assuming UTC would shift it silently."
+        )
+    return ts.tz_convert("UTC")
+
+
+def _normalize_quote(symbol: str, q: Any) -> Quote:
+    """
+    Build a Quote from one raw provider quote object.
+
+    Shared by both asset classes on purpose: `get_stock_latest_quote` and
+    `get_crypto_latest_quote` both return `Dict[str, alpaca.data.models.Quote]`
+    -- the same model class -- so one constructor is the truthful
+    normalization, not a convenient approximation.
+
+    What is deliberately NOT normalised away is the semantic difference
+    between the two feeds: a stock quote comes from whichever equity feed the
+    account is entitled to, while a crypto quote comes from Alpaca's single
+    `us` crypto feed and is not a consolidated best bid/offer. That
+    distinction lives in the callers' docstrings, because no field here can
+    express it.
+
+    Derived values use the repository's existing canonical formula, unchanged:
+    mid = (ask + bid) / 2, spread = ask - bid, spread_pct = spread / mid.
+
+    Args:
+        symbol: The symbol as REQUESTED by the caller (see get_latest_quote).
+        q:      Provider quote object exposing bid_price, ask_price and
+                (optionally) timestamp.
+
+    Returns:
+        Quote.
+
+    Raises:
+        ValueError:          missing/unconvertible price, or NaT/non-datetime
+                             timestamp.
+        NaiveTimestampError: timezone-naive provider timestamp.
+    """
+    bid = _normalize_quote_price(
+        getattr(q, "bid_price", None), symbol=symbol, field="bid_price")
+    ask = _normalize_quote_price(
+        getattr(q, "ask_price", None), symbol=symbol, field="ask_price")
+    quote_asof = _normalize_quote_asof(
+        getattr(q, "timestamp", None), symbol=symbol)
+
+    mid = (ask + bid) / 2.0
+    spread = ask - bid
+
+    # NaN, not 0.0, when the denominator is unusable. The previous
+    # `spread / mid if mid > 0 else 0.0` reported a perfect 0% spread for a
+    # quote with no prices at all -- the most permissive possible answer to
+    # an arithmetic question that has no answer. NaN keeps the field a float
+    # (no schema widening) while comparing False against any threshold, so a
+    # later policy layer cannot mistake it for a tight spread.
+    if math.isfinite(mid) and mid > 0.0:
+        spread_pct = spread / mid
+    else:
+        spread_pct = float("nan")
+
+    return Quote(
+        symbol=symbol,
+        bid=bid,
+        ask=ask,
+        mid=mid,
+        spread=spread,
+        spread_pct=spread_pct,
+        quote_asof=quote_asof,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -464,13 +707,46 @@ class MarketData:
 
     def get_latest_quote(self, symbol: str) -> Quote:
         """
-        Return the latest NBBO quote for *symbol*.
+        Return the latest quote for *symbol* from the configured Alpaca feed.
+
+        NOT described as an NBBO quote, because nothing here guarantees one.
+        Neither branch selects a feed explicitly, so an equity quote is
+        whichever feed the account's market-data entitlement defaults to --
+        a single-venue IEX quote on a basic plan, consolidated SIP on a paid
+        one. Those can differ materially in width, and a quote is used to
+        judge execution cost, so claiming "NBBO" while possibly reading one
+        venue would be exactly the kind of untruthful provenance R2-A2
+        removed from the regime path. The feed is deliberately NOT pinned in
+        R2-B0: selecting iex or sip here would itself change which prices
+        arrive, before the account's actual entitlement has been verified.
+
+        Crypto is different in kind, not just in default: Alpaca serves
+        crypto from a single `us` feed with no venue consolidation at all, so
+        a crypto quote is a single-feed best bid/offer by construction.
+
+        Both classes normalise through the same `_normalize_quote`, which is
+        truthful rather than convenient -- `get_stock_latest_quote` and
+        `get_crypto_latest_quote` return the same provider model class. See
+        that function for what is preserved and what is refused.
+
+        This method reports facts. It applies no freshness, structural or
+        spread policy, and it has no trading-decision caller: those arrive
+        with R2-B1/B2/B3.
 
         Args:
-            symbol: Ticker symbol.
+            symbol: Ticker symbol. Equity form ("SPY") or slash-bearing
+                    crypto form ("BTC/USD"), classified by `_is_crypto`.
 
         Returns:
-            Quote dataclass.
+            Quote dataclass. `quote_asof` is tz-aware UTC, or None when the
+            provider supplied no timestamp.
+
+        Raises:
+            KeyError:            the provider response is not keyed by the
+                                 requested symbol (see below).
+            ValueError:          missing/unconvertible price, or a NaT or
+                                 non-datetime provider timestamp.
+            NaiveTimestampError: timezone-naive provider timestamp.
         """
         self._client._rate_limit()
         if self._is_crypto(symbol):
@@ -483,23 +759,20 @@ class MarketData:
             raw = self._client._with_retry(
                 self._client._data_client.get_stock_latest_quote, req
             )
+
+        # Exact-key lookup, preserved as-is. The response is a dict keyed by
+        # symbol, and for crypto that key is expected to be the slash-bearing
+        # symbol exactly as requested ("BTC/USD"). No heuristic rewrite is
+        # applied: guessing between "BTC/USD", "BTCUSD" and "BTC-USD" could
+        # silently return a DIFFERENT instrument's quote, which is worse than
+        # a KeyError. The real response key is one of the items to be
+        # confirmed by the later read-only venue verification; until then this
+        # exact-key expectation is pinned by tests rather than assumed.
         q = raw[symbol]
 
-        ask = float(q.ask_price)
-        bid = float(q.bid_price)
-        mid = (ask + bid) / 2.0
-        spread = ask - bid
-        spread_pct = spread / mid if mid > 0 else 0.0
-
-        return Quote(
-            symbol=symbol,
-            bid=bid,
-            ask=ask,
-            mid=mid,
-            spread=spread,
-            spread_pct=spread_pct,
-            timestamp=q.timestamp,
-        )
+        # `symbol` is the REQUESTED symbol, not q.symbol, so the returned
+        # Quote is addressed by the identifier the caller asked about.
+        return _normalize_quote(symbol, q)
 
     def get_snapshot(self, symbol: str) -> Snapshot:
         """

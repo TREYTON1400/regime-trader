@@ -715,7 +715,20 @@ class AlpacaClient:
 
     def get_latest_quote(self, symbol: str) -> dict:
         """
-        Return the latest NBBO quote for *symbol*.
+        Return the latest STOCK quote for *symbol* from the configured feed.
+
+        Not an NBBO quote: no feed is selected here, so the response is
+        whichever equity feed the account's market-data entitlement defaults
+        to (single-venue IEX on a basic plan, consolidated SIP on a paid one).
+        Wording corrected in R2-B0 -- the previous "NBBO" claim was not
+        guaranteed by the code.
+
+        Stock only, and unused. `MarketData.get_latest_quote` is the quote
+        entry point the R2-B program builds on: it handles crypto as well,
+        normalises the provider timestamp, and returns the `Quote` model
+        instead of a bare dict. This method is left in place rather than
+        removed, since deleting it is not a safety change, but nothing should
+        be built on it.
 
         Args:
             symbol: Ticker symbol (e.g. "SPY").
