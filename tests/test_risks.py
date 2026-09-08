@@ -15,6 +15,9 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
+from core.spread_policy import SpreadPolicyError, assess_spread
+
+from tests.conftest import make_quote, quote_fetcher
 
 
 # ---------------------------------------------------------------------------
@@ -44,7 +47,13 @@ BASE_CONFIG = {
         "correlation_lookback_days":    60,
         "leverage_min_confidence":      0.55,
         "leverage_max_flicker_rate":    0.30,
-    }
+        # Execution spread policy (R2-B2a), needed by the R2-B2b quote gate.
+        "equity_max_spread_bps":        100,
+        "crypto_max_spread_bps":        {"BTC/USD": 15},
+    },
+    "broker": {
+        "crypto_symbols": ["BTC/USD"],
+    },
 }
 
 
@@ -55,8 +64,16 @@ def cfg():
 
 @pytest.fixture
 def rm(cfg, tmp_path):
+    """
+    RiskManager wired with an offline quote fetcher (R2-B2b).
+
+    The gate refuses every BUY without one, by design, so a RiskManager under
+    test needs an evidence source exactly as production does. The fake is a
+    plain function -- no client, no MarketData, no network.
+    """
     lock = str(tmp_path / "trading_halted.lock")
-    return RiskManager(cfg, lock_file_path=lock)
+    return RiskManager(cfg, lock_file_path=lock,
+                       quote_fetcher=quote_fetcher())
 
 
 @pytest.fixture
@@ -164,7 +181,8 @@ class TestCircuitBreaker:
     def test_lock_file_blocks_trading_on_startup(self, cfg, tmp_path):
         lock = tmp_path / "trading_halted.lock"
         lock.write_text("halted")
-        rm = RiskManager(cfg, lock_file_path=str(lock))
+        rm = RiskManager(cfg, lock_file_path=str(lock),
+                         quote_fetcher=quote_fetcher())
         port = PortfolioState(equity=100_000, buying_power=100_000)
         decision = rm.validate_signal(make_signal(), port)
         assert decision.approved is False
@@ -208,9 +226,19 @@ class TestValidateSignal:
         decision = rm.validate_signal(make_signal(weight=0.10), portfolio)
         assert decision.reason == RejectionReason.INSUFFICIENT_BUYING_POWER
 
-    def test_wide_spread_rejects(self, rm, portfolio):
-        sig = make_signal(bid=380.0, ask=420.0)
-        decision = rm.validate_signal(sig, portfolio)
+    def test_wide_spread_rejects(self, cfg, tmp_path, portfolio):
+        """
+        R2-B2b: spread comes from the FETCHED quote, not from signal.bid/ask.
+        Setting wide bid/ask on the signal no longer does anything -- the gate
+        overwrites them from the validated quote -- so the wide book has to be
+        what the fetcher returns.
+        """
+        rm = RiskManager(
+            cfg, lock_file_path=str(tmp_path / "lock"),
+            quote_fetcher=quote_fetcher(bid=380.0, ask=420.0),   # ~500 bps
+        )
+        decision = rm.validate_signal(make_signal(), portfolio)
+        assert decision.approved is False
         assert decision.reason == RejectionReason.SPREAD_TOO_WIDE
 
     def test_duplicate_signal_rejects(self, rm, portfolio):
@@ -320,14 +348,53 @@ class TestHelpers:
         rm._recent_signals.append(("SPY", time.time() - 120))
         assert rm.is_duplicate(make_signal()) is False
 
+    # ---- check_spread after R2-B2b -------------------------------------
+    #
+    # It now takes a QuoteVerdict (structure and freshness already settled)
+    # and returns a SpreadAssessment, delegating the threshold to
+    # core/spread_policy.py. The pre-B2 signature took a TradeSignal,
+    # re-derived spread from signal.bid/ask, and had a fail-OPEN guard that
+    # returned True whenever bid/ask were absent -- which production always
+    # made them. Both halves are gone.
+
+    def _verdict(self, rm, bid, ask, symbol="SPY", is_crypto=False):
+        from core.data_freshness import assert_quote_usable
+        from datetime import datetime, timezone
+        return assert_quote_usable(
+            make_quote(symbol=symbol, bid=bid, ask=ask),
+            now=datetime.now(timezone.utc), is_crypto=is_crypto,
+            equity_max_age_seconds=15.0, crypto_max_age_seconds=300.0)
+
     def test_check_spread_ok(self, rm):
-        assert rm.check_spread(make_signal(bid=399.5, ask=400.5)) is True
+        a = rm.check_spread(self._verdict(rm, 399.5, 400.5))
+        assert a.acceptable is True
+        assert a.max_bps == 100.0
 
     def test_check_spread_wide(self, rm):
-        assert rm.check_spread(make_signal(bid=390.0, ask=420.0)) is False
+        a = rm.check_spread(self._verdict(rm, 390.0, 420.0))
+        assert a.acceptable is False
+        assert a.spread_bps > 100.0
 
-    def test_check_spread_no_bid_ask(self, rm):
-        assert rm.check_spread(make_signal(bid=0.0, ask=0.0)) is True
+    def test_check_spread_absence_can_no_longer_be_expressed(self, rm):
+        """
+        The pre-B2 fail-open case is now UNREACHABLE by construction: a zero
+        bid/ask pair cannot become a QuoteVerdict, because assert_quote_usable
+        refuses it first. That is the point of taking a verdict rather than a
+        signal -- the ordering cannot be bypassed.
+        """
+        from core.data_freshness import InvalidQuoteError, assert_quote_usable
+        from datetime import datetime, timezone
+        with pytest.raises(InvalidQuoteError):
+            assert_quote_usable(make_quote(bid=0.0, ask=0.0),
+                                now=datetime.now(timezone.utc),
+                                is_crypto=False)
+
+    def test_check_spread_refuses_without_a_policy(self, tmp_path):
+        """No usable policy must raise, never silently pass."""
+        rm = RiskManager({"risk": {}}, lock_file_path=str(tmp_path / "lock"),
+                         quote_fetcher=quote_fetcher())
+        with pytest.raises(SpreadPolicyError):
+            rm.check_spread(self._verdict(rm, 399.5, 400.5))
 
 
 # ---------------------------------------------------------------------------
@@ -357,14 +424,18 @@ class TestLogging:
 
     def test_log_called_on_approved(self, cfg, tmp_path):
         mock_logger = MagicMock()
-        rm = RiskManager(cfg, logger=mock_logger, lock_file_path=str(tmp_path / "lock"))
+        rm = RiskManager(cfg, logger=mock_logger,
+                         lock_file_path=str(tmp_path / "lock"),
+                         quote_fetcher=quote_fetcher())
         port = PortfolioState(equity=100_000, buying_power=100_000)
         rm.validate_signal(make_signal(), port)
         mock_logger.log_risk_event.assert_called_once()
 
     def test_log_not_called_on_rejection(self, cfg, tmp_path):
         mock_logger = MagicMock()
-        rm = RiskManager(cfg, logger=mock_logger, lock_file_path=str(tmp_path / "lock"))
+        rm = RiskManager(cfg, logger=mock_logger,
+                         lock_file_path=str(tmp_path / "lock"),
+                         quote_fetcher=quote_fetcher())
         port = PortfolioState(equity=100_000, buying_power=0.0)
         rm.validate_signal(make_signal(), port)
         mock_logger.log_risk_event.assert_not_called()

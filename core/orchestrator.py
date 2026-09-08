@@ -54,6 +54,51 @@ TRAINING_TIMEFRAME: str = "1Day"
 SNAPSHOT_MODE: int = stat_module.S_IRUSR | stat_module.S_IWUSR   # 0o600
 
 
+#: Consecutive execution-quote-gate BUY refusals for one (symbol, reason)
+#: before a single ORDER_REJECTED WARNING fires (R2-B2b).
+#:
+#: Not configurable, and 3 is not an arbitrary choice: it is
+#: `AlertManager.order_rejected`'s own documented floor, which returns early
+#: below 3. Introducing a config key here that disagreed with that floor
+#: would produce a threshold the operator set and the alert layer ignored.
+#:
+#: Like `max_bars_without_data`, this is NOT the point at which new exposure
+#: stops -- the gate refuses the very first bad quote. It is only the
+#: persistence threshold that separates one transient refusal from a feed
+#: that has stopped being usable.
+QUOTE_GATE_ALERT_THRESHOLD = 3
+
+
+def _quote_gate_rejection_reasons() -> frozenset:
+    """
+    The rejection reasons the quote gate owns, resolved lazily.
+
+    Imported inside a function because `core.risk_manager` imports nothing
+    from this module today and a top-level import would create a cycle the
+    moment that changes.
+    """
+    from core.risk_manager import RejectionReason
+    return frozenset({
+        RejectionReason.QUOTE_UNAVAILABLE,
+        RejectionReason.QUOTE_INVALID,
+        RejectionReason.QUOTE_STALE,
+        RejectionReason.SPREAD_TOO_WIDE,
+        RejectionReason.SPREAD_THRESHOLD_MISSING,
+    })
+
+
+class _LazyReasonSet:
+    """`in` support without importing risk_manager at module import time."""
+
+    def __contains__(self, item) -> bool:
+        return item in _quote_gate_rejection_reasons()
+
+
+#: Only these reasons feed the quote-gate counter. A duplicate signal, an
+#: exposure cap or a circuit-breaker halt says nothing about quote health.
+QUOTE_GATE_REJECTION_REASONS = _LazyReasonSet()
+
+
 def _validate_max_bars_without_data(value: object) -> int:
     """
     Validate `system.max_bars_without_data` (R2-A4).
@@ -153,6 +198,26 @@ class Orchestrator:
         #: so the CRITICAL and the DATA_FEED_DOWN alert happen exactly once
         #: per outage rather than on every subsequent failure.
         self._feed_degraded: bool = False
+
+        # Execution-quote gate rejection state (R2-B2b). Deliberately built
+        # on the same pattern as the A4 feed-health state above: keyed
+        # counters, session-scoped, NOT persisted and NOT part of the
+        # snapshot schema, so a restart re-earns degraded status from
+        # observation rather than inheriting a stale verdict.
+        #
+        # Keyed (symbol, reason.value) so symbols and reasons are
+        # independent. A wide SOL book must not silence a stale BTC feed, and
+        # a stale BTC feed must not be counted together with a wide BTC book:
+        # they are different faults needing different operator actions. This
+        # is the same argument A4 makes for not counting crypto cycles and
+        # equity cycles in one counter.
+        self._quote_gate_rejections: dict[tuple[str, str], int] = {}
+        #: Keys already alerted on, so the WARNING fires exactly once per run
+        #: of consecutive rejections instead of on every subsequent cycle.
+        #: Mirrors `_feed_degraded`. The crypto path evaluates per symbol per
+        #: MINUTE, so without this latch three symbols could emit ~180
+        #: rejection alerts an hour.
+        self._quote_gate_alerted: set[tuple[str, str]] = set()
 
         # Market-data freshness bounds (R2-A1). Equity freshness is
         # session-based; these are the bounds layered on top of that rule.
@@ -257,6 +322,14 @@ class Orchestrator:
             self.config,
             market_data=self.market_data,
             logger=self._trade_logger,
+            # Execution-quote gate evidence source (R2-B2b). Injected
+            # EXPLICITLY as a narrow callable rather than left for
+            # RiskManager to find on `market_data`: the risk layer is an
+            # evaluator, and the one thing it needs from the retrieval layer
+            # is "symbol -> normalized Quote". Passing the bound method keeps
+            # that contract visible here, and lets a test inject a plain
+            # offline function with no client and no network.
+            quote_fetcher=self.market_data.get_latest_quote,
         )
         # Share the same CircuitBreaker instance
         self.risk_manager.circuit_breaker = self.circuit_breaker
@@ -950,6 +1023,98 @@ class Orchestrator:
             except Exception as exc:      # alerting must not break the loop
                 logger.warning("data_feed_down alert failed: %s", exc)
 
+    def _record_quote_gate_outcome(self, signal, decision) -> None:
+        """
+        Track consecutive execution-quote-gate refusals and escalate once.
+
+        Changes NO exposure decision. The gate already refused this signal
+        inside `RiskManager.validate_signal`, and it refused the first one
+        too -- new exposure has been blocked since refusal #1. What this adds
+        is persistence state and a single alert, so an operator can tell one
+        transient wide print from a feed that has stopped being usable.
+
+        BUY ONLY, in both directions. A `sell` is not gated, so it produces
+        no evidence about quote health: it must neither increment a counter
+        nor CLEAR one. Letting an ordinary reduction wipe accumulated
+        degradation state would hide a persistently unusable feed behind
+        routine rebalancing.
+
+        RESET SEMANTICS -- the deliberate choice. An approved BUY cannot
+        identify WHICH earlier reason recovered: the decision carries one
+        outcome, not a per-reason report, and a quote that is fresh and
+        narrow tells us every quote fault for that symbol has cleared. So a
+        successful gate passage clears ALL quote/spread counters and latches
+        for that symbol, rather than requiring a per-reason success signal
+        that does not exist and could not be synthesised without inventing
+        one. The alternative -- decrementing only the reason that last
+        failed -- would leave a stale QUOTE_STALE counter alive after the
+        feed recovered, and it would eventually alert on a fault that was
+        already over.
+
+        Rejections for NON-gate reasons (duplicate, exposure cap, circuit
+        breaker) neither increment nor clear: they say nothing about the
+        quote, and treating them as recovery would clear real degradation on
+        an unrelated refusal.
+        """
+        if str(getattr(signal, "side", "")).lower() != "buy":
+            return
+
+        symbol = str(getattr(signal, "symbol", "") or "")
+        if not symbol:
+            return
+
+        # Self-initialising rather than assuming __init__ ran. Both decision
+        # methods wrap this call in a broad `except Exception`, so an
+        # AttributeError here would be swallowed and would silently abort the
+        # whole cycle -- turning an observability helper into a trading
+        # outage. Cheap insurance against any construction path that bypasses
+        # __init__.
+        if not hasattr(self, "_quote_gate_rejections"):
+            self._quote_gate_rejections = {}
+        if not hasattr(self, "_quote_gate_alerted"):
+            self._quote_gate_alerted = set()
+
+        if getattr(decision, "approved", False):
+            # Gate passed: this symbol's quote is fresh, structurally sound
+            # and inside its spread bound. Clear everything for it.
+            for key in [k for k in self._quote_gate_rejections if k[0] == symbol]:
+                del self._quote_gate_rejections[key]
+            for key in [k for k in self._quote_gate_alerted if k[0] == symbol]:
+                self._quote_gate_alerted.discard(key)
+            return
+
+        reason = getattr(decision, "reason", None)
+        if reason not in QUOTE_GATE_REJECTION_REASONS:
+            return
+
+        key = (symbol, reason.value)
+        count = self._quote_gate_rejections.get(key, 0) + 1
+        self._quote_gate_rejections[key] = count
+
+        if count < QUOTE_GATE_ALERT_THRESHOLD:
+            # The RiskManager's own durable log_rejection record is the
+            # ordinary evidence for a single refusal.
+            return
+        if key in self._quote_gate_alerted:
+            # Already escalated: keep counting, do not re-alert.
+            return
+
+        self._quote_gate_alerted.add(key)
+        logger.warning(
+            "EXECUTION-QUOTE GATE: %s refused %d consecutive BUY signals for "
+            "%s (threshold %d). New exposure has been blocked since refusal "
+            "#1; this is the persistence threshold, not where blocking "
+            "began. Risk-reducing operations -- reductions, stop tightening, "
+            "closing and liquidation -- remain available.",
+            reason.value, count, symbol, QUOTE_GATE_ALERT_THRESHOLD,
+        )
+        alert_manager = getattr(self, "alert_manager", None)
+        if alert_manager is not None:
+            try:
+                alert_manager.order_rejected(symbol, reason.value, count)
+            except Exception as exc:      # alerting must not break the loop
+                logger.warning("order_rejected alert failed: %s", exc)
+
     def _record_equity_feed_recovery(self) -> None:
         """
         Clear feed-health state after a fresh R2-A1 equity cycle.
@@ -1147,6 +1312,7 @@ class Orchestrator:
 
                     trade_signal = self._signal_to_trade_signal(sig)
                     risk_decision = self.risk_manager.validate_signal(trade_signal, portfolio_state)
+                    self._record_quote_gate_outcome(trade_signal, risk_decision)
 
                     if risk_decision.approved:
                         if not self._dry_run:
@@ -1405,6 +1571,7 @@ class Orchestrator:
             )
             portfolio_state = self._build_portfolio_state()
             risk_decision = self.risk_manager.validate_signal(trade_signal, portfolio_state)
+            self._record_quote_gate_outcome(trade_signal, risk_decision)
 
             if risk_decision.approved:
                 if not self._dry_run:

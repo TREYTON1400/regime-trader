@@ -667,49 +667,75 @@ class TestStartupWiring:
 
 
 # ===========================================================================
-# 41-47  BEHAVIOUR PRESERVATION -- B2 IS STILL INERT
+# 41-47  ACTIVATION (R2-B2b)
 #
-# B2a defines and validates a policy. It gates NO trade. These are the
-# inertness pins; their continued passing is the evidence.
+# B2a defined and validated the policy and gated nothing. B2b activates it
+# for BUY / new exposure. These were the inertness pins; they now pin the
+# activation instead -- except 44 and 47, whose invariants did NOT change and
+# which stay exactly as they were.
 # ===========================================================================
 
-class TestB2RemainsInert:
+class TestB2Activated:
 
-    def test_41_no_production_caller_of_the_policy(self):
-        for path in ("core/orchestrator.py", "core/risk_manager.py",
-                     "core/order_executor.py", "core/hmm_engine.py",
-                     "core/regime_strategies.py", "core/position_tracker.py",
-                     "core/backtester.py", "core/market_data.py",
-                     "core/data_freshness.py"):
+    def test_41_the_policy_has_exactly_one_production_caller(self):
+        """
+        RiskManager consumes the policy; nothing else does. In particular the
+        ORCHESTRATOR must not evaluate spread inline -- it supplies the
+        evidence source and reads the decision, and that separation is what
+        keeps the gate in one place instead of duplicated across the equity
+        and crypto bar handlers.
+        """
+        risk = _code_only(_read("core/risk_manager.py"))
+        assert "assess_spread" in risk
+        assert "spread_bounds_from_config" in risk
+
+        for path in ("core/orchestrator.py", "core/order_executor.py",
+                     "core/hmm_engine.py", "core/regime_strategies.py",
+                     "core/position_tracker.py", "core/backtester.py",
+                     "core/market_data.py", "core/data_freshness.py"):
             code = _code_only(_read(path))
-            for token in ("spread_policy", "SpreadPolicy", "assess_spread",
-                          "validate_spread_policy", "SpreadAssessment",
+            for token in ("assess_spread", "SpreadAssessment",
                           "spread_bounds_from_config",
                           "validate_spread_max_bps"):
-                assert token not in code, (
-                    f"{token} reached {path} in B2a; activation is R2-B2b"
-                )
+                assert token not in code, f"{token} leaked into {path}"
 
-    def test_42_no_production_quote_fetch_activated(self):
-        """B2a must not have wired quote retrieval. That is B2b."""
-        for path in ("core/orchestrator.py", "core/risk_manager.py",
-                     "core/order_executor.py"):
-            code = _code_only(_read(path))
-            assert "get_latest_quote" not in code
-            assert "assert_quote_usable" not in code
+    def test_42_quote_retrieval_is_injected_not_constructed(self):
+        """
+        RiskManager must never build its own MarketData or broker client. It
+        receives a narrow `symbol -> Quote` callable. The Orchestrator is the
+        only place that names `get_latest_quote`.
+        """
+        risk = _code_only(_read("core/risk_manager.py"))
+        assert "assert_quote_usable" in risk, "B2b activates B1's validator"
+        assert "_quote_fetcher" in risk
+        for forbidden in ("MarketData(", "AlpacaClient", "TradingClient",
+                          "HistoricalDataClient", "get_stock_latest_quote",
+                          "get_crypto_latest_quote"):
+            assert forbidden not in risk, (
+                f"{forbidden} in risk_manager: evidence acquisition must be "
+                f"injected, not constructed"
+            )
+        orc = _code_only(_read("core/orchestrator.py"))
+        assert "quote_fetcher=self.market_data.get_latest_quote" in orc
+        assert "get_latest_quote" not in _code_only(
+            _read("core/order_executor.py"))
 
-    def test_43_check_spread_still_fails_open(self):
-        """The pre-B2b rule intact in BOTH halves: the guard AND the
-        fail-open return beneath it."""
+    def test_43_check_spread_is_fail_closed_and_takes_a_verdict(self):
+        """
+        Both halves of the pre-B2b rule are gone: the fail-open guard and the
+        second copy of the spread arithmetic. It now takes a QuoteVerdict, so
+        it cannot be called with an unvalidated quote at all.
+        """
         from core.risk_manager import RiskManager
         code = _code_only(RiskManager.check_spread)
-        guard = "if signal.ask <= 0 or signal.bid <= 0:"
-        assert guard in code
-        assert code.split(guard, 1)[1].lstrip().startswith("return True")
-        assert "side" not in code
-        for token in ("spread_bps", "SpreadPolicy", "assess_spread",
-                      "max_spread_bps"):
-            assert token not in code, f"{token} in check_spread; that is B2b"
+        assert "if signal.ask <= 0 or signal.bid <= 0:" not in code, (
+            "the fail-open absence guard must be gone"
+        )
+        assert "return True" not in code, "no unconditional pass remains"
+        assert "assess_spread" in code, "one spread formula, in spread_policy"
+        assert "max_spread_pct" not in code
+        assert list(inspect.signature(
+            RiskManager.check_spread).parameters) == ["self", "verdict"]
 
     def test_44_production_bid_ask_still_zero(self):
         from core.orchestrator import Orchestrator
@@ -727,31 +753,49 @@ class TestB2RemainsInert:
         ts = Orchestrator._signal_to_trade_signal(orc, _Sig())
         assert (ts.bid, ts.ask) == (0.0, 0.0)
 
-    def test_45_no_new_rejection_reason_yet(self):
-        """The quote/spread reasons B2b needs must not exist yet, so no
-        caller can start depending on them early."""
+    def test_45_the_four_gate_rejection_reasons_exist_and_are_distinct(self):
+        """
+        B2b adds them. Four rather than one because they demand different
+        operator actions -- "no quote arrived", "the feed sent something
+        impossible", "the feed works but I read it too late", "no threshold
+        is configured". Distinct VALUES too, since the alert counter keys on
+        reason.value.
+        """
         from core.risk_manager import RejectionReason
         names = {r.name for r in RejectionReason}
-        for future in ("QUOTE_UNAVAILABLE", "QUOTE_INVALID", "QUOTE_STALE",
-                       "SPREAD_THRESHOLD_MISSING"):
-            assert future not in names, f"{future} is R2-B2b"
+        for added in ("QUOTE_UNAVAILABLE", "QUOTE_INVALID", "QUOTE_STALE",
+                      "SPREAD_THRESHOLD_MISSING"):
+            assert added in names, f"{added} is required by R2-B2b"
         assert "SPREAD_TOO_WIDE" in names, "the pre-existing reason survives"
+        values = [RejectionReason.QUOTE_UNAVAILABLE.value,
+                  RejectionReason.QUOTE_INVALID.value,
+                  RejectionReason.QUOTE_STALE.value,
+                  RejectionReason.SPREAD_THRESHOLD_MISSING.value,
+                  RejectionReason.SPREAD_TOO_WIDE.value]
+        assert len(set(values)) == 5, "reasons must not share a value"
 
-    def test_46_a_quote_the_policy_would_refuse_still_passes_production(self):
+    def test_46_a_quote_the_policy_refuses_now_refuses_production(self):
         """
-        The clearest statement of B2a's inertness: a book the policy calls
-        unacceptable is still approved by the production spread path, because
-        nothing connects them yet.
+        The inverse of B2a's inertness pin, and the clearest single statement
+        that B2b landed: a book the policy calls unacceptable is now refused
+        by the production risk chain.
         """
-        from core.risk_manager import RiskManager, TradeSignal
+        from core.risk_manager import (PortfolioState, RejectionReason,
+                                       RiskManager, TradeSignal)
+        from tests.conftest import quote_fetcher
+
         wide = assess_spread(50.0, 150.0, symbol="SPY", is_crypto=False,
                              policy=POLICY)
         assert wide.acceptable is False
 
-        rm = RiskManager({"risk": {}})
-        assert rm.check_spread(TradeSignal(
-            symbol="SPY", side="buy", entry_price=400.0, stop_loss=380.0,
-            proposed_weight=0.1)) is True
+        rm = RiskManager(VALID, quote_fetcher=quote_fetcher(bid=50.0,
+                                                            ask=150.0))
+        decision = rm.validate_signal(
+            TradeSignal(symbol="SPY", side="buy", entry_price=100.0,
+                        stop_loss=90.0, proposed_weight=0.1),
+            PortfolioState(equity=100_000, buying_power=100_000))
+        assert decision.approved is False
+        assert decision.reason == RejectionReason.SPREAD_TOO_WIDE
 
     def test_47_order_executor_untouched(self):
         """B2a must not touch the executor at all. The quote/spread backstop

@@ -6,12 +6,29 @@ All thresholds load from config['risk']. No hardcoded values.
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import pandas as pd
+
+from core.data_freshness import (
+    InvalidQuoteError,
+    NaiveTimestampError,
+    QuoteVerdict,
+    StaleQuoteError,
+    assert_quote_usable,
+    quote_age_bounds_from_config,
+)
+from core.spread_policy import (
+    SpreadAssessment,
+    SpreadPolicy,
+    SpreadPolicyError,
+    assess_spread,
+    spread_bounds_from_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +53,18 @@ class RejectionReason(Enum):
     STOP_LOSS_TRIGGERED     = "stop_loss_triggered"
     INSUFFICIENT_BUYING_POWER = "insufficient_buying_power"
     SPREAD_TOO_WIDE         = "spread_too_wide"
+    # Execution-quote gate (R2-B2b). Four distinct reasons rather than one
+    # generic refusal, because they demand different operator actions: "no
+    # quote arrived", "the feed sent me something impossible", "the feed
+    # works but I read it too late", and "no threshold is configured" are
+    # four different faults. Collapsing them would make the diagnosis
+    # ambiguous exactly when an operator is trying to tell a broken feed from
+    # a slow one -- the same argument data_freshness makes for keeping
+    # InvalidQuoteError and StaleQuoteError separate.
+    QUOTE_UNAVAILABLE       = "quote_unavailable"
+    QUOTE_INVALID           = "quote_invalid"
+    QUOTE_STALE             = "quote_stale"
+    SPREAD_THRESHOLD_MISSING = "spread_threshold_missing"
     DUPLICATE_SIGNAL        = "duplicate_signal"
     MAX_DAILY_TRADES        = "max_daily_trades"
     MAX_CONCURRENT          = "max_concurrent"
@@ -282,6 +311,8 @@ class RiskManager:
         market_data=None,
         logger: Optional[object] = None,
         lock_file_path: Optional[str] = None,
+        quote_fetcher: Optional[Callable[[str], Any]] = None,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         rc = config.get("risk", config)
 
@@ -293,7 +324,6 @@ class RiskManager:
         self._max_daily_trades      = int(rc.get("max_daily_trades",        20))
         self._max_sector_exposure   = float(rc.get("max_sector_exposure",   0.30))
         self._min_position_dollars  = float(rc.get("min_position_dollars",  100.0))
-        self._max_spread_pct        = float(rc.get("max_spread_pct",        0.005))
         self._dup_window_sec        = float(rc.get("duplicate_window_seconds", 60.0))
         self._overnight_gap_mult    = float(rc.get("overnight_gap_multiplier",  3.0))
         self._overnight_gap_port    = float(rc.get("overnight_gap_portfolio_pct", 0.02))
@@ -306,6 +336,62 @@ class RiskManager:
         self._market_data = market_data
         self._trade_logger: Any = logger
         self.circuit_breaker = CircuitBreaker(config, lock_file_path=lock_file_path)
+
+        # --- Execution-quote gate (R2-B2b) -----------------------------------
+        #
+        # EVIDENCE ACQUISITION is injected, never constructed here. RiskManager
+        # must not build a MarketData or a broker client: it is a risk
+        # EVALUATOR, and a component that can create its own market-data
+        # connection is one that can be tested only with a network. The
+        # contract is narrow on purpose -- symbol -> normalized Quote -- so a
+        # test can inject a plain function and never touch a socket.
+        #
+        # ABSENT FETCHER FAILS CLOSED. A RiskManager with no quote source
+        # cannot establish a price, so it refuses every gated BUY with
+        # QUOTE_UNAVAILABLE. It deliberately does NOT skip the gate: silently
+        # proceeding when the evidence source is missing is precisely the hole
+        # B2b closes, and it would be invisible in production.
+        self._quote_fetcher: Optional[Callable[[str], Any]] = quote_fetcher
+
+        # `now` is always explicit for the freshness predicates, and it is
+        # evaluated AT GATE TIME rather than at signal-build time. Injectable
+        # so a test can pin "exactly at the bound" and "one microsecond past
+        # it" in the same run. Mirrors OrderExecutor._now_fn.
+        self._now_fn: Callable[[], datetime] = (
+            now_fn if now_fn is not None else lambda: datetime.now(timezone.utc)
+        )
+
+        # Gate thresholds are resolved ONCE, here, and a resolution failure is
+        # REMEMBERED rather than raised. Construction must not fail: the real
+        # config is already validated at startup by
+        # main.load_config -> spread_policy.validate_spread_policy, so raising
+        # here would only duplicate that check while making RiskManager
+        # unconstructable in any context with a partial config. Instead an
+        # unusable policy disables new exposure -- every gated BUY refuses
+        # with SPREAD_THRESHOLD_MISSING -- which is the fail-closed outcome.
+        #
+        # Both the spread policy and the quote-age bounds are covered by the
+        # single error, because from the gate's point of view they are the
+        # same condition: no usable threshold, so no BUY can be judged.
+        self._spread_policy: Optional[SpreadPolicy] = None
+        self._equity_quote_max_age: Optional[float] = None
+        self._crypto_quote_max_age: Optional[float] = None
+        self._gate_config_error: Optional[str] = None
+        try:
+            broker = config.get("broker", {}) if isinstance(config, dict) else {}
+            crypto_symbols = (
+                broker.get("crypto_symbols") if isinstance(broker, dict) else None
+            )
+            self._spread_policy = spread_bounds_from_config(
+                config, crypto_symbols=crypto_symbols
+            )
+            (self._equity_quote_max_age,
+             self._crypto_quote_max_age) = quote_age_bounds_from_config(config)
+        except (SpreadPolicyError, ValueError, TypeError) as exc:
+            self._spread_policy = None
+            self._equity_quote_max_age = None
+            self._crypto_quote_max_age = None
+            self._gate_config_error = str(exc)
 
         # Mutable state
         self._trades_today: int = 0
@@ -331,7 +417,7 @@ class RiskManager:
           2. Circuit breaker halt
           3. Stop-loss sanity
           4. Buying power
-          5. Spread width
+          5. Execution quote + spread (BUY only)
           6. Duplicate signal
           7. Max daily trades
           8. Max concurrent positions
@@ -368,10 +454,24 @@ class RiskManager:
             return self._reject(RejectionReason.INSUFFICIENT_BUYING_POWER, cb.status,
                                 f"buying_power={portfolio.buying_power:.2f}")
 
-        # 5. Spread
-        if not self.check_spread(signal):
-            return self._reject(RejectionReason.SPREAD_TOO_WIDE, cb.status,
-                                f"spread exceeds max_spread_pct={self._max_spread_pct:.3%}")
+        # 5. Execution quote + spread (R2-B2b). BUY / NEW EXPOSURE ONLY.
+        #
+        # A "sell" TradeSignal reduces exposure. The strategy is LONG or FLAT
+        # only -- regime_strategies.Direction has no SHORT member, and its
+        # module docstring says "ALWAYS LONG. NEVER SHORT." -- so `sell` can
+        # never be opening a position. Gating it would let a bad feed or a
+        # wide market trap the bot in exposure it is trying to shed, which is
+        # the opposite of a safety property.
+        #
+        # This is the same discrimination the repository already makes at the
+        # execution boundary: OrderExecutor.submit_order and
+        # _submit_market_retry apply the R2-A3 freshness backstop on the BUY
+        # side only, and execute_rebalance drops buy legs while keeping sell
+        # legs. B2b reuses that rule rather than inventing a second one.
+        if str(getattr(signal, "side", "")).lower() == "buy":
+            gate = self._quote_and_spread_gate(signal, cb.status)
+            if gate is not None:
+                return gate
 
         # 6. Duplicate
         if self.is_duplicate(signal):
@@ -608,15 +708,225 @@ class RiskManager:
         ]
         return any(sym == signal.symbol for sym, _ in self._recent_signals)
 
-    def check_spread(self, signal: TradeSignal) -> bool:
-        """True if spread is acceptable (or bid/ask not provided)."""
-        if signal.ask <= 0 or signal.bid <= 0:
-            return True
-        mid = (signal.ask + signal.bid) / 2.0
-        if mid <= 0:
-            return True
-        spread_pct = (signal.ask - signal.bid) / mid
-        return spread_pct <= self._max_spread_pct
+    def check_spread(self, verdict: QuoteVerdict) -> SpreadAssessment:
+        """
+        Measure a VALIDATED quote against the configured spread policy.
+
+        R2-B2b replaced the pre-B2 implementation entirely. That version took
+        a TradeSignal, re-derived spread from `signal.bid`/`signal.ask`, and
+        compared it against a local `max_spread_pct` -- and because production
+        signals carried 0.0/0.0 it hit its own `return True` guard and could
+        never reject. Both halves of that were wrong: the fail-OPEN guard, and
+        a second copy of the spread arithmetic living outside the policy
+        module.
+
+        Now it takes a `QuoteVerdict` -- meaning structure and freshness are
+        already settled -- and delegates to `spread_policy.assess_spread`.
+        There is exactly one spread threshold and one spread formula in the
+        repository, both in `core/spread_policy.py`.
+
+        Taking a verdict rather than a signal is also what makes the ordering
+        unforgeable: it is impossible to call this with an unvalidated quote,
+        because a QuoteVerdict can only be produced by `assert_quote_usable`.
+        A crossed quote has a NEGATIVE spread and `negative <= max_bps` is
+        True, so a width test on unvalidated input would wave a crossed book
+        straight through.
+
+        Args:
+            verdict: From `assert_quote_usable`. Its bid/ask are proven
+                     finite, strictly positive and non-crossed.
+
+        Returns:
+            SpreadAssessment -- `acceptable` is the verdict, the rest is the
+            evidence behind it.
+
+        Raises:
+            SpreadPolicyError: no threshold applies (unconfigured crypto pair,
+                               or the policy failed to load at construction).
+        """
+        if self._spread_policy is None:
+            raise SpreadPolicyError(
+                f"spread policy unavailable, so no quote can be judged: "
+                f"{self._gate_config_error or 'not configured'}"
+            )
+        return assess_spread(
+            verdict.bid,
+            verdict.ask,
+            symbol=verdict.symbol,
+            is_crypto=verdict.is_crypto,
+            policy=self._spread_policy,
+        )
+
+    # ------------------------------------------------------------------
+    # Execution-quote gate (R2-B2b)
+    # ------------------------------------------------------------------
+
+    def _quote_and_spread_gate(
+        self,
+        signal: TradeSignal,
+        cb_status: "CircuitBreakerStatus",
+    ) -> Optional[RiskDecision]:
+        """
+        Refuse a BUY whose execution quote is missing, broken, stale or wide.
+
+        Returns None to continue the risk chain, or the RiskDecision that
+        refuses it. BUY ONLY -- the caller enforces that, see `validate_signal`.
+
+        ONE QUOTE, ONE FETCH. The fetcher is invoked exactly once and the
+        SAME evidence flows through structural validation, freshness
+        validation and spread assessment. Fetching a second quote for the
+        spread stage would mean validating quote A and judging quote B, which
+        is the class of bug this whole R2 series exists to remove.
+
+        PINNED ORDER, and the order is a safety property:
+
+            asset class -> policy present -> fetcher present -> fetch
+              -> assert_quote_usable (structure, then provenance, then age)
+              -> assess_spread
+              -> attach evidence
+
+        Structure and freshness settle before width. A quote that is both
+        crossed and wide reports QUOTE_INVALID, and one that is both stale and
+        wide reports QUOTE_STALE, because the earlier fault is the one an
+        operator must act on.
+
+        On success the VALIDATED bid/ask are written onto *signal*. That is a
+        deliberate mutation of the caller's object: the executor and the order
+        log read the signal, so the evidence has to travel with it. Nothing is
+        written on any refusal path, so bid/ask stay 0.0/0.0 exactly as before
+        whenever the gate refuses -- a partially-populated signal must never
+        escape.
+        """
+        symbol = getattr(signal, "symbol", None)
+
+        # 1. Asset class. Classification is MarketData's job -- the
+        #    repository's one classifier -- so a symbol it cannot classify has
+        #    no applicable policy. Imported locally, mirroring
+        #    OrderExecutor._refuse_if_stale_for_new_exposure, so the risk
+        #    layer does not carry a module-level dependency on the retrieval
+        #    layer.
+        if not isinstance(symbol, str) or not symbol.strip():
+            return self._reject_quote_gate(
+                signal, RejectionReason.SPREAD_THRESHOLD_MISSING, cb_status,
+                f"unusable symbol {symbol!r}: asset class cannot be "
+                f"determined, so no spread threshold applies",
+            )
+        from core.market_data import MarketData
+        is_crypto = MarketData._is_crypto(symbol)
+
+        # 2. Gate thresholds resolved at construction?
+        if self._spread_policy is None or self._equity_quote_max_age is None:
+            return self._reject_quote_gate(
+                signal, RejectionReason.SPREAD_THRESHOLD_MISSING, cb_status,
+                f"execution-quote gate is not configured, so no new exposure "
+                f"can be priced: {self._gate_config_error or 'not configured'}",
+            )
+
+        # 3. Evidence source injected?
+        if self._quote_fetcher is None:
+            return self._reject_quote_gate(
+                signal, RejectionReason.QUOTE_UNAVAILABLE, cb_status,
+                "no quote source is wired into RiskManager, so no price can "
+                "be established for new exposure. Refused rather than "
+                "skipped: a missing evidence source must not silently "
+                "disable the gate",
+            )
+
+        # 4. Fetch, exactly once.
+        try:
+            quote = self._quote_fetcher(symbol)
+        except Exception as exc:
+            return self._reject_quote_gate(
+                signal, RejectionReason.QUOTE_UNAVAILABLE, cb_status,
+                f"quote fetch failed for {symbol}: "
+                f"{type(exc).__name__}: {exc}",
+            )
+        if quote is None:
+            return self._reject_quote_gate(
+                signal, RejectionReason.QUOTE_UNAVAILABLE, cb_status,
+                f"no quote available for {symbol}",
+            )
+
+        # 5. R2-B1 structural + freshness validation, on that one quote.
+        try:
+            verdict = assert_quote_usable(
+                quote,
+                now=self._now_fn(),
+                is_crypto=is_crypto,
+                symbol=symbol,
+                equity_max_age_seconds=self._equity_quote_max_age,
+                crypto_max_age_seconds=self._crypto_quote_max_age,
+            )
+        except StaleQuoteError as exc:
+            return self._reject_quote_gate(
+                signal, RejectionReason.QUOTE_STALE, cb_status, str(exc))
+        except InvalidQuoteError as exc:
+            return self._reject_quote_gate(
+                signal, RejectionReason.QUOTE_INVALID, cb_status, str(exc))
+        except (NaiveTimestampError, TypeError, ValueError) as exc:
+            # A naive `now`, a non-datetime `now`, or an unusable age bound.
+            # These are OUR faults rather than the feed's, but the outcome
+            # must still be a refusal -- an unjudgeable quote cannot price new
+            # exposure.
+            return self._reject_quote_gate(
+                signal, RejectionReason.QUOTE_INVALID, cb_status,
+                f"quote for {symbol} could not be judged: "
+                f"{type(exc).__name__}: {exc}",
+            )
+
+        # 6. R2-B2 spread policy, against that SAME verdict.
+        try:
+            assessment = self.check_spread(verdict)
+        except SpreadPolicyError as exc:
+            return self._reject_quote_gate(
+                signal, RejectionReason.SPREAD_THRESHOLD_MISSING, cb_status,
+                str(exc))
+
+        if not assessment.acceptable:
+            return self._reject_quote_gate(
+                signal, RejectionReason.SPREAD_TOO_WIDE, cb_status,
+                f"{symbol}: spread {assessment.spread_bps:.2f} bps "
+                f"(${assessment.spread_usd:.4f} on a ${assessment.mid:.4f} "
+                f"mid) exceeds the {assessment.max_bps:g} bps bound for "
+                f"{'crypto' if is_crypto else 'equity'}",
+            )
+
+        # 7. Passed. Attach the validated evidence to the signal.
+        signal.bid = verdict.bid
+        signal.ask = verdict.ask
+        return None
+
+    def _reject_quote_gate(
+        self,
+        signal: TradeSignal,
+        reason: RejectionReason,
+        cb_status: "CircuitBreakerStatus",
+        message: str,
+    ) -> RiskDecision:
+        """
+        Refuse a BUY at the quote gate, and record it durably first.
+
+        The durable record is emitted BEFORE the decision propagates, because
+        several existing call sites log a rejection at INFO or DEBUG and move
+        on -- the same reasoning behind
+        OrderExecutor._log_stale_refusal. Carries symbol, side, reason,
+        proposed weight and regime: enough to diagnose, and no credential,
+        account id, balance or quantity.
+        """
+        if self._trade_logger is not None:
+            try:
+                self._trade_logger.log_rejection(
+                    trade_id="",
+                    symbol=str(getattr(signal, "symbol", "") or ""),
+                    side=str(getattr(signal, "side", "") or ""),
+                    rejection_reason=reason.value,
+                    proposed_weight=float(
+                        getattr(signal, "proposed_weight", 0.0) or 0.0),
+                    regime=str(getattr(signal, "regime_name", "") or ""),
+                )
+            except Exception as exc:      # observability must not break the gate
+                logger.debug("log_rejection failed: %s", exc)
+        return self._reject(reason, cb_status, message)
 
     def check_buying_power(
         self,

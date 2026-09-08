@@ -828,7 +828,11 @@ class TestBoundary:
 
     def test_quote_spread_and_sector_still_untouched(self):
         from core.risk_manager import RiskManager
-        assert "if signal.ask <= 0 or signal.bid <= 0" in inspect.getsource(
-            RiskManager.check_spread)
+        # R2-B2b replaced check_spread's fail-open guard with a fail-closed
+        # gate that consumes a QuoteVerdict. The boundary this test defends
+        # is that THIS step did not touch it, so pin the post-B2b shape.
+        assert "assess_spread" in inspect.getsource(RiskManager.check_spread)
+        assert "if signal.ask <= 0 or signal.bid <= 0" not in \
+            inspect.getsource(RiskManager.check_spread)
         assert "sector_exposure={}" in inspect.getsource(
             Orchestrator._build_portfolio_state)

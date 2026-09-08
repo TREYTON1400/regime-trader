@@ -576,9 +576,8 @@ not at the open or the close, where equity spreads and update cadence both degra
 
 ## Execution Spread Policy
 
-Defined and validated in **R2-B2a** (`core/spread_policy.py`). **Not enforced on any trade yet** —
-R2-B2b activates the gate. `RiskManager.check_spread` is untouched and still fails open, and
-production `TradeSignal` bid/ask are still `0.0/0.0`.
+Defined and validated in **R2-B2a** (`core/spread_policy.py`) and **activated for BUY / new
+exposure in R2-B2b**. See *Execution-Quote Gate* below for the production flow.
 
 `core/data_freshness.py` owns *temporal* validity — is this observation recent enough to act on?
 `core/spread_policy.py` owns *execution-market-width* policy — given a quote already proven
@@ -720,3 +719,128 @@ compatibility path. Two sources of truth for one threshold is how the previous i
 unnoticed. `RiskManager._max_spread_pct` still exists on its own hardcoded `0.005` fallback because
 deleting it would require changing `check_spread`, which is R2-B2b's job; it is unreachable in
 production while `TradeSignal` bid/ask remain `0.0/0.0`.
+
+
+---
+
+## Execution-Quote Gate
+
+Activated in **R2-B2b**. Every BUY / new-exposure decision must present one fresh, structurally
+valid quote inside its spread bound; SELL / reduction decisions bypass the gate entirely.
+
+```
+Orchestrator._on_bar / _on_crypto_bar
+  → _signal_to_trade_signal            (bid/ask still 0.0/0.0 — no fabricated evidence)
+  → RiskManager.validate_signal
+       step 1-4  lock file, circuit breaker, stop-loss, buying power
+       step 5    EXECUTION-QUOTE GATE, BUY ONLY
+                   ├─ classify asset class      (MarketData._is_crypto)
+                   ├─ policy + age bounds resolved?  else SPREAD_THRESHOLD_MISSING
+                   ├─ fetcher injected?              else QUOTE_UNAVAILABLE
+                   ├─ fetch ONCE                     raises/None → QUOTE_UNAVAILABLE
+                   ├─ assert_quote_usable  (R2-B1)   → QUOTE_INVALID / QUOTE_STALE
+                   ├─ assess_spread        (R2-B2)   → SPREAD_TOO_WIDE
+                   └─ attach validated bid/ask to the TradeSignal
+       step 6-15 duplicate, trade counts, sizing, exposure, leverage, correlation, gap
+  → _record_quote_gate_outcome         (counter + one alert at 3)
+  → OrderExecutor.submit_order         only if approved
+```
+
+### Evidence acquisition is separate from risk evaluation
+
+`RiskManager` never constructs a `MarketData` or a broker client. It receives a narrow injected
+callable — `symbol → Quote` — from the Orchestrator:
+
+```python
+self.risk_manager = RiskManager(
+    self.config, ...,
+    quote_fetcher=self.market_data.get_latest_quote,
+)
+```
+
+The Orchestrator is the only place that names `get_latest_quote`; `RiskManager` holds an opaque
+callable. That keeps the risk layer testable with a plain offline function and keeps the gate in
+**one** place rather than duplicated across the equity and crypto bar handlers.
+
+**An absent fetcher fails closed** — every gated BUY refuses with `QUOTE_UNAVAILABLE`. It does not
+skip the gate: silently proceeding when the evidence source is missing is exactly the hole B2b
+closes.
+
+### One quote, one fetch
+
+The fetcher is invoked **exactly once** per BUY decision, and the same evidence flows through
+structural validation, freshness validation and spread assessment. Fetching a second quote for the
+spread stage would mean validating quote A and judging quote B.
+
+`check_spread` now takes a `QuoteVerdict` rather than a `TradeSignal`, which makes the ordering
+unforgeable: a `QuoteVerdict` can only be produced by `assert_quote_usable`, so it is impossible to
+assess spread on an unvalidated quote. This matters because **a crossed book has a negative spread
+and `negative <= bound` is True** — a width test running first would wave it through as narrow.
+
+### Precedence
+
+Structure, then provenance, then age, then width. The earlier fault is the one reported, because it
+is the one an operator must act on:
+
+| Quote | Reported |
+|---|---|
+| crossed **and** wide | `QUOTE_INVALID` |
+| stale **and** wide | `QUOTE_STALE` |
+| zero prices **and** ancient | `QUOTE_INVALID` |
+| fetch failed | `QUOTE_UNAVAILABLE` (nothing else can be evaluated) |
+
+### BUY gated, SELL bypassed
+
+| Path | Gated? |
+|---|---|
+| BUY / new or increased exposure | **Yes** |
+| SELL / reduction | No — and no quote is fetched at all |
+| Trailing-stop tightening (`modify_stop`) | No — never routes through the risk chain |
+| `close_position` / `close_all_positions` | No |
+| Circuit-breaker liquidation | No |
+| `execute_rebalance` sell legs | No — buy legs drop, sell legs proceed (R2-A3) |
+
+Sound **only** because the strategy is long-only: `regime_strategies.Direction` has `LONG` and
+`FLAT` and no `SHORT`, so `side == "sell"` can never be opening a position. That assumption is
+pinned by `tests/test_quote_gate.py::TestNoShortAssumption` — **if a SHORT direction is ever added,
+the SELL bypass must be revisited before it ships**, because a sell would then be ambiguous between
+a reduction and new exposure.
+
+### Rejection reasons
+
+Five distinct reasons rather than one generic refusal, because they demand different operator
+actions:
+
+| Reason | Cause |
+|---|---|
+| `QUOTE_UNAVAILABLE` | Fetch raised, provider failed, no quote returned, or no fetcher wired |
+| `QUOTE_INVALID` | Structurally impossible — zero/negative/NaN/inf price, crossed book, missing/naive/future timestamp |
+| `QUOTE_STALE` | Structurally valid but past its asset-class age bound |
+| `SPREAD_TOO_WIDE` | Valid and fresh, but wider than the configured bound |
+| `SPREAD_THRESHOLD_MISSING` | No applicable threshold — unconfigured crypto pair, unclassifiable symbol, or malformed policy |
+
+### Rejection observability
+
+Counted per **(symbol, reason)**, session-scoped, never persisted and not in the snapshot schema —
+the same pattern as the R2-A4 feed-health state, so a restart re-earns degraded status from
+observation. One WARNING and one `ORDER_REJECTED` alert at 3 consecutive refusals, latched so 4+
+does not repeat. Symbols and reasons are independent; `QUOTE_STALE` and `SPREAD_TOO_WIDE` never
+share a counter.
+
+**Reset:** one successful BUY gate passage clears **all** quote/spread counters and latches for
+that symbol. A quote that is fresh and narrow means every quote fault for that symbol has cleared,
+and an approved decision cannot identify which individual reason recovered — so a per-reason
+success signal would have to be invented, and a stale counter left alive would eventually alert on
+a fault that was already over. A SELL clears nothing.
+
+Individual refusals are always recorded via `TradeLogger.log_rejection`, so a single refusal leaves
+durable evidence even though it raises no alert.
+
+### What B2 does not guarantee
+
+**B2 guarantees quote and spread quality at `RiskDecision` time only. It makes no claim about
+conditions at fill or retry time.** `OrderExecutor` is untouched: limit prices still come from
+`signal.entry_price` (a bar close, not the quote), the poll timeout is still 30 s, and an unfilled
+limit still retries as an **unpriced market order**. The equity quote-age bound (15 s) is
+deliberately shorter than that timeout, so a validated quote can age out mid-flight. Closing that
+gap is **R2-B3**.

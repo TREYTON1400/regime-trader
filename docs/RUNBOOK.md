@@ -485,6 +485,12 @@ Review all three outputs before considering live trading.
 | `EQUITY MARKET-DATA FEED DEGRADED` + `DATA_FEED_DOWN` alert | `max_bars_without_data` consecutive freshness failures reached — the feed has stopped advancing, not just one bad reading | Investigate the feed. Exposure was already blocked from failure #1; exits remain available |
 | `EQUITY MARKET-DATA FEED RESTORED` + `DATA_FEED_RESTORED` alert | A fresh cycle returned; state cleared and normal processing resumed in that cycle | Informational — no action |
 | No new entries, market open, no staleness in the log | `hmm.min_confidence` not met, or a risk check rejected the signal | Check status and the risk-rejection reason |
+| No new BUYs, `quote_unavailable` in the log | The execution-quote gate could not obtain a quote — fetch error, provider failure, or no quote returned (R2-B2b) | Verify market-data connectivity. **Reductions, stop tightening, closing and liquidation all remain available** |
+| No new BUYs, `quote_invalid` | The feed returned a structurally impossible quote — zero/negative/NaN price, crossed book, or missing/naive/future timestamp | The feed is internally inconsistent, not merely slow. Investigate the provider before resuming new exposure |
+| No new BUYs, `quote_stale` | The quote was older than its asset-class bound (equity 15 s, crypto 300 s) | The feed works but is behind. Check connectivity and clock skew |
+| No new BUYs, `spread_too_wide` | The market is wider than the configured bound (equity 100 bps, crypto per-symbol) | Usually a genuine market condition. For equities see the IEX caveat below before assuming a real dislocation |
+| No new BUYs, `spread_threshold_missing` | No spread threshold applies — an unconfigured crypto pair, or a malformed policy | Should be unreachable: startup validates the policy. Add the missing `risk.crypto_max_spread_bps` entry and restart |
+| `EXECUTION-QUOTE GATE` warning + `ORDER_REJECTED` alert | 3 consecutive BUY refusals for the same symbol *and* reason | New exposure was blocked from refusal #1; this is the persistence threshold. One successful BUY clears the state |
 | Flicker mode active | Rapid regime changes detected | Wait — system auto-recovers when regime stabilizes |
 | Duplicate PID file on startup | Previous crash; stale PID | Verify no process running, delete PID file, restart |
 
@@ -505,3 +511,74 @@ Review all three outputs before considering live trading.
 | `logs/trades.log` | All trade executions |
 | `logs/alerts.log` | All alert events |
 | `logs/regime.log` | Regime detection changes |
+
+
+---
+
+## 13. Execution-Quote Gate (R2-B2b)
+
+Every **BUY / new-exposure** decision must present one fresh, structurally valid quote whose
+spread is inside the configured bound. **SELL / reduction decisions bypass the gate entirely.**
+
+```
+BUY:   one decision-time quote → structural validation → freshness validation
+       → spread assessment → RiskDecision → execution may proceed
+SELL:  no quote fetched, no gate, no network
+```
+
+The SELL bypass is a safety property, not a shortcut: **a bad feed or a wide market must never
+trap the system in exposure it is trying to reduce.** It is sound only because the strategy is
+long-only (`Direction` is `LONG` or `FLAT`), so a sell can never be opening a position. It matches
+the R2-A3 backstop, which is likewise BUY-only, and `execute_rebalance`, which drops buy legs while
+keeping sell legs.
+
+Also unaffected, and deliberately so: trailing-stop tightening, `close_position`,
+`close_all_positions`, and the circuit-breaker liquidation path. None of these route through the
+risk chain, so the gate cannot reach them.
+
+### Thresholds
+
+| | Bound | What it means |
+|---|---|---|
+| Equity spread | **100 bps** | A **provisional IEX gross-dislocation backstop** — *not* an execution-cost limit |
+| Crypto spread | **BTC/USD 15, ETH/USD 15, SOL/USD 25 bps** | Per-symbol execution-cost gates |
+| Equity quote age | 15 s | Execution-recency bound |
+| Crypto quote age | 300 s | Coarse feed-outage backstop |
+
+**Why equity is only a backstop.** This account has no SIP entitlement, so the only real-time
+equity book available is single-venue IEX. Measured 2026-09-08, IEX spread ran 1.4×–30.8× wider
+than the consolidated book, *varying by symbol* (TSLA showed 75.6 bps on IEX against 2.5 bps
+consolidated). No single bps number read on that book can express execution cost, so 100 bps is set
+to catch a genuinely broken or dislocated quote and nothing finer. **A `spread_too_wide` refusal on
+an equity therefore means "this IEX book looks dislocated", not "this trade is too expensive."**
+Crypto has no such problem — Alpaca's single `us` feed *is* the book the order crosses — so crypto
+thresholds are real cost gates.
+
+An unconfigured crypto pair is **refused**, never given a default: an unknown pair may be far less
+liquid than the measured three, and the only symptom of a wrong inherited bound is bad fills.
+
+### Repeated refusals
+
+Refusals are counted per **(symbol, reason)**, session-scoped and never persisted. At **3**
+consecutive refusals a single `EXECUTION-QUOTE GATE` WARNING and one `ORDER_REJECTED` alert fire;
+they do **not** repeat at 4, 5, 6. Reasons and symbols are independent — a wide SOL book will not
+silence a stale BTC feed, and a stale quote is never counted together with a wide one.
+
+**One successful BUY gate passage clears all quote/spread degradation state for that symbol** —
+counters and the alert latch. A quote that is fresh *and* narrow means every quote fault for that
+symbol has cleared, and an approved decision cannot report which individual reason recovered. A
+SELL clears nothing, so routine reductions cannot hide a persistently unusable feed.
+
+Every individual refusal is recorded durably via `log_rejection` (symbol, side, reason, proposed
+weight, regime) even when no alert fires.
+
+### What the gate does NOT guarantee
+
+**B2 guarantees quote and spread quality at RiskDecision time only. It says nothing about
+conditions at actual fill or retry time.**
+
+Orders are still submitted as limit orders priced off `signal.entry_price` (the bar close, not the
+quote), poll for up to `order_timeout_seconds` (30 s), and then retry as an **unpriced market
+order**. The equity quote-age bound (15 s) is deliberately shorter than that timeout, so a quote
+validated at decision time can age out mid-flight. **Closing that gap — re-validating and bounding
+the retry — is R2-B3 and has not landed.**

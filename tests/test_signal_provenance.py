@@ -1119,8 +1119,12 @@ class TestBoundary:
         from core.risk_manager import RiskManager
         assert "sector_exposure={}" in inspect.getsource(
             Orchestrator._build_portfolio_state)
-        assert "if signal.ask <= 0 or signal.bid <= 0" in inspect.getsource(
-            RiskManager.check_spread)
+        # R2-B2b replaced check_spread's fail-open guard with a fail-closed
+        # gate that consumes a QuoteVerdict. The boundary this test defends
+        # is that THIS step did not touch it, so pin the post-B2b shape.
+        assert "assess_spread" in inspect.getsource(RiskManager.check_spread)
+        assert "if signal.ask <= 0 or signal.bid <= 0" not in \
+            inspect.getsource(RiskManager.check_spread)
 
     def test_crypto_partial_bar_policy_unchanged(self):
         from core.orchestrator import Orchestrator

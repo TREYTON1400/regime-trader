@@ -1,4 +1,6 @@
 """tests/conftest.py — Shared fixtures and markers for the full test suite."""
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -6,7 +8,54 @@ from unittest.mock import MagicMock
 
 from core.feature_engineering import FeatureEngineer
 from core.hmm_engine import HMMEngine
+from core.market_data import Quote
 from core.risk_manager import PortfolioState
+
+
+# ---------------------------------------------------------------------------
+# Offline execution-quote fakes (R2-B2b)
+#
+# RiskManager's quote gate needs an injected `symbol -> Quote` callable for
+# every BUY. These build one with no client, no MarketData and no network, so
+# the whole suite stays offline. Anything that wants to exercise a REFUSAL
+# injects its own failing fetcher instead.
+# ---------------------------------------------------------------------------
+
+def make_quote(symbol="SPY", bid=399.50, ask=400.50, age_seconds=1.0,
+               now=None):
+    """One structurally valid, fresh, narrow Quote.
+
+    Default is ~25 bps on a $400 mid -- comfortably inside the 100 bps equity
+    backstop, so it passes the gate without sitting near any boundary.
+    """
+    base = now if now is not None else datetime.now(timezone.utc)
+    mid = (ask + bid) / 2.0
+    spread = ask - bid
+    return Quote(
+        symbol=symbol, bid=bid, ask=ask, mid=mid, spread=spread,
+        spread_pct=(spread / mid if mid > 0 else float("nan")),
+        quote_asof=pd.Timestamp(base) - pd.Timedelta(seconds=age_seconds),
+    )
+
+
+def quote_fetcher(**overrides):
+    """A fetcher returning a good quote for any symbol asked about.
+
+    Crypto symbols get crypto-shaped prices so a caller does not have to
+    think about which asset class it is exercising.
+    """
+    def _fetch(symbol):
+        if overrides:
+            return make_quote(symbol=symbol, **overrides)
+        if "/" in str(symbol):
+            return make_quote(symbol=symbol, bid=61_000.0, ask=61_060.0)
+        return make_quote(symbol=symbol)
+    return _fetch
+
+
+@pytest.fixture
+def good_quote_fetcher():
+    return quote_fetcher()
 
 
 # ---------------------------------------------------------------------------
@@ -35,6 +84,7 @@ def full_config(tmp_path):
         "broker": {
             "paper_trading": True,
             "symbols": ["SPY"],
+            "crypto_symbols": ["BTC/USD"],
             "timeframe": "1Day",
         },
         "hmm": {
@@ -81,6 +131,12 @@ def full_config(tmp_path):
             "correlation_lookback_days": 60,
             "leverage_min_confidence": 0.55,
             "leverage_max_flicker_rate": 0.30,
+            # Execution spread policy (R2-B2a). Present so RiskManager's
+            # R2-B2b quote gate resolves a usable threshold; without it the
+            # gate correctly refuses every BUY as SPREAD_THRESHOLD_MISSING.
+            # Every crypto symbol in broker.crypto_symbols needs an entry.
+            "equity_max_spread_bps": 100,
+            "crypto_max_spread_bps": {"BTC/USD": 15},
         },
         "backtest": {
             "slippage_pct": 0.0005,

@@ -84,6 +84,12 @@ INTRADAY = datetime(2026, 9, 14, 17, 29, 59, tzinfo=timezone.utc)
 _UNSET = object()
 
 
+def _utcnow():
+    """Real current UTC, for the few B2b activation tests that drive
+    RiskManager's own clock rather than a pinned instant."""
+    return datetime.now(timezone.utc)
+
+
 def _q(*, bid=399.50, ask=400.50, age_seconds=1.0, symbol="SPY",
        asof=_UNSET, now=NOW, spread_pct=_UNSET):
     """
@@ -1007,22 +1013,28 @@ class TestConfig:
             quote_age_bounds_from_config(
                 {"risk": {"crypto_quote_max_age_seconds": 0}})
 
-    def test_51e_config_validation_is_not_wired_into_startup(self):
+    def test_51e_quote_age_ingestion_is_wired_into_riskmanager_only(self):
         """
-        B1 must be behaviour-neutral, so the ingestion helper has no
-        production caller yet. B2 activates it.
+        B1 kept the ingestion helper unwired because it had no reader. B2b
+        gives it one: RiskManager resolves both age bounds once at
+        construction and hands them to assert_quote_usable at gate time.
+
+        It is still NOT wired into main.py or the executor. Only the spread
+        policy is validated at process startup (R2-B2a), because only that
+        has a cross-check worth failing startup over -- a tradable crypto
+        pair with no bound. The age bounds have module defaults for both
+        asset classes, so a missing key cannot leave a symbol unjudgeable.
         """
-        for path in ("core/orchestrator.py", "core/risk_manager.py",
-                     "core/order_executor.py", "main.py"):
-            try:
-                code = _code_only(_read(path))
-            except FileNotFoundError:
-                continue
+        risk = _code_only(_read("core/risk_manager.py"))
+        assert "quote_age_bounds_from_config" in risk
+
+        for path in ("core/order_executor.py", "main.py"):
+            code = _code_only(_read(path))
             for token in ("quote_age_bounds_from_config",
                           "validate_quote_max_age_seconds",
                           "equity_quote_max_age_seconds",
                           "crypto_quote_max_age_seconds"):
-                assert token not in code, f"{token} wired into {path} in B1"
+                assert token not in code, f"{token} wired into {path}"
 
 
 # ===========================================================================
@@ -1221,16 +1233,31 @@ class TestSeparation:
 
 class TestBehaviorPreservation:
 
-    def test_60_zero_production_quote_callers(self):
-        for path in ("core/orchestrator.py", "core/risk_manager.py",
-                     "core/order_executor.py", "core/hmm_engine.py",
+    def test_60_exactly_one_production_validator_caller(self):
+        """
+        B2b activates B1. `assert_quote_usable` gains exactly ONE caller --
+        RiskManager -- and `get_latest_quote` is named only by the
+        Orchestrator, which injects it. Everything else stays clear, so the
+        gate cannot be duplicated or bypassed per call site.
+        """
+        risk = _code_only(_read("core/risk_manager.py"))
+        assert "assert_quote_usable" in risk
+        assert risk.count("assert_quote_usable(") == 1, (
+            "one call site only: a second would mean a second quote"
+        )
+
+        orc = _code_only(_read("core/orchestrator.py"))
+        assert "get_latest_quote" in orc, "the Orchestrator injects it"
+        assert "assert_quote_usable" not in orc, (
+            "the Orchestrator must not validate quotes inline"
+        )
+
+        for path in ("core/order_executor.py", "core/hmm_engine.py",
                      "core/regime_strategies.py", "core/position_tracker.py",
                      "core/backtester.py"):
             code = _code_only(_read(path))
-            assert "get_latest_quote" not in code
-            assert "assert_quote_usable" not in code, (
-                f"{path} calls the B1 validator; activation is R2-B2"
-            )
+            assert "get_latest_quote" not in code, path
+            assert "assert_quote_usable" not in code, path
 
     def test_61_orchestrator_decision_methods_unchanged(self):
         from core.orchestrator import Orchestrator
@@ -1266,34 +1293,40 @@ class TestBehaviorPreservation:
         assert "quote_asof" not in names, "TradeSignal.quote_asof is R2-B3"
         assert {"market_data_asof", "regime_asof", "bid", "ask"} <= names
 
-    def test_64_check_spread_remains_fail_open(self):
-        from core.risk_manager import RiskManager, TradeSignal
+    def test_64_check_spread_is_now_fail_closed(self):
+        """The fail-open absence guard and the local percentage threshold are
+        both gone; it consumes a QuoteVerdict and delegates to
+        spread_policy."""
+        from core.risk_manager import RiskManager
         code = _code_only(RiskManager.check_spread)
-        guard = "if signal.ask <= 0 or signal.bid <= 0:"
-        assert guard in code
-        assert code.split(guard, 1)[1].lstrip().startswith("return True")
-        assert "side" not in code
-        rm = RiskManager({"risk": {"max_spread_pct": 0.005}})
-        mk = lambda **k: TradeSignal(symbol="SPY", entry_price=400.0,
-                                     stop_loss=380.0, proposed_weight=0.1, **k)
-        for side in ("buy", "sell"):
-            assert rm.check_spread(mk(side=side)) is True
-        assert rm.check_spread(mk(side="buy", bid=390.0, ask=420.0)) is False
+        assert "if signal.ask <= 0 or signal.bid <= 0:" not in code
+        assert "return True" not in code
+        assert "max_spread_pct" not in code
+        assert "assess_spread" in code
 
-    def test_64b_a_quote_b1_refuses_still_passes_check_spread(self):
+    def test_64b_a_quote_b1_refuses_now_refuses_production(self):
         """
-        The clearest statement of B1's inertness: the very quote B1 refuses
-        is still accepted by the production spread path, because nothing
-        connects them yet.
+        The inverse of B1's inertness pin. The very quote B1 refuses is now
+        refused by the production risk chain, with the STRUCTURAL reason --
+        not the spread one, because structure settles first.
         """
-        from core.risk_manager import RiskManager, TradeSignal
+        from core.risk_manager import (PortfolioState, RejectionReason,
+                                       RiskManager, TradeSignal)
         with pytest.raises(InvalidQuoteError):
             assert_quote_usable(_q(bid=0.0, ask=0.0), now=NOW,
                                 is_crypto=False)
-        rm = RiskManager({"risk": {"max_spread_pct": 0.005}})
-        assert rm.check_spread(TradeSignal(
-            symbol="SPY", side="buy", entry_price=400.0, stop_loss=380.0,
-            proposed_weight=0.1)) is True
+
+        cfg = {"broker": {"crypto_symbols": []},
+               "risk": {"equity_max_spread_bps": 100,
+                        "crypto_max_spread_bps": {}}}
+        rm = RiskManager(cfg, quote_fetcher=lambda _s: _q(bid=0.0, ask=0.0,
+                                                          now=_utcnow()))
+        decision = rm.validate_signal(
+            TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
+                        stop_loss=380.0, proposed_weight=0.1),
+            PortfolioState(equity=100_000, buying_power=100_000))
+        assert decision.approved is False
+        assert decision.reason == RejectionReason.QUOTE_INVALID
 
     def test_65_order_executor_unchanged(self):
         code = _code_only(_read("core/order_executor.py"))
@@ -1302,13 +1335,15 @@ class TestBehaviorPreservation:
                       "QuoteVerdict"):
             assert token not in code, f"{token} reached the executor"
 
-    def test_66_no_order_rejected_alert_wiring(self):
-        code = _code_only(_read("core/orchestrator.py"))
-        assert "order_rejected" not in code, (
-            "wiring the existing ORDER_REJECTED hook belongs to R2-B2"
-        )
+    def test_66_order_rejected_hook_is_wired(self):
+        """B2b wires the pre-existing hook, in the Orchestrator (which owns
+        alert_manager) rather than in RiskManager."""
+        orc = _code_only(_read("core/orchestrator.py"))
+        assert "order_rejected" in orc
+        assert "_record_quote_gate_outcome" in orc
+        assert "order_rejected" not in _code_only(_read("core/risk_manager.py"))
 
-    def test_67_spread_policy_exists_but_enforces_nothing(self):
+    def test_67_spread_policy_exists_and_is_enforced(self):
         """
         Was "no crypto spread threshold". R2-B2a adds the policy, so the
         existence half inverts -- but the INERTNESS half is what this class is
@@ -1320,16 +1355,14 @@ class TestBehaviorPreservation:
         assert cfg["risk"]["crypto_max_spread_bps"] == {
             "BTC/USD": 15, "ETH/USD": 15, "SOL/USD": 25}
 
-        # ...and nothing in the decision path reads it.
-        for path in ("core/orchestrator.py", "core/risk_manager.py",
-                     "core/order_executor.py"):
+        # ...and R2-B2b enforces it, in RiskManager only.
+        risk = _code_only(_read("core/risk_manager.py"))
+        assert "assess_spread" in risk
+        for path in ("core/orchestrator.py", "core/order_executor.py"):
             code = _code_only(_read(path))
-            for token in ("spread_policy", "SpreadPolicy", "assess_spread",
-                          "equity_max_spread_bps", "crypto_max_spread_bps",
-                          "validate_spread_policy"):
-                assert token not in code, (
-                    f"{token} reached {path} in B2a; activation is R2-B2b"
-                )
+            for token in ("assess_spread", "equity_max_spread_bps",
+                          "crypto_max_spread_bps", "validate_spread_policy"):
+                assert token not in code, f"{token} reached {path}"
 
     def test_68_limit_pricing_unchanged(self):
         from core.order_executor import OrderExecutor
@@ -1373,12 +1406,24 @@ class TestBehaviorPreservation:
                           "validate_quote_max_age_seconds"):
                 assert token not in code, f"{token} leaked into {path}"
 
-    def test_70c_pre_b2_markers_untouched(self):
-        assert "bid=0.0, ask=0.0)) is True" in _read("tests/test_risks.py")
-        for f in ("tests/test_feed_health.py",
+    def test_70c_pre_b2_markers_are_retired_and_b3_markers_survive(self):
+        """
+        The pre-B2 markers asserted the inert state and had to go WITH the
+        activation -- they were the evidence B2 had not landed. What must
+        survive is the B3 boundary marker, which is a different claim and is
+        still true.
+        """
+        for f in ("tests/test_risks.py", "tests/test_feed_health.py",
                   "tests/test_signal_provenance.py"):
+            src = _read(f)
+            assert "bid=0.0, ask=0.0)) is True" not in src, (
+                f"{f} still pins the fail-open spread check"
+            )
             assert ('assert "if signal.ask <= 0 or signal.bid <= 0" in '
-                    'inspect.getsource(') in _read(f)
+                    'inspect.getsource(') not in src, (
+                f"{f} still pins the removed guard"
+            )
+        # B3 boundary: TradeSignal.quote_asof stays absent.
         assert ('assert "quote_asof" not in fields'
                 in _read("tests/test_regime_freshness.py"))
 

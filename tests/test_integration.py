@@ -42,6 +42,8 @@ from core.performance import PerformanceAnalyzer
 from core.logger import TradeLogger
 from core.alerts import AlertManager
 
+from tests.conftest import quote_fetcher
+
 
 # ---------------------------------------------------------------------------
 # Module-level helpers
@@ -167,7 +169,8 @@ class TestFullPipelineDryRun:
         RiskManager.validate_signal() must return a RiskDecision for any signal,
         and the decision's approved field must be a boolean.
         """
-        rm = RiskManager(config=full_config, market_data=None)
+        rm = RiskManager(config=full_config, market_data=None,
+                         quote_fetcher=quote_fetcher())
         signal = TradeSignal(
             symbol="SPY",
             side="buy",
@@ -189,7 +192,8 @@ class TestFullPipelineDryRun:
         A well-formed signal with a small weight and valid stop-loss should be
         approved, with reason == RejectionReason.APPROVED.
         """
-        rm = RiskManager(config=full_config, market_data=None)
+        rm = RiskManager(config=full_config, market_data=None,
+                         quote_fetcher=quote_fetcher())
         signal = TradeSignal(
             symbol="SPY",
             side="buy",
@@ -230,7 +234,8 @@ class TestFullPipelineDryRun:
                 is_flickering=False,
             )
 
-            rm = RiskManager(config=full_config, market_data=None)
+            rm = RiskManager(config=full_config, market_data=None,
+                         quote_fetcher=quote_fetcher())
             portfolio = PortfolioState(
                 equity=100_000.0,
                 buying_power=100_000.0,
@@ -343,7 +348,8 @@ class TestRiskStress:
         result in the second signal being rejected with DUPLICATE_SIGNAL.
         """
         lock = str(tmp_path / "trading_halted.lock")
-        rm = RiskManager(config=full_config, market_data=None, lock_file_path=lock)
+        rm = RiskManager(config=full_config, market_data=None,
+                         lock_file_path=lock, quote_fetcher=quote_fetcher())
 
         signal = TradeSignal(
             symbol="SPY",
@@ -389,7 +395,8 @@ class TestRiskStress:
             f"status={cb.status}"
         )
 
-        rm = RiskManager(config=full_config, market_data=None, lock_file_path=lock)
+        rm = RiskManager(config=full_config, market_data=None,
+                         lock_file_path=lock, quote_fetcher=quote_fetcher())
         rm.circuit_breaker = cb  # inject the already-halted breaker
 
         signal = TradeSignal(
@@ -413,7 +420,8 @@ class TestRiskStress:
         STOP_LOSS_TRIGGERED (step 3 of the 15-step validation chain).
         """
         lock = str(tmp_path / "trading_halted.lock")
-        rm = RiskManager(config=full_config, market_data=None, lock_file_path=lock)
+        rm = RiskManager(config=full_config, market_data=None,
+                         lock_file_path=lock, quote_fetcher=quote_fetcher())
 
         signal = TradeSignal(
             symbol="SPY",

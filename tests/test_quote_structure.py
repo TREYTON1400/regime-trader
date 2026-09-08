@@ -17,11 +17,45 @@ What B0 is, and therefore what these tests pin:
     structural trading policy beyond what cannot be represented, and no
     spread policy (R2-B2).
 
-And what B0 is NOT, which the final group pins just as hard: no trading
-behaviour may change. The spread check must still be inert, production
-bid/ask must still be 0.0/0.0, and `get_latest_quote` must still have zero
-trading-decision callers. Those assertions are the evidence that B0 was
-foundational, so they are tests rather than prose.
+The final group originally pinned that B0 changed NO trading behaviour --
+the spread check inert, production bid/ask 0.0/0.0, and `get_latest_quote`
+with zero trading-decision callers. Those were true of B0 and are no longer
+true of the repository, so they have been flipped to pin the current
+checkpoint instead. Superseded scope, deliberately, and recorded rather than
+deleted: the whole point of those assertions was to say WHEN each layer
+became load-bearing.
+
+Where the R2-B series now stands:
+
+  * B0  normalizes quote structure and provenance (this file's subject).
+  * B1  validates a quote's structural and freshness properties, returning a
+        QuoteVerdict.
+  * B2a defines and validates the execution spread policy
+        (`core/spread_policy.py`), enforcing nothing.
+  * B2b ACTIVATES the gate for BUY / new exposure: one decision-time quote,
+        B1 validation, then B2 spread assessment, then a RiskDecision.
+
+So the two statements this docstring used to make have inverted, and the
+successor tests say so:
+
+  * `Orchestrator._signal_to_trade_signal` STILL initialises bid/ask to
+    0.0/0.0, but that now means "no evidence yet" rather than "spread is
+    inert". Successful B1+B2 validation REPLACES both fields with the
+    validated bid/ask from the verdict; a refusal leaves them untouched, so
+    a partially trusted pair can never escape the gate.
+  * `get_latest_quote` now has exactly ONE production mention -- the
+    Orchestrator injecting it into RiskManager as the gate's evidence
+    source. RiskManager itself holds an opaque callable and never names it.
+
+SELL / REDUCTION bypasses the gate entirely and fetches no quote, because a
+bad feed or a wide market must never trap the bot in exposure it is trying
+to shed. That is sound only because the strategy is long-only; the no-SHORT
+assumption is pinned in tests/test_quote_gate.py.
+
+`core/order_executor.py` remains untouched. B2 guarantees quote and spread
+quality at RiskDecision time only -- limit pricing, the 30s timeout and the
+unpriced market retry are unchanged, and execution-time retry protection
+belongs to R2-B3.
 """
 
 import ast
@@ -752,16 +786,24 @@ class TestSymbolKey:
 
 class TestBehaviorPreservation:
 
-    def test_38_zero_production_trading_decision_callers(self):
-        for path in ("core/orchestrator.py", "core/risk_manager.py",
-                     "core/order_executor.py", "core/hmm_engine.py",
-                     "core/regime_strategies.py", "core/position_tracker.py",
-                     "core/backtester.py"):
+    def test_38_get_latest_quote_named_only_where_it_is_injected(self):
+        """
+        B0 forbade every production caller. R2-B2b adds exactly one mention:
+        the Orchestrator passes the bound method to RiskManager as the gate's
+        evidence source. RiskManager itself never names it -- it holds an
+        opaque callable -- which is what keeps the risk layer independent of
+        the retrieval layer.
+        """
+        orc = _code_only(_read("core/orchestrator.py"))
+        assert "quote_fetcher=self.market_data.get_latest_quote" in orc
+        assert orc.count("get_latest_quote") == 1, (
+            "one injection point; a second would mean a second fetch path"
+        )
+        for path in ("core/risk_manager.py", "core/order_executor.py",
+                     "core/hmm_engine.py", "core/regime_strategies.py",
+                     "core/position_tracker.py", "core/backtester.py"):
             code = _code_only(_read(path))
-            assert "get_latest_quote" not in code, (
-                f"{path} gained a quote caller in B0; wiring belongs to "
-                f"R2-B2/B3"
-            )
+            assert "get_latest_quote" not in code, path
 
     def test_38b_only_market_data_internals_call_it(self):
         """Positive control: the method is not dead-lettered either -- the
@@ -777,62 +819,76 @@ class TestBehaviorPreservation:
         assert "quote_asof" not in code
         assert "get_latest_quote" not in code
 
-    def test_40_check_spread_unchanged(self):
+    def test_40_check_spread_is_fail_closed_and_verdict_driven(self):
         """
-        The pre-B2 rule must be intact in BOTH halves: the guard condition
-        AND the fail-open `return True` beneath it. Asserting only the guard
-        text is not enough -- a control that keeps the `if` and changes just
-        the return inverts the semantics while leaving the guard line
-        matching, which is exactly the kind of near-miss that made earlier
-        source-text assertions pass for the wrong reason.
+        BOTH halves of the pre-B2 rule are gone: the absence-passes guard AND
+        the `return True` beneath it. It also no longer re-derives spread --
+        one formula, in spread_policy -- and it takes a QuoteVerdict, so it
+        cannot be called with an unvalidated quote at all.
         """
+        import inspect as _inspect
         from core.risk_manager import RiskManager
         code = _code_only(RiskManager.check_spread)
-        assert "if signal.ask <= 0 or signal.bid <= 0:" in code, (
-            "the pre-B2 absence-passes guard must still be in place; "
-            "inverting it is R2-B2's job, not B0's"
+        assert "if signal.ask <= 0 or signal.bid <= 0:" not in code
+        assert "return True" not in code
+        assert "(signal.ask - signal.bid) / mid" not in code, (
+            "the duplicated spread arithmetic must be gone"
         )
-        guard = code.split("if signal.ask <= 0 or signal.bid <= 0:", 1)[1]
-        assert guard.lstrip().startswith("return True"), (
-            "absence must still PASS unconditionally; the returned value is "
-            "the semantics, not the guard"
-        )
-        assert "(signal.ask - signal.bid) / mid" in code
-        assert "quote" not in code.lower()
-        assert "side" not in code, (
-            "side-awareness in check_spread is R2-B2's change"
-        )
+        assert "assess_spread" in code
+        assert list(_inspect.signature(
+            RiskManager.check_spread).parameters) == ["self", "verdict"]
 
-    def test_40b_check_spread_is_behaviourally_inert(self):
-        """Behavioural companion to test 40. Absence must pass for BOTH
-        sides -- a control that made only BUY refuse would leave every
-        source-text assertion satisfied."""
-        from core.risk_manager import RiskManager, TradeSignal
-        rm = RiskManager({"risk": {"max_spread_pct": 0.005}})
+    def test_40b_the_gate_is_fail_closed_for_buy_and_skipped_for_sell(self):
+        """
+        Behavioural companion to test 40, and the core B2b invariant. The
+        same broken quote environment refuses a BUY and leaves a SELL alone,
+        because a reduction must never be blocked by bad market data.
+        """
+        from core.risk_manager import (PortfolioState, RejectionReason,
+                                       RiskManager, TradeSignal)
+        cfg = {"broker": {"crypto_symbols": []},
+               "risk": {"equity_max_spread_bps": 100,
+                        "crypto_max_spread_bps": {}}}
+        calls = []
 
-        for side in ("buy", "sell"):
-            sig = TradeSignal(symbol="SPY", side=side, entry_price=400.0,
-                              stop_loss=380.0, proposed_weight=0.1)
-            assert sig.bid == 0.0 and sig.ask == 0.0
-            assert rm.check_spread(sig) is True, (
-                f"absence must still pass for side={side} until R2-B2"
-            )
+        def _boom(symbol):
+            calls.append(symbol)
+            raise RuntimeError("feed down")
 
-    def test_40c_check_spread_still_rejects_a_genuinely_wide_spread(self):
-        """Reachability control: 40 and 40b assert that a check PASSES, and a
-        check that could never reject would satisfy them vacuously."""
-        from core.risk_manager import RiskManager, TradeSignal
-        rm = RiskManager({"risk": {"max_spread_pct": 0.005}})
-        wide = TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
-                           stop_loss=380.0, proposed_weight=0.1,
-                           bid=390.0, ask=420.0)
-        assert rm.check_spread(wide) is False
-        tight = TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
-                            stop_loss=380.0, proposed_weight=0.1,
-                            bid=399.5, ask=400.5)
-        assert rm.check_spread(tight) is True
+        rm = RiskManager(cfg, quote_fetcher=_boom)
+        port = PortfolioState(equity=100_000, buying_power=100_000)
 
-    def test_41_production_bid_ask_still_zero(self):
+        buy = TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
+                          stop_loss=380.0, proposed_weight=0.1)
+        d_buy = rm.validate_signal(buy, port)
+        assert d_buy.approved is False
+        assert d_buy.reason == RejectionReason.QUOTE_UNAVAILABLE
+        assert calls == ["SPY"], "BUY fetches exactly once"
+
+        sell = TradeSignal(symbol="SPY", side="sell", entry_price=400.0,
+                           stop_loss=420.0, proposed_weight=0.1)
+        d_sell = rm.validate_signal(sell, port)
+        assert d_sell.reason != RejectionReason.QUOTE_UNAVAILABLE
+        assert calls == ["SPY"], "SELL must not fetch a quote at all"
+
+    def test_40c_the_gate_can_actually_approve(self):
+        """Reachability control: 40/40b assert refusals, and a gate that
+        could never approve would satisfy them vacuously."""
+        from core.risk_manager import (PortfolioState, RejectionReason,
+                                       RiskManager, TradeSignal)
+        from tests.conftest import quote_fetcher
+        cfg = {"broker": {"crypto_symbols": []},
+               "risk": {"equity_max_spread_bps": 100,
+                        "crypto_max_spread_bps": {}}}
+        rm = RiskManager(cfg, quote_fetcher=quote_fetcher())
+        d = rm.validate_signal(
+            TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
+                        stop_loss=380.0, proposed_weight=0.1),
+            PortfolioState(equity=100_000, buying_power=100_000))
+        assert d.approved is True, d.message
+        assert d.reason == RejectionReason.APPROVED
+
+    def test_41_validated_bid_ask_reach_the_signal_only_on_success(self):
         from core.risk_manager import RiskManager, TradeSignal
         from core.orchestrator import Orchestrator
 
@@ -859,21 +915,40 @@ class TestBehaviorPreservation:
         orc._current_regime_asof = pd.Timestamp("2026-09-04 20:00:00+00:00")
         ts = Orchestrator._signal_to_trade_signal(orc, _Sig())
 
+        # _signal_to_trade_signal is UNCHANGED and still emits 0.0/0.0. What
+        # R2-B2b changed is what happens NEXT: the gate fetches a quote and
+        # overwrites bid/ask from the validated verdict, so 0.0/0.0 is now
+        # the pre-validation state rather than the value the executor sees.
         assert ts.bid == 0.0 and ts.ask == 0.0, (
-            "RiskManager must still receive exactly the values it received "
-            "before B0"
+            "the constructor must not fabricate quote evidence; it is "
+            "populated only after validation succeeds"
         )
-        rm = _Probe({"risk": {}})
-        assert rm.check_spread(ts) is True
-        assert captured == {"bid": 0.0, "ask": 0.0}
 
-        # Same values, BUY side, through the real validate_signal entry
-        # point: the production pair must still pass step 5 regardless of
-        # side until R2-B2 changes the rule.
-        buy = TradeSignal(symbol="SPY", side="buy", entry_price=ts.entry_price,
-                          stop_loss=ts.stop_loss, proposed_weight=0.1,
-                          bid=ts.bid, ask=ts.ask)
-        assert RiskManager({"risk": {}}).check_spread(buy) is True
+        from core.risk_manager import PortfolioState
+        from tests.conftest import quote_fetcher
+        cfg = {"broker": {"crypto_symbols": []},
+               "risk": {"equity_max_spread_bps": 100,
+                        "crypto_max_spread_bps": {}}}
+        port = PortfolioState(equity=100_000, buying_power=100_000)
+
+        # Successful gate passage populates the validated evidence.
+        good = TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
+                           stop_loss=380.0, proposed_weight=0.1)
+        assert (good.bid, good.ask) == (0.0, 0.0)
+        d = RiskManager(cfg, quote_fetcher=quote_fetcher()).validate_signal(
+            good, port)
+        assert d.approved is True, d.message
+        assert good.bid == 399.50 and good.ask == 400.50, (
+            "validated bid/ask must reach the TradeSignal"
+        )
+
+        # A refusal leaves them untouched -- a partially populated signal
+        # must never escape the gate.
+        bad = TradeSignal(symbol="SPY", side="buy", entry_price=400.0,
+                          stop_loss=380.0, proposed_weight=0.1)
+        RiskManager(cfg, quote_fetcher=lambda _s: None).validate_signal(
+            bad, port)
+        assert (bad.bid, bad.ask) == (0.0, 0.0)
 
     def test_42_order_executor_unchanged(self):
         code = _code_only(_read("core/order_executor.py"))
@@ -938,55 +1013,36 @@ class TestBehaviorPreservation:
             "survive B0 untouched"
         )
 
-    def test_46_max_spread_pct_retired_from_config_but_vestigial_in_code(self):
+    def test_46_max_spread_pct_fully_retired(self):
         """
-        R2-B2a retires the config key. It deliberately does NOT delete
-        `RiskManager._max_spread_pct`, because that attribute is read by
-        `check_spread`, and touching either would change the live check --
-        which is R2-B2b's job and is pinned inert by test_40/test_64.
-
-        So the attribute survives on its own hardcoded 0.005 fallback. That
-        is behaviour-IDENTICAL to before (the key it read carried the same
-        0.005), and it is not a competing source of truth because it is
-        unreachable in production: `_signal_to_trade_signal` still passes
-        bid=0.0/ask=0.0, so `check_spread`'s fail-open guard returns True
-        before the threshold is ever compared. test_46c proves that.
+        R2-B2a retired the config key; R2-B2b removes the attribute and the
+        hardcoded fallback with it, since rewriting check_spread was the
+        blocker. There is now exactly one spread-policy source of truth:
+        core/spread_policy.py.
         """
         cfg = yaml.safe_load(_read("config/settings.yaml"))
-        assert "max_spread_pct" not in cfg["risk"], "retired in R2-B2a"
+        assert "max_spread_pct" not in cfg["risk"]
 
         from core.risk_manager import RiskManager
-        # Absent from config, the hardcoded fallback keeps the pre-B2a value.
-        assert RiskManager({"risk": {}})._max_spread_pct == 0.005
-        assert RiskManager(cfg)._max_spread_pct == 0.005
+        rm = RiskManager({"risk": {}})
+        assert not hasattr(rm, "_max_spread_pct"), (
+            "the vestigial threshold must be gone in B2b"
+        )
+        code = _code_only(_read("core/risk_manager.py"))
+        assert "max_spread_pct" not in code, "no fallback may survive"
 
-    def test_46c_vestigial_threshold_is_unreachable_in_production(self):
-        """
-        Companion to test_46: proves the surviving `_max_spread_pct` is not a
-        second live spread policy. The production bid/ask pair short-circuits
-        `check_spread` before the threshold matters, so its value cannot
-        affect any trade -- even set absurdly, it approves.
-        """
-        from core.risk_manager import RiskManager, TradeSignal
-        from core.orchestrator import Orchestrator
-
-        class _Sig:
-            symbol = "SPY"; direction = None; entry_price = 400.0
-            stop_loss = 380.0; position_size_pct = 0.1
-            regime_name = "x"; confidence = 0.9; leverage = 1.0
-            timestamp = None
-
-        orc = object.__new__(Orchestrator)
-        orc._current_regime_asof = None
-        ts = Orchestrator._signal_to_trade_signal(orc, _Sig())
-        assert (ts.bid, ts.ask) == (0.0, 0.0)
-
-        for absurd in (1e-9, 0.005, 1e9):
-            rm = RiskManager({"risk": {"max_spread_pct": absurd}})
-            assert rm.check_spread(ts) is True, (
-                "the vestigial threshold changed a production verdict; it "
-                "must remain unreachable until R2-B2b rewires check_spread"
-            )
+    def test_46c_exactly_one_spread_threshold_source(self):
+        """Companion to 46: the policy module is the only place a spread
+        threshold is defined or read."""
+        import core.spread_policy as sp
+        assert sp.EQUITY_MAX_SPREAD_BPS == 100.0
+        risk = _code_only(_read("core/risk_manager.py"))
+        assert "spread_bounds_from_config" in risk
+        assert "0.005" not in risk, "no legacy percentage may survive"
+        for path in ("core/orchestrator.py", "core/order_executor.py",
+                     "core/market_data.py", "core/data_freshness.py"):
+            code = _code_only(_read(path))
+            assert "assess_spread" not in code, path
 
     def test_46b_quote_error_types_stay_out_of_the_retrieval_layer(self):
         """
@@ -1037,25 +1093,24 @@ class TestBehaviorPreservation:
 # INERT-SPREAD TRIPWIRES  (must still hold -- evidence B2 has not landed)
 # ===========================================================================
 
-class TestPreB2Tripwires:
+class TestPostB2Tripwires:
+    """
+    Was TestPreB2Tripwires -- cross-file evidence that B2 had NOT landed.
+    B2b landed it, so these now pin the inverse: the pre-B2 markers are gone
+    from every file that carried one, while the B3 marker survives.
+    """
 
-    def test_test_risks_still_pins_absence_passes(self):
-        src = _read("tests/test_risks.py")
-        assert "def test_check_spread_no_bid_ask" in src
-        assert "bid=0.0, ask=0.0)) is True" in src, (
-            "this assertion IS the pre-B2 marker; B0 must not invert it"
-        )
-
-    def test_feed_health_still_marks_b2_not_landed(self):
-        src = _read("tests/test_feed_health.py")
-        assert 'assert "if signal.ask <= 0 or signal.bid <= 0" in inspect.getsource(' in src
-
-    def test_signal_provenance_still_marks_b2_not_landed(self):
-        src = _read("tests/test_signal_provenance.py")
-        assert 'assert "if signal.ask <= 0 or signal.bid <= 0" in inspect.getsource(' in src
+    def test_pre_b2_spread_markers_are_gone_everywhere(self):
+        for f in ("tests/test_risks.py", "tests/test_feed_health.py",
+                  "tests/test_signal_provenance.py"):
+            src = _read(f)
+            assert "bid=0.0, ask=0.0)) is True" not in src, f
+            assert ('assert "if signal.ask <= 0 or signal.bid <= 0" in '
+                    'inspect.getsource(') not in src, f
 
     def test_regime_freshness_still_marks_quote_asof_absent(self):
         src = _read("tests/test_regime_freshness.py")
         assert 'assert "quote_asof" not in fields' in src, (
-            "the R2-B marker in the A2 suite must survive B0 unflipped"
+            "TradeSignal.quote_asof is an R2-B3 boundary marker and must "
+            "survive B2b unflipped"
         )
