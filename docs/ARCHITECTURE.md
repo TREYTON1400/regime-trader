@@ -210,7 +210,19 @@ A six-state severity machine integrated into `RiskManager`. Severity can only es
 
 Handles all order creation, submission, modification, and cancellation. Only receives signals pre-approved by `RiskManager`.
 
-**Limit order flow.** Orders are submitted as limit orders at `mid_price ± limit_order_offset_pct` (0.1%). If the order is not filled within `order_timeout_seconds` (30s), it is cancelled. If `retry_as_market: true`, the order is resubmitted as a market order. This prevents getting stuck with stale limits in fast-moving markets.
+**Limit order flow.** Orders are submitted as limit orders. The two sides are priced from
+**different evidence**, and since R2-B4 that asymmetry is deliberate:
+
+| Path | Initial limit price | Evidence |
+|---|---|---|
+| **Production BUY** (`submit_order`) | `signal.ask`, **verbatim** | The B1/B2-validated **decision-time quote** |
+| **Production SELL** (`submit_order`) | `entry_price × (1 - limit_order_offset_pct)` | The daily **bar close** |
+| **Bracket** (`submit_bracket_order`, no production caller) | `entry_price × (1 ± limit_order_offset_pct)` | The daily **bar close** |
+
+`limit_order_offset_pct` (0.1%) therefore no longer prices production BUYs. If the order is not
+filled within `order_timeout_seconds` (30s) it is cancelled, order state is reconciled (R2-B3a), and
+at most **one** bounded retry follows — priced from a **new** validated quote for BUY (R2-B3b), or
+as a market order for SELL.
 
 **Bracket orders.** For new entries, the executor submits bracket orders (limit entry + stop-loss leg + take-profit leg) using Alpaca's `OrderClass.BRACKET`. The take-profit is set at `entry + rr_ratio × |entry - stop|` (default 2×R).
 
@@ -492,7 +504,7 @@ All values below are defaults from `config/settings.yaml`. Override by editing t
 |-----|---------|--------|
 | `broker.paper_trading` | `true` | `false` enables live order submission — change with extreme caution |
 | `broker.symbols` | SPY, QQQ, AAPL... (10) | Trading universe; first symbol drives bar events |
-| `broker.limit_order_offset_pct` | `0.001` | Limit price = mid ± 0.1%; wider offset fills faster but at worse price |
+| `broker.limit_order_offset_pct` | `0.001` | Offsets a **bar-derived** limit by 0.1%. Used by production **SELL** and the bracket path only — production BUYs are priced at the validated ask (R2-B4) |
 | `broker.order_timeout_seconds` | `30` | Unfilled limits are cancelled after this; market retry if `retry_as_market: true` |
 | `broker.default_rr_ratio` | `2.0` | Take-profit placed at 2R from entry; higher ratio improves expectancy at cost of fill rate |
 | `hmm.n_candidates` | `[3,4,5,6,7]` | Regime counts evaluated via BIC; wider range = longer training time |
@@ -920,11 +932,97 @@ bounds come from `RiskManager.quote_age_bounds()` rather than a second config in
 
 **An absent fetcher fails closed** — the BUY retry refuses rather than falling back to market.
 
+### Initial BUY pricing (R2-B4)
+
+The production initial BUY limit is the **B1/B2-validated decision-time ask, verbatim**:
+
+```
+initial BUY limit = signal.ask
+```
+
+**Why not the bar close.** `signal.entry_price` is a *daily* bar close whose R2-A3 admissibility
+bound is 7 days for equities and 26 hours for crypto, while `bid`/`ask` are bounded at 15 and 300
+seconds. Pricing new exposure from the older evidence when the newer evidence has already been
+fetched and validated was the defect B4 removed.
+
+**What was actually wrong, measured.** On 2026-09-08 across 80 equity samples with the market open,
+the previous `entry_price × 1.001` rule landed **below the live ask in 22% of cycles**. The cause was
+*not* mainly staleness — during RTH the daily bar updates live and tracked mid within ±15 bps. The
+dominant term was the **half-spread**: a fixed 10 bps offset covers half-spreads up to 10 bps, and
+IEX half-spreads ranged **0.20 bps (SPY) to 25.75 bps (AMD)** on one afternoon. The failure was
+per-name and deterministic — AMD 0/8 executable, TSLA 1/8, META 5/8, the other seven 8/8. GOOGL
+survived a 20.07 bps spread only because its bar close happened to sit 6.97 bps *above* mid, which
+is luck rather than protection.
+
+**Exact ask, no transformation.** No offset, buffer, `round()`, `ceil`, `floor`, `quantize`, or tick
+lookup. `round(ask, 2)` was measured to land *below* the ask for 3-decimal crypto asks
+(`78586.271 → 78586.27`; SOL `103.534 → 103.53`), which would under-price the very offer that was
+just validated. No authoritative tick contract exists — the SDK declares `price_increment` and
+documents nothing about it.
+
+**Same economic rule as the B3b retry, different evidence.** Both price at a validated ask. The
+initial order uses the B2 **decision-time** quote; the retry fetches a **new execution-time** quote
+and prices from `verdict.ask`. The retry must never read `signal.ask`: after a 30-second timeout and
+a confirmed cancellation the decision-time quote is dead evidence.
+
+**No re-fetch, no age re-check.** B2 fetched exactly one quote and the executor consumes that one —
+fetching again would recreate the "validate quote A, submit from quote B" hazard. Measured
+intra-decision latency from the B2 fetch to submission is **~1.2 s**, dominated by the step-14
+correlation work (`1 + N_positions` uncached `get_latest_bars` calls), so the stored quote can be
+~16.2 s old at submission against a 15 s equity bound. That is accepted because **a limit order caps
+price**: if the market moved up in that window the failure mode is a **non-fill**, after which B3a
+reconciles and B3b obtains fresh evidence. A stale ask cannot cause a bad fill here, only no fill.
+An age re-check is also not currently possible — `TradeSignal` carries `bid`/`ask` but deliberately
+**no `quote_asof`**, and B4 does not add one.
+
+**Fail closed, never fall back.** If the stored evidence is absent or unusable the BUY is refused
+with **zero** submissions and a `FAILED` record. It is never priced from `entry_price`, a bar close,
+the offset, a market order, a fresh fetch, or a guess.
+
+| Stored evidence | Reason | Severity |
+|---|---|---|
+| `bid`/`ask` absent or `None`; both still the untouched `0.0/0.0` default | `quote_evidence_missing` | CRITICAL + alert |
+| non-numeric (string, bool), NaN, ±inf, `<= 0` | `quote_evidence_invalid` | CRITICAL + alert |
+| `bid > ask` (crossed; locked `bid == ask` is fine) | `quote_evidence_crossed` | CRITICAL + alert |
+
+These are **internal invariant violations, not market conditions** — B2 proves every one of these
+properties for an approved BUY, so reaching one means approved evidence was lost, overwritten,
+bypassed, or a `RiskDecision` was constructed by hand. They route through
+`_log_execution_incident` to `AlertManager.system_error` (CRITICAL, not rate limited) and
+deliberately **not** through B2b's `order_rejected` counter, which is a decision-time tally gated on
+three consecutive occurrences.
+
+The checks are not redundant with B2: `alpaca-py` validates **nothing** about `limit_price` —
+`LimitOrderRequest(limit_price=0.0)` and `-1.0` both construct and send — so if the executor does
+not refuse an unusable price, nothing between it and the venue will.
+
+**Equity IEX caveat.** The equity BUY limit is the real-time **IEX** ask, and this account has no SIP
+entitlement. It is **not** an NBBO execution-cost guarantee. Because the NBBO best offer is the
+*minimum* offer across venues and IEX is a single venue, `NBBO ask <= IEX ask` **by construction**,
+so the IEX ask is a conservative price *ceiling* and a marketable limit executes at NBBO-or-better
+rather than at the limit. But the ceiling may be **loose**: measured IEX inflation ran 1.4×–30.8× and
+varies by symbol, so a limit at the IEX ask can sit ~37.8 bps above mid on TSLA where consolidated
+was ≤ 5.31 bps. The equity spread gate remains a **provisional** 100 bps IEX gross-dislocation
+backstop. **Do not** claim the realised fill price equals the IEX ask, and **never** use delayed SIP
+anywhere in the execution path.
+
+**What B4 does and does not buy.** It removes a *pricing* reason for the retry path to fire: the
+initial limit is now at or above the displayed offer at validation time in 100% of measured samples
+versus 78% before. It does **not** guarantee a fill, and no fill-rate improvement is claimed — there
+is no fill data, and `Quote` carries no `bid_size`/`ask_size`, so displayed **depth is unknown**. A
+limit at the ask can still partially fill or not fill if displayed size is below our quantity or the
+quote moves before submission. That is precisely why B3a/B3b/B3c remain.
+
 ### Still out of scope
 
-- **The initial limit price** is still `_compute_limit_price(signal.entry_price, side)` — derived
-  from the bar close, not the B2 quote. Measured, this lands *below* the live ask for 4 of 10
-  configured symbols, so those orders routinely time out into the retry. Repricing it is **R2-B4**.
+- **`check_correlation` self-comparison** — a BUY for an **already-held** symbol is compared against
+  itself, yielding correlation 1.0 and rejecting the trade. Verified:
+  `check_correlation("SPY", ["SPY"])` returns `reject`. This suppresses intended add-to-position
+  BUYs and currently bounds B4's realised benefit. It is **R2-B5**, deliberately separate because it
+  changes *which* trades are allowed.
+- **SELL pricing** remains bar-derived. Improving it would require a quote dependency on a
+  risk-reducing path, where a dead feed must never impede an exit — a different decision with a
+  different precondition.
 ### Venue quantity admissibility (R2-B3c)
 
 Every **qty-based crypto BUY** — the initial order and the bounded retry alike — is checked against

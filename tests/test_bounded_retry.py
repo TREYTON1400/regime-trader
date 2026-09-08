@@ -290,7 +290,7 @@ def executor(trading=None, *, fetcher=_MISSING, risk_manager=_MISSING,
     return ex, trading, client, fetcher
 
 
-def signal(side="buy", symbol="SPY", entry=100.0):
+def signal(side="buy", symbol="SPY", entry=100.0, bid=None, ask=None):
     # market_data_asof follows the symbol's asset class; regime_asof is
     # ALWAYS an equity daily observation, even for crypto, because the
     # regime comes from the equity HMM.
@@ -298,6 +298,8 @@ def signal(side="buy", symbol="SPY", entry=100.0):
         symbol=symbol, side=side, entry_price=entry,
         stop_loss=entry * 0.9 if side == "buy" else entry * 1.1,
         proposed_weight=0.1,
+        bid=bid if bid is not None else entry * 0.9995,
+        ask=ask if ask is not None else entry * 1.0005,
         market_data_asof=(CRYPTO_BAR if "/" in symbol else FRIDAY),
         regime_asof=FRIDAY, regime_name="low_vol")
 
@@ -616,10 +618,20 @@ class TestPrice:
         assert float(retries(t)[0].limit_price) == 250.5
 
     def test_30_retry_price_does_not_reuse_the_original_limit(self):
+        """
+        FLIPPED BY R2-B4. The initial limit used to be bar-derived (100.1 =
+        entry * 1.001); it is now the B2 decision-time ask (100.05). The
+        POINT of the test is unchanged and is now sharper: initial and retry
+        must price from DIFFERENT evidence. Both are validated asks, but the
+        initial one is the DECISION-TIME quote and the retry one is a NEW
+        execution-time quote, so a retry that reused signal.ask would return
+        100.05 here instead of 250.5.
+        """
         _, t, _, _ = run(entry=100.0,
                          fetcher=Fetcher(quote(bid=249.5, ask=250.5)))
         initial = float(t.submitted[0].limit_price)
-        assert initial == 100.1, "initial limit is still bar-derived"
+        assert initial == 100.05, "initial limit is the B2 decision-time ask"
+        assert float(retries(t)[0].limit_price) == 250.5
         assert float(retries(t)[0].limit_price) != initial
 
     def test_30b_derived_price_is_defensively_validated(self):
@@ -863,14 +875,26 @@ class TestPreservation:
         assert code.index("_refuse_if_stale_for_new_exposure") < \
             code.index("self._quote_fetcher(")
 
-    def test_48_initial_limit_formula_unchanged(self):
+    def test_48_compute_limit_price_arithmetic_unchanged(self):
+        """
+        FLIPPED BY R2-B4, in one half only.
+
+        `_compute_limit_price` itself is UNCHANGED and must stay that way --
+        it still prices production SELLs and both sides of the bracket path,
+        so both branches and their exact arithmetic are still pinned here.
+
+        What changed is who calls it: the production initial BUY no longer
+        does. So the behavioural assertion inverts from "the initial BUY
+        limit is entry * 1.001" (100.1) to "the initial BUY limit is the
+        validated decision-time ask" (100.05).
+        """
         code = _code_only(OrderExecutor._compute_limit_price)
         assert "current_price * (1.0 + self._offset_pct)" in code
         assert "current_price * (1.0 - self._offset_pct)" in code
         for token in ("bid", "ask", "mid", "quote"):
             assert token not in code
         _, t, _, _ = run()
-        assert float(t.submitted[0].limit_price) == 100.1
+        assert float(t.submitted[0].limit_price) == 100.05
 
     def test_49_trade_signal_quote_asof_remains_absent(self):
         names = {f.name for f in fields(TradeSignal)}

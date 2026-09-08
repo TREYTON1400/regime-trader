@@ -293,6 +293,7 @@ def signal(side="buy", symbol="SPY"):
     return TradeSignal(
         symbol=symbol, side=side, entry_price=100.0,
         stop_loss=90.0 if side == "buy" else 110.0, proposed_weight=0.1,
+        bid=99.95, ask=100.05,
         market_data_asof=FRIDAY, regime_asof=FRIDAY, regime_name="low_vol")
 
 
@@ -844,7 +845,13 @@ class TestPreservation:
             ex.submit_order(stale, decision())
         assert t.submitted == []
 
-    def test_27_initial_limit_formula_unchanged(self):
+    def test_27_compute_limit_price_arithmetic_unchanged(self):
+        """
+        FLIPPED BY R2-B4 -- see test_48 in tests/test_bounded_retry.py.
+        `_compute_limit_price` is untouched and still pinned; the production
+        initial BUY simply no longer calls it, so 100.1 becomes 100.05 (the
+        validated decision-time ask).
+        """
         code = _code_only(inspect.getsource(OrderExecutor._compute_limit_price))
         assert "current_price * (1.0 + self._offset_pct)" in code
         assert "current_price * (1.0 - self._offset_pct)" in code
@@ -852,7 +859,7 @@ class TestPreservation:
             assert token not in code
         t = FakeTrading(reads=[("new", "10", "0"), ("canceled", "10", "0")])
         _, t, _ = run(t)
-        assert float(t.submitted[0].limit_price) == 100.1   # 100 * 1.001
+        assert float(t.submitted[0].limit_price) == 100.05   # signal.ask
 
     def test_28_quote_evidence_is_injected_never_constructed(self):
         """

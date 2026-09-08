@@ -359,8 +359,17 @@ class TestSubmitOrder:
         with pytest.raises(ValueError, match="not approved"):
             executor.submit_order(sig, dec)
 
-    def test_limit_price_buy_computed_correctly(self, executor, mock_client):
-        """BUY: limit = entry * (1 + offset_pct) = 450 * 1.001 = 450.45."""
+    def test_limit_price_buy_is_the_validated_ask(self, executor, mock_client):
+        """
+        FLIPPED BY R2-B4. This asserted the bar-derived rule
+        `entry * (1 + offset_pct)` = 450 * 1.001 = 450.45.
+
+        The production initial BUY limit is now the B1/B2-validated
+        decision-time ask, VERBATIM -- 450.5 from `_make_signal`. Note the
+        two differ by 0.05: under the old rule this order would have been
+        priced 0.05 BELOW the offer it needed to cross, which is exactly the
+        22%-of-cycles defect B4 removes.
+        """
         sig = _make_signal(entry=450.0)
         dec = _approved(sig)
         filled_order = self._filled_order()
@@ -374,7 +383,8 @@ class TestSubmitOrder:
         mock_client._trading.get_order_by_id.return_value = filled_order2
         result = executor.submit_order(sig, dec)
         submitted = mock_client._trading.submit_order.call_args[1]["order_data"]
-        assert submitted.limit_price == pytest.approx(450.45, abs=0.01)
+        assert submitted.limit_price == sig.ask == 450.5
+        assert submitted.limit_price != pytest.approx(450.45, abs=0.001)
 
     def test_trade_id_is_unique_per_order(self, executor, mock_client):
         """Two submit_order calls → two different trade_ids."""

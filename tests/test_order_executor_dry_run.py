@@ -148,6 +148,14 @@ def _signal(symbol="SPY", entry=100.0, stop=95.0):
     # these tests are about DRY-RUN suppression, not about staleness.
     sig.market_data_asof = _fresh_provenance()
     sig.regime_asof = sig.market_data_asof
+    # Valid B1/B2 quote evidence, for the same reason (R2-B4). These MUST be
+    # set explicitly: on a MagicMock, `sig.bid` would otherwise return a
+    # child mock, which is not a real price and which B4 correctly refuses.
+    # That is the same MagicMock trap that hid an unfilled order behind a
+    # float()-able mock in R2-B3a -- an under-specified fake reading as valid
+    # data. A narrow 10 bps book centred on `entry`.
+    sig.bid = entry * 0.9995
+    sig.ask = entry * 1.0005
     return sig
 
 def _fresh_provenance():

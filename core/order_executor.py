@@ -630,6 +630,206 @@ class OrderExecutor:
             symbol, assessment.qty, assessment.min_order_size)
         return None
 
+    #: Reason strings for an INTERNAL INVARIANT violation at the initial BUY
+    #: pricing boundary (R2-B4). These are NOT market conditions -- B2 has
+    #: already proven every one of these properties for an approved BUY -- so
+    #: each one means approved evidence was lost, overwritten, bypassed, or a
+    #: RiskDecision was constructed by hand.
+    QUOTE_EVIDENCE_MISSING = "quote_evidence_missing"
+    QUOTE_EVIDENCE_INVALID = "quote_evidence_invalid"
+    QUOTE_EVIDENCE_CROSSED = "quote_evidence_crossed"
+
+    def _initial_buy_limit_from_evidence(
+        self,
+        signal,
+    ) -> "tuple[Optional[float], Optional[str]]":
+        """
+        The initial BUY limit price, taken from the B1/B2 evidence (R2-B4).
+
+        Returns `(price, None)` to proceed, or `(None, reason)` to refuse.
+
+        THE RULE: `limit_price = signal.ask`, VERBATIM. The ask that passed
+        B1 structural validation, B1 freshness validation and the B2 spread
+        policy for THIS decision is the price. Nothing is rounded, offset,
+        buffered, quantized or looked up.
+
+        WHY THE ASK AND NOT THE BAR CLOSE. `signal.entry_price` is a DAILY
+        bar close whose R2-A3 admissibility bound is 7 days for equities and
+        26 hours for crypto, while bid/ask are bounded at 15 and 300 seconds.
+        Pricing new exposure from the older evidence when the newer evidence
+        is already in hand -- already fetched, already validated -- is the
+        defect B4 removes. Measured on 2026-09-08 across 80 samples, the
+        previous `entry_price * (1 + limit_order_offset_pct)` rule landed
+        BELOW the live ask in 22% of equity cycles, because a FIXED 10 bps
+        offset cannot cover a half-spread that ranged 0.20 to 25.75 bps
+        across the configured universe on one afternoon. AMD failed 8 of 8
+        samples, TSLA 7 of 8; GOOGL passed only because its bar close
+        happened to sit 6.97 bps above mid, which is luck, not protection.
+
+        SAME ECONOMIC RULE AS THE B3b RETRY, DIFFERENT EVIDENCE. Both price
+        at a validated ask. The initial order uses the B2 DECISION-TIME
+        quote; the retry fetches a NEW execution-time quote and uses
+        `verdict.ask` from that. This method must never be used to price the
+        retry, and the retry must never read `signal.ask`: after a 30-second
+        timeout and a confirmed cancellation the decision-time quote is dead
+        evidence, and repricing from it would be worse than the behaviour
+        B3b replaced.
+
+        NO RE-FETCH AND NO AGE RE-CHECK. B2 fetched exactly one quote and
+        this consumes that one. Fetching again here would recreate the
+        "validate quote A, submit from quote B" hazard the whole R2 series
+        exists to remove. An age re-check is not merely declined but
+        currently impossible: `TradeSignal` carries `bid` and `ask` but NO
+        `quote_asof`, deliberately, and B4 does not add one. Measured
+        intra-decision latency from the B2 fetch to submission is ~1.2 s,
+        dominated by the step-14 correlation work (1 + N_positions uncached
+        bar fetches), so the stored quote can be ~16.2 s old at submission
+        against a 15 s equity bound. That is accepted because A LIMIT ORDER
+        CAPS PRICE: if the market moved up in that window the failure mode
+        is a NON-FILL, after which B3a reconciles and B3b obtains fresh
+        evidence. A stale ask cannot cause a bad fill here, only no fill.
+
+        WHY THE CHECKS BELOW EXIST AT ALL. B2 already guarantees every one
+        of them for an approved BUY -- `QuoteVerdict` proves bid and ask
+        present, finite, strictly positive and non-crossed, and
+        `_quote_and_spread_gate` writes nothing on any refusal path. So this
+        is an internal-invariant check, not a market check. It is not
+        redundant, because `alpaca-py` validates NOTHING about
+        `limit_price`: `LimitOrderRequest(limit_price=0.0)` and
+        `limit_price=-1.0` both construct successfully and send the value.
+        If this method does not refuse an unusable price, nothing between
+        here and the venue will.
+
+        CHECK ORDER IS PINNED, mirroring `assert_quote_usable`: presence,
+        then type, then finiteness, then positivity, then the crossed-book
+        test LAST. A crossed book must be judged after both prices are known
+        sane, because `ask >= bid` on NaN is False and would otherwise
+        report a crossed book for a quote whose real fault is a NaN.
+
+        TYPES ARE CHECKED BEFORE COERCION. `float("100.05")` succeeds, so
+        relying on the conversion would admit a string price -- exactly the
+        gap that reached review in B3c's `assess_quantity`. bool is excluded
+        for the usual int-subclass reason: `True` would price an order at
+        $1.00.
+
+        Args:
+            signal: The approved TradeSignal, carrying the evidence
+                    `RiskManager._quote_and_spread_gate` wrote onto it.
+
+        Returns:
+            (limit_price, None) on success -- the ask, bit-for-bit.
+            (None, reason) to refuse, reason being one of the three
+            QUOTE_EVIDENCE_* constants.
+        """
+        symbol = str(getattr(signal, "symbol", "") or "<unknown>")
+        bid = getattr(signal, "bid", None)
+        ask = getattr(signal, "ask", None)
+
+        # 1. Presence. Absent or None means the evidence was never written.
+        if bid is None or ask is None:
+            return None, self._refuse_buy_evidence(
+                symbol, self.QUOTE_EVIDENCE_MISSING,
+                f"stored quote evidence is absent (bid={bid!r}, ask={ask!r})",
+            )
+
+        # 2. The untouched-default signature. `_signal_to_trade_signal` sets
+        #    bid=0.0 and ask=0.0 explicitly, and B2 overwrites BOTH or
+        #    NEITHER, so exactly-zero on both is the fingerprint of a BUY
+        #    that never passed the gate -- a bypass rather than a corruption.
+        #    Reported as MISSING rather than INVALID because the operator
+        #    question differs: "why did this skip B2?" not "what corrupted
+        #    this?". Any other unusable value falls through to INVALID.
+        if isinstance(bid, float) and isinstance(ask, float) \
+                and bid == 0.0 and ask == 0.0:
+            return None, self._refuse_buy_evidence(
+                symbol, self.QUOTE_EVIDENCE_MISSING,
+                "stored quote evidence is still the untouched 0.0/0.0 "
+                "default, so this approved BUY never passed the B2 "
+                "execution-quote gate",
+            )
+
+        # 3. Type, before any coercion.
+        for label, value in (("bid", bid), ("ask", ask)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None, self._refuse_buy_evidence(
+                    symbol, self.QUOTE_EVIDENCE_INVALID,
+                    f"stored {label} is {value!r} of type "
+                    f"{type(value).__name__}, which is not a price. Strings "
+                    f"are not parsed and bools are not accepted",
+                )
+
+        bid_f = float(bid)
+        ask_f = float(ask)
+
+        # 4. Finite, then 5. strictly positive -- per price, so the message
+        #    names the offending side.
+        for label, value in (("bid", bid_f), ("ask", ask_f)):
+            if math.isnan(value):
+                return None, self._refuse_buy_evidence(
+                    symbol, self.QUOTE_EVIDENCE_INVALID,
+                    f"stored {label} is NaN, so no price can be established",
+                )
+            if math.isinf(value):
+                return None, self._refuse_buy_evidence(
+                    symbol, self.QUOTE_EVIDENCE_INVALID,
+                    f"stored {label} is {value!r}, so no price can be "
+                    f"established",
+                )
+            if value <= 0.0:
+                return None, self._refuse_buy_evidence(
+                    symbol, self.QUOTE_EVIDENCE_INVALID,
+                    f"stored {label} is {value!r}; a quote B2 approved "
+                    f"cannot carry a non-positive price",
+                )
+
+        # 6. Crossed book, LAST -- both prices are now known sane. Locked
+        #    (bid == ask) is permitted, exactly as B1 permits it.
+        if ask_f < bid_f:
+            return None, self._refuse_buy_evidence(
+                symbol, self.QUOTE_EVIDENCE_CROSSED,
+                f"stored book is CROSSED (bid={bid_f!r} > ask={ask_f!r}); "
+                f"B2 refuses crossed quotes, so this evidence cannot have "
+                f"come from an approved gate passage",
+            )
+
+        # The ask itself. Not `ask_f` -- returning the attribute verbatim
+        # keeps an int ask an int and makes it textually obvious that no
+        # arithmetic happened.
+        return ask, None
+
+    def _refuse_buy_evidence(self, symbol: str, reason: str,
+                             detail: str) -> str:
+        """
+        Record an initial-BUY quote-evidence invariant violation (R2-B4).
+
+        Returns *reason* so the caller reads as a single expression.
+
+        CRITICAL and ALERTED, unlike B3c's quantity refusals which log
+        CRITICAL with `alert=False`. The severity difference is deliberate
+        and reflects cause, not consequence: a sub-minimum quantity is an
+        expected occasional consequence of a >99% fill, whereas none of these
+        conditions can be produced by the market at all. B2 proved the
+        opposite of each one moments earlier, so reaching here means the
+        invariant itself broke.
+
+        Routed through `_log_execution_incident`, which alerts via
+        `AlertManager.system_error` -- CRITICAL and not rate limited.
+        Deliberately NOT `order_rejected`: that counter is R2-B2b's
+        DECISION-TIME rejection tally, gated on three consecutive
+        occurrences, and feeding an internal invariant violation into it
+        would both delay the alert and make one count mean two different
+        things.
+        """
+        self._log_execution_incident(
+            symbol,
+            f"[QUOTE EVIDENCE] {reason}: {detail}. The initial BUY was "
+            f"refused and ZERO orders were submitted. Price was NOT derived "
+            f"from entry_price, an offset, or a fresh quote -- falling back "
+            f"to bar-derived pricing is the defect R2-B4 removed",
+            alert=True,
+        )
+        return reason
+
     @staticmethod
     def _safe_qty(value: object) -> Optional[float]:
         """
@@ -928,10 +1128,16 @@ class OrderExecutor:
 
         Steps:
           1. Verify approval.
-          2. Compute limit price with small offset.
-          3. Determine share count from risk_decision.adjusted_size or proposed_weight.
-          4. Submit as LimitOrderRequest; poll for fill.
-          5. If not filled within timeout: cancel and optionally retry as market.
+          2. Determine share count from risk_decision.adjusted_size or
+             proposed_weight.
+          3. Resolve the limit price. BUY: the B1/B2-validated decision-time
+             ask, verbatim, or REFUSE (R2-B4). SELL: bar close minus the
+             configured offset, unchanged.
+          4. Venue quantity admissibility for crypto BUYs (R2-B3c).
+          5. Submit as LimitOrderRequest; poll for fill.
+          6. If not filled within timeout: reconcile order state (R2-B3a),
+             then at most ONE bounded retry -- a fresh, newly validated
+             quote for BUY (R2-B3b), market for SELL.
 
         Args:
             signal:        TradeSignal instance.
@@ -959,12 +1165,50 @@ class OrderExecutor:
             )
 
         trade_id = self._generate_trade_id()
-        limit_price = self._compute_limit_price(signal.entry_price, signal.side)
         shares = self._resolve_shares(signal, risk_decision)
 
         alpaca_side = (
             alpaca_OrderSide.BUY if signal.side.lower() == "buy" else alpaca_OrderSide.SELL
         )
+
+        # Initial limit price (R2-B4). The two sides are priced from
+        # DIFFERENT evidence, and that asymmetry is the safety property:
+        #
+        #   BUY  -- new exposure. Priced from the B1/B2-validated
+        #           decision-time ask, VERBATIM, or REFUSED. New exposure
+        #           must never be priced from evidence weaker than the
+        #           evidence that authorised it.
+        #   SELL -- risk reducing. Priced from the bar close minus the
+        #           configured offset, unchanged by B4. SELL bypasses B2 by
+        #           design (long-only: `sell` can only reduce), so it carries
+        #           NO validated decision-time quote -- bid/ask are still
+        #           0.0/0.0. Requiring quote evidence here would let a dead
+        #           feed or a wide book impede an exit, which inverts the
+        #           safety property. A dead feed must never trap the bot in
+        #           a position.
+        if alpaca_side == alpaca_OrderSide.BUY:
+            limit_price, evidence_refusal = \
+                self._initial_buy_limit_from_evidence(signal)
+            if evidence_refusal is not None:
+                record = OrderRecord(
+                    trade_id=trade_id, symbol=signal.symbol, side=signal.side,
+                    order_type="limit", qty=shares, limit_price=None,
+                    stop_loss=signal.stop_loss, take_profit=None,
+                    submitted_at=datetime.utcnow(), filled_at=None,
+                    filled_qty=0.0, filled_avg_price=0.0,
+                    status=OrderStatus.FAILED, alpaca_order_id=None,
+                    regime_at_entry=signal.regime_name,
+                    confidence_at_entry=signal.confidence,
+                    risk_decision_id=str(id(risk_decision)),
+                    error=f"quote evidence unusable: {evidence_refusal}",
+                )
+                self._order_log[trade_id] = record
+                return FillResult(
+                    trade_id=trade_id, order_record=record, success=False,
+                    message=f"order not submitted ({evidence_refusal})")
+        else:
+            limit_price = self._compute_limit_price(
+                signal.entry_price, signal.side)
 
         # Venue quantity admissibility (R2-B3c), BEFORE the broker sees it.
         # Crypto only -- equities report no authoritative minimum. A BUY
@@ -1677,11 +1921,36 @@ class OrderExecutor:
 
     def _compute_limit_price(self, current_price: float, side: str) -> float:
         """
-        Compute a limit price with a small offset so the order is likely to fill
-        immediately while still providing some price protection.
+        Offset a BAR-DERIVED price into a limit price.
 
-        BUY:  limit = current_price * (1 + offset_pct)   (pay slightly above)
-        SELL: limit = current_price * (1 - offset_pct)   (accept slightly below)
+        BUY:  limit = current_price * (1 + offset_pct)
+        SELL: limit = current_price * (1 - offset_pct)
+
+        NOT THE PRODUCTION BUY RULE. Since R2-B4 the production initial BUY
+        is priced by `_initial_buy_limit_from_evidence` -- the validated
+        decision-time ask, verbatim. This method's remaining callers are:
+
+          * `submit_order`, SELL side only. SELL bypasses B2 and so has no
+            validated quote to price from.
+          * `submit_bracket_order`, BOTH sides. That method has no production
+            caller, so its BUY branch is why this stays generic rather than
+            becoming SELL-only.
+
+        NO CLAIM OF IMMEDIATE EXECUTABILITY. The previous docstring said this
+        made an order "likely to fill immediately", and measurement falsified
+        it: a FIXED offset cannot cover a symbol-dependent half-spread. On
+        2026-09-08 the 10 bps offset left the BUY limit BELOW the live ask in
+        22% of 80 equity samples -- AMD 8 of 8, TSLA 7 of 8 -- because IEX
+        half-spreads ranged 0.20 to 25.75 bps across the universe. The same
+        arithmetic applies to the SELL side against the bid. What this
+        actually provides is a bounded offset from a bar close, nothing more.
+
+        The `round(..., 2)` is retained here deliberately, because these
+        callers are unchanged by B4 and the rounding is applied to an
+        already-offset price. It must NOT be copied to the B4 BUY path:
+        `round(ask, 2)` was measured to land BELOW the ask for 3-decimal
+        crypto asks (e.g. 78586.271 -> 78586.27), which would silently
+        under-price the very order B4 exists to make executable.
 
         Returns:
             Rounded to 2 decimal places.

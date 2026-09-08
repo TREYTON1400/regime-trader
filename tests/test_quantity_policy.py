@@ -556,11 +556,13 @@ def _exec(trading=None, *, resolver=_MISS, position=None, quote_obj=None):
     return ex, trading
 
 
-def _signal(symbol="SOL/USD", side="buy", entry=100.0):
+def _signal(symbol="SOL/USD", side="buy", entry=100.0, bid=None, ask=None):
     return TradeSignal(
         symbol=symbol, side=side, entry_price=entry,
         stop_loss=entry * 0.9 if side == "buy" else entry * 1.1,
         proposed_weight=0.1,
+        bid=bid if bid is not None else entry * 0.9995,
+        ask=ask if ask is not None else entry * 1.0005,
         market_data_asof=(CRYPTO_BAR if "/" in symbol else FRIDAY),
         regime_asof=FRIDAY, regime_name="lv")
 

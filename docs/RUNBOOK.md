@@ -609,8 +609,45 @@ against the broker** before any retry, then retried at most **once**.
 - **A bounded retry is not a guaranteed fill.** It executes against the displayed size; a larger
   remainder may rest and then time out. There is no second retry.
 - **At most one retry per trade**, so at most two broker submissions.
-- **The initial limit is still bar-derived**, not quote-derived. For several symbols it lands below
-  the live ask, so the retry path runs routinely rather than exceptionally.
+- **`check_correlation` compares a held symbol against itself** (correlation 1.0), so a BUY that
+  would add to an existing position is rejected. This is **R2-B5**, not yet fixed. If BUYs are being
+  rejected with an exposure/correlation reason for symbols you already hold, this is why.
+
+### Initial BUY quote-evidence invariant (R2-B4)
+
+The production initial BUY limit is the **validated decision-time ask, verbatim** (`signal.ask`).
+Production **SELL** and the bracket path still use `entry_price ± limit_order_offset_pct`; the offset
+no longer prices BUYs.
+
+If an approved BUY reaches the executor with unusable stored quote evidence, it is **refused with
+zero submissions**. These are **internal invariant violations, not market conditions** — B2 proves
+every one of these properties before approving a BUY, so seeing one means the evidence was lost,
+overwritten, bypassed, or a decision was constructed by hand.
+
+| Log line | Meaning | Action |
+|---|---|---|
+| `[QUOTE EVIDENCE] quote_evidence_missing` | `bid`/`ask` absent, `None`, or still the untouched `0.0/0.0` default — this BUY never passed the B2 gate | **Investigate a bypass.** Nothing was sent. Do not restart expecting it to clear |
+| `[QUOTE EVIDENCE] quote_evidence_invalid` | A stored price is non-numeric, NaN, ±inf, or `<= 0` | **Investigate.** Something overwrote validated evidence |
+| `[QUOTE EVIDENCE] quote_evidence_crossed` | Stored `bid > ask`; B2 refuses crossed books, so this cannot have come from a real gate passage | **Investigate** |
+
+All three log **CRITICAL** and raise a `SYSTEM_ERROR` alert immediately. They are deliberately **not**
+counted by the R2-B2b consecutive `order_rejected` counter — that counter is for decision-time market
+refusals and is gated on three occurrences, which would delay this alert and make one count mean two
+different things.
+
+**These are never expected in normal operation.** A wide spread, a stale quote or a dead feed produce
+B2 *decision-time* refusals (`spread_too_wide`, `quote_stale`, `quote_unavailable`) — not these. If
+you see a `[QUOTE EVIDENCE]` line, treat it as a code or deployment fault, not a market event.
+
+**The initial BUY never re-fetches a quote.** Measured latency from the B2 fetch to submission is
+~1.2 s (dominated by the correlation step), so the stored quote can be marginally past its 15 s
+equity bound at submission. This is safe by design: a limit order caps price, so the failure mode is
+a **non-fill**, after which the retry obtains fresh evidence. Do not "fix" a non-fill by loosening
+quote-age bounds.
+
+**Equity limits use the IEX ask, not NBBO.** It is a conservative *ceiling* (`NBBO ask <= IEX ask`),
+but a possibly loose one — IEX inflation ran 1.4×–30.8× by symbol. Do not expect the realised fill
+price to equal the limit.
 
 ### Crypto minimum order size (R2-B3c)
 
