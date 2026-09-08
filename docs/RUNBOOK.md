@@ -609,9 +609,17 @@ against the broker** before any retry, then retried at most **once**.
 - **A bounded retry is not a guaranteed fill.** It executes against the displayed size; a larger
   remainder may rest and then time out. There is no second retry.
 - **At most one retry per trade**, so at most two broker submissions.
-- **`check_correlation` compares a held symbol against itself** (correlation 1.0), so a BUY that
-  would add to an existing position is rejected. This is **R2-B5**, not yet fixed. If BUYs are being
-  rejected with an exposure/correlation reason for symbols you already hold, this is why.
+- **Correlation self-comparison is FIXED (R2-B5).** A candidate is excluded from its own
+  cross-position correlation check before any bar is fetched, so holding a symbol no longer blocks
+  adding to it. If a held-symbol BUY **still** rejects for correlation, that is now a real result:
+  inspect the **distinct** holdings and the `correlation_reject_threshold` (0.85), not the
+  self-comparison.
+- **Crypto correlation is still not trustworthy (R2-B6).** Crypto *holdings* are effectively invisible
+  to the correlation check, because the broker reports crypto positions slash-free (`BTCUSD`) while
+  the rest of the system uses `BTC/USD` — so the symbol is neither excluded as self nor fetched as
+  crypto. Separately, return series are aligned by **position rather than date**, and crypto's 65
+  daily bars span ~64 calendar days against an equity's ~95, so any crypto-versus-equity correlation
+  compares mismatched dates. Do not read a crypto correlation result as meaningful until B6 lands.
 
 ### Initial BUY quote-evidence invariant (R2-B4)
 

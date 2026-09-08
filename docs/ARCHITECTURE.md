@@ -1013,16 +1013,73 @@ is no fill data, and `Quote` carries no `bid_size`/`ask_size`, so displayed **de
 limit at the ask can still partially fill or not fill if displayed size is below our quantity or the
 quote moves before submission. That is precisely why B3a/B3b/B3c remain.
 
+### Correlation self-exclusion (R2-B5) — complete
+
+Portfolio correlation protection applies only to symbols **distinct** from the candidate.
+
+**Before.** `validate_signal` step 14 passed `portfolio.positions.keys()` straight into
+`check_correlation`, and that mapping includes the candidate whenever it is already held. The loop
+therefore computed `corr(SPY, SPY) = 1.0`.
+
+That was not a redundant rejection. `max_corr` takes the **maximum** over holdings, so a self term of
+1.0 **saturates** the statistic and discards every other measurement — every add-to-position BUY was
+refused regardless of the portfolio's genuine diversification, and the ~1.2 s of bar fetches that
+produced the real evidence was thrown away.
+
+**After.** The candidate is filtered out **inside `check_correlation`, before any bar fetch**.
+
+| Case | Before | After |
+|---|---|---|
+| `SPY` vs `["SPY"]` | `reject` | **`ok`** — and **zero** bar fetches |
+| `SPY` vs `["SPY", "QQQ"]` (QQQ genuinely 0.94) | `reject` | `reject` — now on the *genuine* correlation |
+| `SPY` vs `["SPY", <0.01-correlated holding>]` | `reject` | **`ok`** — the legitimate result |
+| `SPY` vs `["SPY", "SPY", "QQQ"]` | `reject` | `reject` via QQQ; every self occurrence removed |
+| `SPY` vs `[]` | `ok` | `ok`, unchanged |
+
+**Why the callee, not the caller.** `check_correlation` is public, and its own contract is
+cross-symbol by definition. A caller that must remember to pre-filter is a contract the callee failed
+to express, and the next caller would re-arm the trap. Step 14 still passes the raw keys; there is
+exactly **one** enforcement point.
+
+**Empty comparison set passes.** Filtering happens *before* the pre-existing empty-set guard, so the
+only-self case reuses a path that was already there and already correct. "No distinct holding to
+correlate against" is the *absence* of evidence, not evidence of concentration — nothing is fetched,
+no zero correlation is fabricated, and it is not an error. A concentrated single holding is bounded by
+steps 10–13, not by this.
+
+**Self means exact string equality.** No uppercasing, slash stripping, aliasing, or normalization
+layer — every producer of these strings already emits the canonical uppercase ticker for equities.
+
+Unchanged by B5: thresholds (`0.85` reject / `0.70` reduce), lookback (`60`, requested as `+5`),
+`pct_change().dropna()`, positional alignment, `np.corrcoef`, `abs()`, maximum-over-holdings, the
+`len < 10` skip, per-pair and whole-call fail-open behaviour, the dormant `"reduce"` result, and the
+`TOTAL_EXPOSURE` rejection reason. A genuine `-0.95` still counts as `0.95` and still rejects.
+
 ### Still out of scope
 
-- **`check_correlation` self-comparison** — a BUY for an **already-held** symbol is compared against
-  itself, yielding correlation 1.0 and rejecting the trade. Verified:
-  `check_correlation("SPY", ["SPY"])` returns `reject`. This suppresses intended add-to-position
-  BUYs and currently bounds B4's realised benefit. It is **R2-B5**, deliberately separate because it
-  changes *which* trades are allowed.
+- **R2-B6 — correlation evidence correctness.** Two measured defects that B5 deliberately does
+  **not** fix. **Crypto correlation is not solved.**
+  1. **Crypto position symbol canonicalization.** Alpaca's *positions* endpoint canonicalises crypto
+     slash-free — `get_open_position("BTCUSD")` answers `"position does not exist"` while
+     `"BTC/USD"` returns a bare 404 because the slash breaks the URL path — whereas assets, market
+     data, spread policy and quantity policy all use `BTC/USD`. `PositionTracker` keys by the
+     broker's position symbol, so a held crypto position arrives as `BTCUSD` and
+     `"BTC/USD" != "BTCUSD"`: **B5's exact-string exclusion does not cover it.** Worse, crypto
+     holdings are invisible to correlation entirely, because `MarketData._is_crypto("BTCUSD")` is
+     `False` and the bars request routes to the **equity** endpoint, where the pair is silently
+     skipped. B6 must make crypto holdings genuinely visible to correlation.
+  2. **Date-aware return alignment.** `pd.Series(bars["close"].values)` discards the
+     `DatetimeIndex`, so `align(join="inner")` joins on **position**, not date. Measured at the
+     production lookback: `SPY` returns 65 bars spanning **95** calendar days while `BTC/USD` returns
+     65 bars spanning **64** — same count, windows ~31 days apart — so any crypto-versus-equity
+     correlation is computed on temporally mismatched series. Equity-versus-equity is unaffected
+     (identical NYSE session grids), which is why this never surfaced.
 - **SELL pricing** remains bar-derived. Improving it would require a quote dependency on a
   risk-reducing path, where a dead feed must never impede an exit — a different decision with a
   different precondition.
+- **`"reduce"` is dormant.** `check_correlation` computes it against `correlation_reduce_threshold`,
+  but the only production caller acts on `"reject"` alone, so the `0.70` threshold has no effect on
+  any decision today. B5 did not wire it up.
 ### Venue quantity admissibility (R2-B3c)
 
 Every **qty-based crypto BUY** — the initial order and the bounded retry alike — is checked against

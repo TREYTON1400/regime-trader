@@ -656,10 +656,84 @@ class RiskManager:
         existing_symbols: list[str],
     ) -> str:
         """
-        Compare symbol's return correlation against existing positions.
+        Compare symbol's return correlation against DISTINCT existing positions.
+
         Returns 'ok', 'reduce', or 'reject'.
         Requires self._market_data to be set; returns 'ok' if not available.
+
+        CROSS-SYMBOL ONLY -- the candidate is never compared with itself
+        (R2-B5). Before B5, `validate_signal` step 14 passed
+        `portfolio.positions.keys()` straight in, which INCLUDES the
+        candidate whenever it is already held, so the loop computed
+        `corr(SPY, SPY) == 1.0`.
+
+        That was not merely a redundant rejection. `max_corr` takes the
+        MAXIMUM over holdings, so a self term of 1.0 SATURATES the statistic
+        and discards every other measurement: `check_correlation("SPY",
+        ["SPY", <uncorrelated holding>])` rejected even though the only
+        distinct holding correlated at 0.11. Every add-to-position BUY was
+        therefore refused regardless of the portfolio's actual
+        diversification -- an artifact of self-identity, not a measurement of
+        concentration -- and the ~1.2 s of bar fetches that produced the real
+        evidence was thrown away.
+
+        SELF MEANS EXACT STRING EQUALITY, deliberately. Every producer of
+        these strings in this repository already emits the canonical form:
+        signals, `broker.symbols`, and equity broker positions are all plain
+        uppercase tickers. B5 adds NO uppercasing, slash stripping, aliasing
+        or symbol-normalization layer -- each would imply a variance that
+        does not exist for equities while doing nothing about the one that
+        does (below).
+
+        NOT SOLVED HERE -- R2-B6 owns both:
+
+          1. CRYPTO SYMBOL FORM. Alpaca's POSITIONS endpoint canonicalises
+             crypto slash-free (`get_open_position("BTCUSD")` answers
+             "position does not exist"; `"BTC/USD"` returns a bare 404
+             because the slash breaks the URL path), while assets, market
+             data, spread policy and quantity policy all use `BTC/USD`.
+             PositionTracker keys by the broker's position symbol, so a held
+             crypto position arrives here as `"BTCUSD"` and
+             `"BTC/USD" != "BTCUSD"` -- self-exclusion does NOT cover it.
+             The self-comparison is unreachable for crypto anyway, for a
+             worse reason: `MarketData._is_crypto("BTCUSD")` is False, so the
+             bars request routes to the EQUITY endpoint and the pair is
+             silently skipped. Crypto holdings are invisible to correlation
+             entirely, which no amount of self-exclusion fixes.
+          2. RETURN ALIGNMENT. `pd.Series(bars["close"].values)` discards the
+             DatetimeIndex, so `align` joins on POSITION, not date. Measured
+             at the production lookback: SPY returns 65 bars spanning 95
+             calendar days while BTC/USD returns 65 bars spanning 64, so the
+             same positions are ~31 days apart and any crypto-vs-equity
+             correlation is computed on temporally mismatched series. Equity
+             vs equity is unaffected (identical NYSE session grids), which is
+             why this never surfaced. LEFT DEFECTIVE in B5 on purpose.
+
+        Everything else is untouched by B5: thresholds, lookback, the +5 bar
+        request, `pct_change().dropna()`, positional alignment,
+        `np.corrcoef`, `abs()`, maximum-over-holdings, the `len < 10` skip,
+        per-pair and whole-call fail-open behaviour, and the
+        `TOTAL_EXPOSURE` rejection reason.
+
+        `abs()` is preserved as-is: a genuine -0.95 still counts as 0.95 and
+        still rejects. Whether a hedge should be treated as concentration is
+        a real question and not B5's.
         """
+        # Self-exclusion, BEFORE the empty-set guard and therefore before any
+        # bar fetch. Filtering here rather than at the caller keeps the
+        # cross-symbol invariant with the method that owns it -- this is
+        # public, and a future caller would otherwise re-arm the same trap.
+        # A comprehension removes EVERY occurrence, so a caller-supplied list
+        # with repeats is handled without a deduplication subsystem; the
+        # production input is a dict's keys and is already unique.
+        if existing_symbols:
+            existing_symbols = [s for s in existing_symbols if s != symbol]
+
+        # An empty comparison set reuses the guard that was already here:
+        # "no distinct holding to correlate against" is the ABSENCE of
+        # evidence, not evidence of concentration. Nothing is fetched, no
+        # zero correlation is fabricated, and it is not an error. A
+        # concentrated single holding is bounded by steps 10-13, not by this.
         if self._market_data is None or not existing_symbols:
             return "ok"
         try:

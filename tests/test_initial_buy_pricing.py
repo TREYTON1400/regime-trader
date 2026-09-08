@@ -48,10 +48,12 @@ accepts 0.0 and -1.0 and sends them -- so if the executor does not refuse an
 unusable price, nothing between here and the venue will. Reaching one of
 these is an INTERNAL INVARIANT VIOLATION, not a market condition.
 
-OUT OF SCOPE, deliberately: SELL pricing (it bypasses B2 and carries no
-validated quote, and requiring one would let a dead feed impede an exit);
-`submit_bracket_order`; and the correlation self-comparison defect, which is
-R2-B5. See TestCorrelationRemainsB5.
+OUT OF SCOPE OF B4, deliberately: SELL pricing (it bypasses B2 and carries
+no validated quote, and requiring one would let a dead feed impede an
+exit); `submit_bracket_order`; and the correlation self-comparison defect,
+which R2-B5 has since fixed -- see TestCorrelationRemainsB5 for what B5
+settled and what R2-B6 still owns, with full coverage in
+tests/test_correlation_exclusion.py.
 
 ---------------------------------------------------------------------------
 NETWORK-ISOLATION INSTRUMENT -- the corrected method, recorded here so the
@@ -929,35 +931,60 @@ class TestEndToEnd:
 
 class TestCorrelationRemainsB5:
     """
-    The audit found that `check_correlation` compares a symbol against
-    itself when it is already held, producing correlation 1.0 and rejecting
-    intended add-to-position BUYs. B4 must NOT fix it -- that changes WHICH
-    trades are allowed and belongs to R2-B5 as its own atomic step.
+    B4 deliberately did not touch correlation; R2-B5 then fixed the
+    self-comparison defect this class was written to hold open.
 
-    This asserts the defect is STILL PRESENT, so B4 cannot be mistaken for
-    having fixed it and no B4 test can silently work around it.
+    FLIPPED BY R2-B5. `check_correlation("SPY", ["SPY"])` returned "reject"
+    before B5 -- correlation 1.0 against itself -- and now returns "ok",
+    with zero bar fetches. Full coverage lives in
+    tests/test_correlation_exclusion.py; what remains here is the
+    B4-boundary assertion that correlation code stays out of the executor,
+    plus a record of what B5 did and did NOT solve.
+
+    R2-B6 REMAINS OPEN, and crypto correlation is NOT solved:
+
+      * CRYPTO SYMBOL MISMATCH -- the broker's positions endpoint reports
+        crypto slash-free ("BTCUSD") while signals and market data use
+        "BTC/USD", so exact-string self-exclusion does not cover crypto, and
+        `_is_crypto("BTCUSD")` is False so such a holding routes to the
+        equity bars endpoint and is silently skipped.
+      * DATE-AWARE RETURN ALIGNMENT -- `.values` discards the DatetimeIndex,
+        so series align by POSITION; crypto's 65 daily bars span ~64
+        calendar days against an equity's ~95.
     """
 
-    def test_self_comparison_defect_is_still_open(self):
+    def test_self_comparison_is_fixed_by_b5(self):
         bars = pd.DataFrame(
             {"close": [100.0 + i + (i % 3) for i in range(70)]},
             index=pd.date_range("2026-06-01", periods=70, freq="D", tz="UTC"))
 
+        fetches = []
+
         class MD:
             def get_latest_bars(self, symbol, n, timeframe="1Day"):
+                fetches.append(symbol)
                 return bars
 
         rm = RiskManager(POLICY_CONFIG, market_data=MD())
-        assert rm.check_correlation("SPY", ["SPY"]) == "reject"
+        assert rm.check_correlation("SPY", ["SPY"]) == "ok"
+        assert fetches == [], "an excluded candidate must cost zero fetches"
+
+    def test_crypto_symbol_mismatch_remains_b6(self):
+        """Asserted OPEN so B5 cannot be mistaken for solving crypto."""
+        from core.market_data import MarketData
+        assert MarketData._is_crypto("BTC/USD") is True
+        assert MarketData._is_crypto("BTCUSD") is False
+        assert "BTC/USD" != "BTCUSD"
 
     def test_b4_does_not_touch_the_correlation_path(self):
         code = _code_only(_read("core/order_executor.py"))
         for forbidden in ("check_correlation", "corr_reject", "corrcoef"):
             assert forbidden not in code
 
-    def test_b5_is_recorded_as_the_next_step(self):
+    def test_b6_is_recorded_as_the_next_step(self):
         arch = _read("docs/ARCHITECTURE.md")
-        assert "R2-B5" in arch
+        assert "R2-B5" in arch, "B5 must be recorded as complete"
+        assert "R2-B6" in arch, "the remaining work must be recorded"
         assert "correlation" in arch.lower()
 
 
