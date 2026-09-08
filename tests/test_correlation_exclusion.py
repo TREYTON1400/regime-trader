@@ -31,19 +31,27 @@ SELF MEANS EXACT STRING EQUALITY. No uppercasing, slash stripping, aliasing
 or normalization layer. For equities every producer already emits the
 canonical uppercase ticker.
 
-STILL OPEN -- R2-B6, and pinned as open by TestCryptoBoundaryRemainsB6:
+SINCE CLOSED BY R2-B6, and this file's pins migrated accordingly (see
+TestCryptoBoundaryResolvedByB6):
 
-  1. Alpaca's POSITIONS endpoint canonicalises crypto slash-free, so a held
-     crypto position arrives as "BTCUSD" while the signal says "BTC/USD".
-     Exact-string exclusion does not cover it. Worse, crypto holdings are
-     invisible to correlation entirely: `_is_crypto("BTCUSD")` is False, so
-     the bars request routes to the equity endpoint and the pair is skipped.
-  2. `pd.Series(bars["close"].values)` discards the DatetimeIndex, so
-     `align` joins on POSITION rather than date. At the production lookback
-     SPY returns 65 bars over 95 calendar days and BTC/USD 65 bars over 64,
-     so the same positions sit ~31 days apart.
+  1. Alpaca's POSITIONS endpoint names the HELD ASSET slash-free, so a held
+     crypto position arrives as "BTCUSD" while the signal names the TRADABLE
+     PAIR "BTC/USD". B5's exact-string exclusion did not cover it, and the
+     holding was invisible to correlation entirely because
+     `_is_crypto("BTCUSD")` is False. B6 canonicalizes at the correlation
+     boundary via `core/symbol_policy.py`.
+  2. `pd.Series(bars["close"].values)` discarded the DatetimeIndex, so
+     `align` joined on POSITION rather than date. B6 builds date-indexed
+     closes, samples both series onto their common normalized-date grid, and
+     differences only afterwards.
 
-Both are LEFT DEFECTIVE here on purpose. B5 owns self-comparison only.
+Full coverage of both lives in tests/test_symbol_policy.py and
+tests/test_correlation_alignment.py. This file remains the authority on B5's
+self-exclusion, which B6 left intact -- it now operates on canonical forms.
+
+STILL OPEN -- R2-B7: `PositionTracker` keys, `PortfolioState` outside
+correlation, `current_weights`/crypto rebalance and trailing-stop routing all
+still carry the broker form.
 
 NOT TOUCHED, and pinned unchanged below: thresholds (0.85 / 0.70), lookback
 (60, requested as +5), `pct_change().dropna()`, positional alignment,
@@ -351,7 +359,10 @@ class TestSelfExclusion:
         Ordering is the whole reason the only-self case costs zero fetches.
         """
         code = _code_only(RiskManager.check_correlation)
-        assert (code.index("if s != symbol")
+        # R2-B6 canonicalizes first, so the self-filter now compares against
+        # the canonical `candidate` rather than the raw `symbol`.
+        assert (code.index("canonicalize_symbol(")
+                < code.index("if s != candidate")
                 < code.index("self._market_data is None or not existing_symbols"))
 
     def test_8d_caller_does_not_filter_redundantly(self):
@@ -501,12 +512,24 @@ class TestDataSemantics:
         assert r._corr_reject == 0.85
         assert r._corr_reduce == 0.70
 
-    def test_17_request_remains_lookback_plus_five(self):
+    def test_17_equity_request_still_resolves_to_lookback_plus_five(self):
+        """
+        MIGRATED BY R2-B6. The literal `self._corr_lookback + 5` moved into
+        `symbol_policy.source_bars_required`, which still returns 65 for the
+        configured 60 on the EQUITY branch -- so the equity request is
+        unchanged -- while crypto now requests more, because 65 crypto
+        calendar bars contain only ~46 equity sessions. Full coverage in
+        tests/test_symbol_policy.py and tests/test_correlation_alignment.py.
+        """
+        from core.symbol_policy import source_bars_required
         r, md = rm()
         r.check_correlation("SPY", ["QQQ"])
         assert md.requested_n == [65, 65]
-        code = _code_only(RiskManager.check_correlation)
-        assert code.count("self._corr_lookback + 5") == 2
+        assert source_bars_required(60, is_crypto=False) == 65
+        assert source_bars_required(60, is_crypto=True) > 65
+        helper = _code_only(RiskManager._correlation_closes)
+        assert "source_bars_required" in helper
+        assert "self._corr_lookback" in helper
 
     def test_18_insufficient_aligned_returns_still_skipped(self):
         r, md = rm()
@@ -529,40 +552,54 @@ class TestDataSemantics:
         assert r.check_correlation("SPY", ["QQQ"]) == "ok"
 
     #: The COMPLETE executable body of `check_correlation`, docstring
-    #: stripped and normalised through `ast.unparse`. Only the first two
-    #: lines are R2-B5's; everything below them predates it and must not
-    #: change. Pinning the whole body rather than diffing against a commit
-    #: is deliberate -- the first version of this test compared against
-    #: `git show HEAD:...`, which means "the parent" only until the change
-    #: is committed, after which HEAD IS the change and the diff is empty.
-    #: It passed pre-commit and failed post-commit. A literal pin cannot
-    #: rot that way and catches ANY future edit, not just the next one.
+    #: stripped and normalised through `ast.unparse`. Pinning the whole body
+    #: rather than diffing against a commit is deliberate -- the first
+    #: version of this test compared against `git show HEAD:...`, which means
+    #: "the parent" only until the change is committed, after which HEAD IS
+    #: the change and the diff is empty. It passed pre-commit and failed
+    #: post-commit. A literal pin cannot rot that way and catches ANY future
+    #: edit.
+    #:
+    #: Lines are attributed to the step that introduced them:
+    #:   B5 -- the self-exclusion filter
+    #:   B6 -- canonicalization, and the date-aware common-grid evidence
+    #:   pre-B5 -- the formula, thresholds and fail-open structure, which
+    #:             neither step touched
     EXPECTED_BODY = [
         "def check_correlation(self, symbol: str, "
         "existing_symbols: list[str]) -> str:",
-        # --- R2-B5, and nothing else in this list is B5's ---
+        # --- R2-B6: canonicalize BEFORE identity or evidence ---
+        "    candidate = canonicalize_symbol(symbol, self._symbol_map)",
+        "    if existing_symbols:",
+        "        existing_symbols = [canonicalize_symbol(s, "
+        "self._symbol_map) for s in existing_symbols]",
+        # --- R2-B5: self-exclusion, now on canonical forms ---
         "    if existing_symbols:",
         "        existing_symbols = [s for s in existing_symbols "
-        "if s != symbol]",
-        # --- everything below is pre-B5 and pinned unchanged ---
+        "if s != candidate]",
+        # --- pre-B5: the empty-set guard ---
         "    if self._market_data is None or not existing_symbols:",
         "        return 'ok'",
         "    try:",
-        "        bars = self._market_data.get_latest_bars(symbol, "
-        "self._corr_lookback + 5)",
-        "        rets = pd.Series(bars['close'].values)"
-        ".pct_change().dropna()",
+        # --- R2-B6: date-indexed closes, common grid, sample then diff ---
+        "        cand_close = self._correlation_closes(candidate)",
         "        max_corr = 0.0",
         "        for sym in existing_symbols:",
         "            try:",
-        "                other_bars = self._market_data.get_latest_bars("
-        "sym, self._corr_lookback + 5)",
-        "                other_rets = pd.Series(other_bars['close'].values)"
+        "                other_close = self._correlation_closes(sym)",
+        "                grid = cand_close.index.intersection("
+        "other_close.index).sort_values()",
+        "                r_series = cand_close.reindex(grid)"
         ".pct_change().dropna()",
-        "                aligned = rets.align(other_rets, join='inner')",
-        "                (r, o) = (aligned[0].to_numpy(dtype=float), "
-        "aligned[1].to_numpy(dtype=float))",
+        "                o_series = other_close.reindex(grid)"
+        ".pct_change().dropna()",
+        "                r = r_series.to_numpy(dtype=float)",
+        "                o = o_series.to_numpy(dtype=float)",
+        # --- pre-B5: minimum sample, formula, thresholds, fail-open ---
         "                if len(r) < 10:",
+        "                    logger.debug('check_correlation: %s vs %s "
+        "skipped -- only %d comparable return(s) on %d common date(s); "
+        "minimum is 10.', candidate, sym, len(r), len(grid))",
         "                    continue",
         "                corr = float(np.corrcoef(r, o)[0, 1])",
         "                max_corr = max(max_corr, abs(corr))",
@@ -600,25 +637,41 @@ class TestDataSemantics:
         """
         assert self._executable_body() == self.EXPECTED_BODY
 
-    def test_21a_b5_contributed_exactly_two_lines(self):
-        """The pin, read the other way: remove B5's two lines and what is
-        left must be the pre-B5 method exactly."""
+    def test_21a_b5_self_filter_is_still_exactly_two_lines(self):
+        """
+        MIGRATED BY R2-B6. B5's filter is unchanged, but canonicalization now
+        precedes it, so it sits at lines 4-5 instead of 1-2 -- and it now
+        compares against the CANONICAL candidate, which is what makes
+        "BTCUSD" recognisable as "BTC/USD".
+        """
         body = self._executable_body()
         b5_lines = ["    if existing_symbols:",
                     "        existing_symbols = "
-                    "[s for s in existing_symbols if s != symbol]"]
-        assert body[1:3] == b5_lines, "B5's filter is not where it belongs"
-        pre_b5 = [body[0]] + body[3:]
-        assert pre_b5 == [self.EXPECTED_BODY[0]] + self.EXPECTED_BODY[3:]
-        assert len(body) == len(self.EXPECTED_BODY)
+                    "[s for s in existing_symbols if s != candidate]"]
+        assert body[4:6] == b5_lines, body[:8]
+        # ...and B6's canonicalization is what precedes it.
+        assert "canonicalize_symbol" in body[1]
+        assert "canonicalize_symbol" in body[3]
 
-    def test_21b_arithmetic_tokens_all_still_present(self):
+    def test_21b_formula_tokens_all_still_present(self):
+        """
+        MIGRATED BY R2-B6. The EVIDENCE tokens changed -- `get_latest_bars`
+        moved into `_correlation_closes`, and positional
+        `align(other_rets, join="inner")` became an explicit common-date
+        grid. The FORMULA tokens did not change and are still pinned here.
+        """
         code = _code_only(RiskManager.check_correlation)
-        for token in ("get_latest_bars", "pct_change().dropna()",
-                      'align(other_rets, join="inner")', "np.corrcoef",
+        for token in ("pct_change().dropna()", "np.corrcoef",
                       "abs(corr)", "max(max_corr", "len(r) < 10",
                       "self._corr_reject", "self._corr_reduce"):
             assert token in code, token
+        # The evidence construction is now date-aware, not positional.
+        assert 'align(other_rets, join="inner")' not in code
+        assert "index.intersection(" in code
+        assert "reindex(grid)" in code
+        # ...and the fetch moved to the helper, which still requests bars.
+        assert "get_latest_bars" in _code_only(
+            RiskManager._correlation_closes)
 
     def test_21c_no_caching_batching_or_parallelism_added(self):
         code = _code_only(RiskManager.check_correlation)
@@ -770,17 +823,33 @@ class TestPreservation:
 
 
 # ===========================================================================
-# G. CRYPTO BOUNDARY -- what B5 fixes, and what R2-B6 still owns
+# G. CRYPTO BOUNDARY -- closed by R2-B6; R2-B7 still open
 #    (required 31-33)
 # ===========================================================================
 
-class TestCryptoBoundaryRemainsB6:
+class TestCryptoBoundaryResolvedByB6:
     """
-    B5's exact-string rule DOES exclude a crypto candidate when the held
-    symbol arrives in the canonical slash-bearing form. It does NOT when the
-    broker's positions endpoint supplies the slash-free form, which is what
-    production actually receives. That gap is R2-B6 and is asserted OPEN
-    here so B5 cannot be mistaken for solving crypto correlation.
+    FLIPPED BY R2-B6. This class was written to assert the crypto gaps were
+    OPEN, so B5 could not be mistaken for closing them. B6 has now closed
+    both:
+
+      * SYMBOL FORM -- holdings are canonicalized at the correlation
+        boundary, so a broker-reported "BTCUSD" is recognised as the
+        configured "BTC/USD" pair and excluded as self. `test_32` inverts
+        from "is NOT treated as the same symbol" to "IS".
+      * ALIGNMENT -- closes are date-indexed and sampled onto a common
+        normalized-date grid before differencing, so positional alignment is
+        gone. `test_33b` inverts from "left defective on purpose" to
+        "positional alignment is impossible".
+
+    Full coverage lives in tests/test_symbol_policy.py and
+    tests/test_correlation_alignment.py; what remains here is the boundary
+    check that B5's own behaviour still holds on canonical forms.
+
+    R2-B7 REMAINS OPEN, and is a DIFFERENT problem: `PositionTracker` keys,
+    `PortfolioState` outside correlation, `current_weights`/crypto rebalance
+    and trailing-stop routing all still carry the broker form. B6 created
+    the authority and applied it at one consumer.
     """
 
     def test_31_slash_bearing_crypto_self_is_excluded(self):
@@ -788,48 +857,55 @@ class TestCryptoBoundaryRemainsB6:
         assert r.check_correlation("BTC/USD", ["BTC/USD"]) == "ok"
         assert md.fetches == []
 
-    def test_32_slash_free_form_is_not_treated_as_the_same_symbol(self):
+    def test_32_slash_free_form_is_now_recognised_as_the_same_symbol(self):
         """
-        UNRESOLVED, R2-B6. "BTC/USD" != "BTCUSD", so the candidate is NOT
-        excluded and the loop still tries to fetch the holding.
+        RESOLVED, R2-B6. "BTCUSD" canonicalizes to "BTC/USD" and is
+        therefore excluded as self, with ZERO bar fetches -- where before B6
+        it was fetched as a distinct holding and silently skipped.
         """
         r, md = rm()
-        r.check_correlation("BTC/USD", ["BTCUSD"])
-        assert "BTCUSD" in md.fetches, (
-            "if this fails, slash normalisation was added -- that is B6")
+        assert r.check_correlation("BTC/USD", ["BTCUSD"]) == "ok"
+        assert md.fetches == [], (
+            "if this fails, canonicalization stopped recognising the broker "
+            "form as the configured pair")
 
-    def test_32b_the_classifier_disagrees_on_the_two_forms(self):
+    def test_32b_a_different_pair_remains_a_genuine_comparison(self):
+        """Exclusion must not become blanket suppression of crypto."""
+        r, md = rm()
+        r.check_correlation("BTC/USD", ["ETHUSD"])
+        assert md.fetches == ["BTC/USD", "ETH/USD"]
+        assert "ETHUSD" not in md.fetches
+
+    def test_32c_the_classifier_itself_is_unchanged(self):
         """
-        The second half of the B6 problem: even fetched, a slash-free crypto
-        symbol routes to the EQUITY bars endpoint, so crypto holdings are
-        invisible to correlation entirely.
+        `_is_crypto` was correct all along; the boundary upstream was wrong.
+        B6 fixed the boundary and left the classifier alone.
         """
         from core.market_data import MarketData
         assert MarketData._is_crypto("BTC/USD") is True
         assert MarketData._is_crypto("BTCUSD") is False
 
-    def test_33_b6_is_documented_as_unresolved(self):
+    def test_33_b7_is_documented_as_the_remaining_work(self):
         arch = _read("docs/ARCHITECTURE.md")
         runbook = _read("docs/RUNBOOK.md")
         assert "R2-B6" in arch
+        assert "R2-B7" in arch and "R2-B7" in runbook
         assert "BTCUSD" in arch
-        assert "R2-B6" in runbook
-        for token in ("alignment", "align"):
-            if token in arch.lower():
-                break
-        else:
-            raise AssertionError("B6 alignment item not documented")
 
-    def test_33b_alignment_defect_is_left_defective_on_purpose(self):
+    def test_33b_positional_alignment_is_now_impossible(self):
         """
-        B5 must NOT fix positional alignment. `.values` still discards the
-        DatetimeIndex.
+        FLIPPED BY R2-B6. This asserted that `.values` still discarded the
+        DatetimeIndex. It no longer does, and the evidence is built on a
+        common normalized-date grid.
         """
         code = _code_only(RiskManager.check_correlation)
-        assert 'pd.Series(bars["close"].values)' in code
-        assert 'pd.Series(other_bars["close"].values)' in code
-        assert "reindex" not in code
-        assert "join=\"inner\"" in code
+        helper = _code_only(RiskManager._correlation_closes)
+        assert 'pd.Series(bars["close"].values)' not in code + helper
+        assert 'pd.Series(other_bars["close"].values)' not in code + helper
+        assert 'bars["close"].copy()' in helper
+        assert ".normalize()" in helper
+        assert "index.intersection(" in code
+        assert 'align(other_rets, join="inner")' not in code
 
 
 # ===========================================================================

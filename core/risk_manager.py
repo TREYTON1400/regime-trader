@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -28,6 +28,12 @@ from core.spread_policy import (
     SpreadPolicyError,
     assess_spread,
     spread_bounds_from_config,
+)
+from core.symbol_policy import (
+    SymbolPolicyError,
+    canonical_symbol_map,
+    canonicalize_symbol,
+    source_bars_required,
 )
 
 logger = logging.getLogger(__name__)
@@ -393,6 +399,42 @@ class RiskManager:
             self._crypto_quote_max_age = None
             self._gate_config_error = str(exc)
 
+        # Canonical symbol authority (R2-B6). Resolved ONCE, and kept
+        # DELIBERATELY SEPARATE from the quote-gate try block above: an
+        # ambiguous crypto symbol set must not newly disable the R2-B2b
+        # execution-quote gate, whose failure surface B6 does not change.
+        #
+        # A resolution failure degrades correlation to its pre-B6
+        # exact-string behaviour (an empty map makes canonicalization a
+        # no-op) rather than raising, for the same reason the gate
+        # remembers its own error: RiskManager must stay constructable
+        # under a partial config. Correlation is already fail-open, so a
+        # degraded map cannot manufacture a rejection -- at worst a crypto
+        # holding stays unmatched, exactly as before B6.
+        self._symbol_map: "Mapping[str, str]" = canonical_symbol_map(None)
+        self._symbol_map_error: Optional[str] = None
+        try:
+            broker_cfg = config.get("broker", {}) if isinstance(config, dict) else {}
+            self._symbol_map = canonical_symbol_map(
+                broker_cfg.get("crypto_symbols")
+                if isinstance(broker_cfg, dict) else None
+            )
+        except (SymbolPolicyError, ValueError, TypeError) as exc:
+            self._symbol_map = canonical_symbol_map(None)
+            self._symbol_map_error = str(exc)
+            # The MODULE logger, resolved explicitly. `__init__`'s `logger`
+            # parameter shadows the module-level name, so a bare
+            # `logger.warning` here would call `.warning` on the injected
+            # trade logger -- which defaults to None, turning a degraded
+            # symbol map into an AttributeError that makes RiskManager
+            # unconstructable. Caught by test_40d.
+            logging.getLogger(__name__).warning(
+                "canonical symbol map unavailable (%s); correlation falls "
+                "back to exact-string symbol matching, so a crypto holding "
+                "reported in broker form will not be matched to its "
+                "configured pair.", exc,
+            )
+
         # Mutable state
         self._trades_today: int = 0
         self._recent_signals: list[tuple[str, float]] = []   # (symbol, timestamp)
@@ -677,59 +719,85 @@ class RiskManager:
         concentration -- and the ~1.2 s of bar fetches that produced the real
         evidence was thrown away.
 
-        SELF MEANS EXACT STRING EQUALITY, deliberately. Every producer of
-        these strings in this repository already emits the canonical form:
-        signals, `broker.symbols`, and equity broker positions are all plain
-        uppercase tickers. B5 adds NO uppercasing, slash stripping, aliasing
-        or symbol-normalization layer -- each would imply a variance that
-        does not exist for equities while doing nothing about the one that
-        does (below).
+        SELF IS DECIDED ON THE CANONICAL FORM (R2-B6). B5 compared exact
+        strings, which was right for equities -- signals, `broker.symbols`
+        and equity broker positions are all plain uppercase tickers -- but
+        wrong for crypto, because Alpaca uses TWO deliberate
+        representations:
 
-        NOT SOLVED HERE -- R2-B6 owns both:
+            HELD ASSET    (positions)            BTCUSD
+            TRADABLE PAIR (orders, market data)  BTC/USD
 
-          1. CRYPTO SYMBOL FORM. Alpaca's POSITIONS endpoint canonicalises
-             crypto slash-free (`get_open_position("BTCUSD")` answers
-             "position does not exist"; `"BTC/USD"` returns a bare 404
-             because the slash breaks the URL path), while assets, market
-             data, spread policy and quantity policy all use `BTC/USD`.
-             PositionTracker keys by the broker's position symbol, so a held
-             crypto position arrives here as `"BTCUSD"` and
-             `"BTC/USD" != "BTCUSD"` -- self-exclusion does NOT cover it.
-             The self-comparison is unreachable for crypto anyway, for a
-             worse reason: `MarketData._is_crypto("BTCUSD")` is False, so the
-             bars request routes to the EQUITY endpoint and the pair is
-             silently skipped. Crypto holdings are invisible to correlation
-             entirely, which no amount of self-exclusion fixes.
-          2. RETURN ALIGNMENT. `pd.Series(bars["close"].values)` discards the
-             DatetimeIndex, so `align` joins on POSITION, not date. Measured
-             at the production lookback: SPY returns 65 bars spanning 95
-             calendar days while BTC/USD returns 65 bars spanning 64, so the
-             same positions are ~31 days apart and any crypto-vs-equity
-             correlation is computed on temporally mismatched series. Equity
-             vs equity is unaffected (identical NYSE session grids), which is
-             why this never surfaced. LEFT DEFECTIVE in B5 on purpose.
+        That is documented venue semantics, not malformed legacy data: the
+        positions list names what you OWN, an order names what you EXCHANGE.
+        `PositionTracker` keys on the broker's form, so a held crypto
+        position reached here as "BTCUSD" while the signal said "BTC/USD" --
+        two different instruments to a string comparison. B6 reduces both to
+        the configured pair FIRST, via `symbol_policy`, so identity and
+        evidence are decided on one representation. Unknown symbols pass
+        through unchanged; nothing is guessed.
 
-        Everything else is untouched by B5: thresholds, lookback, the +5 bar
-        request, `pct_change().dropna()`, positional alignment,
-        `np.corrcoef`, `abs()`, maximum-over-holdings, the `len < 10` skip,
-        per-pair and whole-call fail-open behaviour, and the
+        EVIDENCE IS DATE-AWARE AND USES EQUIVALENT HOLDING PERIODS (R2-B6).
+        Closes are indexed by normalized UTC date, both series are SAMPLED
+        onto their common date grid, and returns are computed only AFTER
+        sampling. See `_correlation_closes` for why the index must survive,
+        and why sampling must precede differencing:
+
+            an equity Friday->Monday return must be compared against the
+            crypto FRIDAY->MONDAY return, not the crypto Sunday->Monday one
+
+        Differencing first and sampling second would compare a 1-day crypto
+        return against a 3-day equity return and silently discard the
+        weekend move -- measured at -2.10% on 2026-05-15/18, against a
+        -2.68% correct Friday->Monday figure and a -0.59% Sunday->Monday
+        one. A market holiday behaves identically: the equity bar index
+        itself defines the session grid, so no exchange calendar is needed.
+
+        The cross-asset statistic is therefore a SESSION-TO-SESSION return
+        correlation, which is the only common ground the two calendars have
+        at daily frequency. Equity/equity and crypto/crypto results are
+        unchanged -- verified bit-identical to pre-B6 -- because each of
+        those pairs already shares one contiguous grid.
+
+        STILL NOT SOLVED HERE -- R2-B7 owns the broader boundary. B6 creates
+        the canonical authority and applies it at THIS consumer only.
+        `PositionTracker` keys, `PortfolioState` outside correlation,
+        `current_weights` and the crypto rebalance, trailing-stop symbol
+        routing and `modify_stop` lookups all still carry the broker form.
+        Applying canonicalization there changes WHICH TRADES OCCUR -- a held
+        crypto position is currently invisible to `current_weights`, so the
+        rebalance reads a zero weight -- and that deserves its own review
+        rather than riding along inside an evidence fix.
+
+        Everything else is untouched by B5 and B6: thresholds, the lookback
+        VALUE, `np.corrcoef`, `abs()`, maximum-over-holdings, the `len < 10`
+        skip, per-pair and whole-call fail-open behaviour, and the
         `TOTAL_EXPOSURE` rejection reason.
 
         `abs()` is preserved as-is: a genuine -0.95 still counts as 0.95 and
         still rejects. Whether a hedge should be treated as concentration is
-        a real question and not B5's.
+        a real question and not B5's or B6's.
         """
-        # Self-exclusion, BEFORE the empty-set guard and therefore before any
-        # bar fetch. Filtering here rather than at the caller keeps the
-        # cross-symbol invariant with the method that owns it -- this is
-        # public, and a future caller would otherwise re-arm the same trap.
-        # A comprehension removes EVERY occurrence, so a caller-supplied list
-        # with repeats is handled without a deduplication subsystem; the
-        # production input is a dict's keys and is already unique.
+        # 1. CANONICALIZE, before anything else (R2-B6). Broker position
+        #    symbols name the HELD ASSET ("BTCUSD"); signals and market data
+        #    name the TRADABLE PAIR ("BTC/USD"). Both must be reduced to one
+        #    representation before identity or evidence can be compared --
+        #    otherwise "BTC/USD" and "BTCUSD" are two different instruments
+        #    to the self-filter and two different endpoints to the data
+        #    layer. Unknown symbols pass through unchanged.
+        candidate = canonicalize_symbol(symbol, self._symbol_map)
         if existing_symbols:
-            existing_symbols = [s for s in existing_symbols if s != symbol]
+            existing_symbols = [
+                canonicalize_symbol(s, self._symbol_map)
+                for s in existing_symbols
+            ]
 
-        # An empty comparison set reuses the guard that was already here:
+        # 2. R2-B5 self-exclusion, now operating on canonical forms, so a
+        #    "BTCUSD" holding is recognised as the candidate "BTC/USD".
+        if existing_symbols:
+            existing_symbols = [s for s in existing_symbols if s != candidate]
+
+        # 3. An empty comparison set reuses the guard that was already here:
         # "no distinct holding to correlate against" is the ABSENCE of
         # evidence, not evidence of concentration. Nothing is fetched, no
         # zero correlation is fabricated, and it is not an error. A
@@ -737,16 +805,32 @@ class RiskManager:
         if self._market_data is None or not existing_symbols:
             return "ok"
         try:
-            bars = self._market_data.get_latest_bars(symbol, self._corr_lookback + 5)
-            rets = pd.Series(bars["close"].values).pct_change().dropna()
+            cand_close = self._correlation_closes(candidate)
             max_corr = 0.0
             for sym in existing_symbols:
                 try:
-                    other_bars = self._market_data.get_latest_bars(sym, self._corr_lookback + 5)
-                    other_rets = pd.Series(other_bars["close"].values).pct_change().dropna()
-                    aligned = rets.align(other_rets, join="inner")
-                    r, o = aligned[0].to_numpy(dtype=float), aligned[1].to_numpy(dtype=float)
+                    other_close = self._correlation_closes(sym)
+
+                    # 4. COMMON GRID FIRST, then SAMPLE, then DIFFERENCE.
+                    #    The order is the whole point of B6 -- see
+                    #    `_correlation_closes` for why the reverse is wrong.
+                    grid = cand_close.index.intersection(
+                        other_close.index).sort_values()
+                    r_series = cand_close.reindex(grid).pct_change().dropna()
+                    o_series = other_close.reindex(grid).pct_change().dropna()
+                    r = r_series.to_numpy(dtype=float)
+                    o = o_series.to_numpy(dtype=float)
                     if len(r) < 10:
+                        # Unchanged fail-open skip, now with the reason
+                        # visible: "no comparable history" is a different
+                        # operator fact from "low correlation", and before
+                        # B6 both were silent.
+                        logger.debug(
+                            "check_correlation: %s vs %s skipped -- only %d "
+                            "comparable return(s) on %d common date(s); "
+                            "minimum is 10.",
+                            candidate, sym, len(r), len(grid),
+                        )
                         continue
                     corr = float(np.corrcoef(r, o)[0, 1])
                     max_corr = max(max_corr, abs(corr))
@@ -760,6 +844,61 @@ class RiskManager:
         except Exception as exc:
             logger.warning("check_correlation failed for %s: %s", symbol, exc)
             return "ok"
+
+    def _correlation_closes(self, symbol: str) -> "pd.Series":
+        """
+        The date-indexed close series used as correlation evidence (R2-B6).
+
+        Returns a `pd.Series` of closes indexed by NORMALIZED UTC DATE.
+
+        WHY THE INDEX MUST SURVIVE. The pre-B6 construction was
+        `pd.Series(bars["close"].values)`, which throws the DatetimeIndex
+        away and leaves a RangeIndex. `align(join="inner")` then joined two
+        assets by ROW POSITION. Measured at the production lookback: SPY
+        returned 65 bars spanning 95 calendar days while BTC/USD returned 65
+        spanning 64 -- the same COUNT over windows a month apart -- so row 1
+        of one was 2026-06-05 and row 1 of the other 2026-07-06. The
+        resulting number was not an imprecise correlation; it was unrelated
+        to the truth. Measured BTC/USD vs SPY: -0.1401 positional against
+        +0.3581 correctly aligned -- the wrong SIGN. Equity-versus-equity
+        was unaffected only because those pairs share one NYSE grid.
+
+        WHY NORMALIZED DATE AND NOT RAW TIMESTAMP. Alpaca stamps daily
+        equity bars at 00:00 America/New_York expressed in UTC -- 04:00
+        during EDT, 05:00 during EST -- and crypto bars at 00:00 UTC. So the
+        exact-timestamp intersection of an equity and a crypto window is
+        ZERO, and a "date-aware" fix that simply preserved the index and
+        aligned on timestamps would silently drop every cross-asset pair
+        below the 10-return minimum: the same invisibility as before B6,
+        reached by a different route and much harder to notice. Normalizing
+        gives 46 common dates on the same data, and was verified across a
+        DST boundary to equal the ET session date for all 400 sampled bars.
+
+        NO NEW COERCION POLICY. `close` arrives float64 for both classes and
+        `MarketData._validate_data` has already run, so nothing here calls
+        `pd.to_numeric` or chooses an `errors=` behaviour. Whatever the
+        retrieval layer returns is the authority, and an arithmetic failure
+        lands in the caller's per-pair `except` exactly as before.
+
+        SOURCE LENGTH IS ASSET-AWARE (`symbol_policy.source_bars_required`).
+        Equity still requests `lookback + 5` -- 65 for the configured 60,
+        byte-for-byte the pre-B6 value. Crypto requests ~93, because 65
+        crypto calendar bars contain only ~46 equity sessions and so
+        delivered ~45 of the configured 60 comparable returns.
+
+        Asset class comes from `MarketData._is_crypto`, the repository's one
+        classifier, imported locally so the risk layer carries no
+        module-level dependency on the retrieval layer -- mirroring
+        `_quote_and_spread_gate`.
+        """
+        from core.market_data import MarketData
+
+        n = source_bars_required(
+            self._corr_lookback, is_crypto=MarketData._is_crypto(symbol))
+        bars = self._market_data.get_latest_bars(symbol, n)
+        close = bars["close"].copy()
+        close.index = close.index.normalize()
+        return close
 
     def get_sector_exposure(
         self,

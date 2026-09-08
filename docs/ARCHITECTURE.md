@@ -1055,25 +1055,154 @@ Unchanged by B5: thresholds (`0.85` reject / `0.70` reduce), lookback (`60`, req
 `len < 10` skip, per-pair and whole-call fail-open behaviour, the dormant `"reduce"` result, and the
 `TOTAL_EXPOSURE` rejection reason. A genuine `-0.95` still counts as `0.95` and still rejects.
 
+### Correlation evidence correctness (R2-B6) — complete
+
+B6 fixed the **evidence** fed to the correlation formula. The formula, thresholds and fail-open
+semantics are untouched.
+
+#### Alpaca's asset-vs-pair distinction
+
+This is deliberate venue semantics, not malformed legacy data:
+
+| | Representation | Used by |
+|---|---|---|
+| **HELD ASSET** | `BTCUSD`, `ETHUSD`, `SOLUSD` | `GET /v2/positions`, `PositionTracker` |
+| **TRADABLE PAIR** | `BTC/USD`, `ETH/USD`, `SOL/USD` | orders, market data, spread policy, quantity policy |
+
+Alpaca's documentation states the positions list shows `BTCUSD` "to denote you hold BTC asset", while
+an order for `BTC/USD` expresses "exchanging USD with BTC". One names what you **own**, the other
+what you **trade**. `alpaca-py` translates neither direction — `Position.symbol` is a bare `str` with
+no alias and no validator — so the broker's form reaches the domain untouched.
+
+Neither form works at both boundaries, which is why a canonical form must be *chosen*:
+
+```
+GET /v2/positions/BTCUSD    -> {"code":40410000,"message":"position does not exist"}
+GET /v2/positions/BTC/USD   -> bare 404 (the slash adds a path segment)
+crypto bars "BTCUSD"        -> invalid symbol: does not match ^[A-Z]+x?/[A-Z]+$
+crypto bars "BTC/USD"       -> data
+```
+
+#### `core/symbol_policy.py` — the canonical authority
+
+`broker.crypto_symbols` **defines the canonical tradable representation**, and the mapping is
+**derived by inverting that configured set**, never by string surgery. Canonical → broker is
+mechanical (drop the slash); broker → canonical is not, because recovering `BTC/USD` from `BTCUSD`
+means deciding where the slash belongs and `B/TCUSD` is equally consistent with the characters. A
+guess would silently name a **different instrument**.
+
+- Configured pairs map both ways: `BTCUSD → BTC/USD` and `BTC/USD → BTC/USD` (identity).
+- **Unknown symbols pass through unchanged.** `AAPL` stays `AAPL`; `DOGEUSD` stays `DOGEUSD` unless
+  `DOGE/USD` is configured. No slash is inserted, no case folded, no separator guessed.
+- **Ambiguous configured sets are refused at construction** — two pairs collapsing to one broker key
+  raise rather than resolve by configuration order.
+
+#### Correlation canonicalizes at its own boundary
+
+`check_correlation` canonicalizes holdings **first**, then applies the R2-B5 self-filter, then the
+empty-set guard, then fetches. So a `BTCUSD` holding is recognised as the `BTC/USD` candidate and
+excluded with **zero** bar fetches, while an `ETHUSD` holding becomes `ETH/USD` and remains a genuine
+distinct comparison — fetched from the **crypto** endpoint, because it now carries the slash.
+`MarketData._is_crypto` is unchanged: the classifier was correct, the boundary upstream was wrong.
+
+#### Common-grid closes, sampled before differencing
+
+Closes keep their `DatetimeIndex`, normalized to UTC calendar date. Both series are **sampled onto
+their common date grid**, and returns are computed **only after sampling**:
+
+```
+grid  = candidate_close.index ∩ holding_close.index          (sorted)
+r     = candidate_close.reindex(grid).pct_change().dropna()
+o     = holding_close.reindex(grid).pct_change().dropna()
+```
+
+**Why the index must survive.** The pre-B6 construction was `pd.Series(bars["close"].values)`, which
+discarded the index and left `align(join="inner")` joining by **row position**. Measured at the
+production lookback, `SPY` returned 65 bars spanning 95 calendar days and `BTC/USD` 65 spanning 64 —
+the same *count* over windows a month apart. `BTC/USD` vs `SPY` read **−0.1401** positionally against
+**+0.3581** correctly aligned: the wrong **sign**, not an imprecise estimate.
+
+**Why normalized date and not raw timestamp.** Equity daily bars are stamped 00:00
+America/New_York expressed in UTC — **04:00** under EDT, **05:00** under EST — and crypto at **00:00
+UTC**, so the exact-timestamp intersection is **zero**. A "date-aware" fix that preserved the index
+and aligned on timestamps would drop every cross-asset pair below the 10-return minimum: the same
+invisibility as before B6, reached differently and much harder to notice. Normalizing gives 46 common
+dates on the same data, and was verified across a DST boundary to equal the ET session date for all
+400 sampled bars.
+
+**Why sampling must precede differencing.** An equity Friday→Monday return spans three calendar days.
+Differencing first and selecting equity dates second yields the crypto **Sunday→Monday** return — one
+day — and silently discards the weekend move. Measured on 2026-05-15/18:
+
+| | Return |
+|---|---|
+| equity Friday→Monday | −0.0703% |
+| crypto Friday→Monday (**sample-then-difference**) | **−2.6759%** |
+| crypto Sunday→Monday (difference-then-sample) | −0.5907% |
+| crypto Friday→Sunday, silently discarded by the wrong order | −2.0976% |
+
+A market holiday behaves identically: it is absent from the equity index, so it leaves the grid, and
+both sides then measure the return across the longer gap. **No exchange-calendar dependency is
+required — the equity bar index itself defines the session grid.**
+
+#### What the cross-asset statistic means
+
+A crypto-versus-equity correlation is a **session-to-session return correlation**: the only common
+ground the two calendars have at daily frequency. It is not the same statistic as a crypto 24/7 daily
+correlation. Weekend and holiday movement is *incorporated* into the longer crypto return between
+equity session endpoints, not dropped.
+
+**Same-class results are unchanged**, verified bit-identical to pre-B6 (`0.9161387590` SPY/QQQ,
+`0.8727563585` BTC/ETH, `0.8128549546` ETH/SOL), because each of those pairs already shares one
+contiguous grid.
+
+#### Lookback means comparable return observations
+
+`correlation_lookback_days: 60` now means **60 comparable return observations**. The key keeps its
+name for compatibility; `_days` is historical naming. Source history is asset-aware and **derived**:
+
+```
+required_dates = L + 1                                    N returns need N+1 dates
+equity  = L + EQUITY_SOURCE_MARGIN_BARS                   60 -> 65   (unchanged)
+crypto  = ceil(required_dates * 7 / 5) + HOLIDAY_MARGIN   60 -> 93
+```
+
+Measured common equity-session dates by crypto request length: 65 → 46 dates (45 returns), 85 → 58,
+90 → 61 (60 returns), 95 → 64. So the pre-B6 universal 65 delivered ~45 of the configured 60 — a 25%
+shortfall. The longer window is requested for crypto **unconditionally**: one API call either way,
+only the payload differs.
+
+#### Failure semantics unchanged
+
+Fewer than 10 comparable returns, or zero overlapping dates, skips that pair — fail-open, as before,
+and no positional pairs are fabricated. The skip is now logged at **DEBUG** with the comparable-return
+and common-date counts, so "no comparable history" is distinguishable from "low correlation". No new
+rejection reason was added.
+
 ### Still out of scope
 
-- **R2-B6 — correlation evidence correctness.** Two measured defects that B5 deliberately does
-  **not** fix. **Crypto correlation is not solved.**
-  1. **Crypto position symbol canonicalization.** Alpaca's *positions* endpoint canonicalises crypto
-     slash-free — `get_open_position("BTCUSD")` answers `"position does not exist"` while
-     `"BTC/USD"` returns a bare 404 because the slash breaks the URL path — whereas assets, market
-     data, spread policy and quantity policy all use `BTC/USD`. `PositionTracker` keys by the
-     broker's position symbol, so a held crypto position arrives as `BTCUSD` and
-     `"BTC/USD" != "BTCUSD"`: **B5's exact-string exclusion does not cover it.** Worse, crypto
-     holdings are invisible to correlation entirely, because `MarketData._is_crypto("BTCUSD")` is
-     `False` and the bars request routes to the **equity** endpoint, where the pair is silently
-     skipped. B6 must make crypto holdings genuinely visible to correlation.
-  2. **Date-aware return alignment.** `pd.Series(bars["close"].values)` discards the
-     `DatetimeIndex`, so `align(join="inner")` joins on **position**, not date. Measured at the
-     production lookback: `SPY` returns 65 bars spanning **95** calendar days while `BTC/USD` returns
-     65 bars spanning **64** — same count, windows ~31 days apart — so any crypto-versus-equity
-     correlation is computed on temporally mismatched series. Equity-versus-equity is unaffected
-     (identical NYSE session grids), which is why this never surfaced.
+- **R2-B7 — application position identity boundary.** B6 created the canonical authority and applied
+  it at **one** consumer. Everything below still carries the broker form, and applying
+  canonicalization there **changes which trades occur**, so it needs its own review:
+  - `PositionTracker` keys on `bp.symbol` (the broker form).
+  - `PortfolioState.positions` outside correlation, so crypto exposure is invisible to risk steps 8
+    and 10–13.
+  - `current_weights` / the crypto rebalance: `current_weights.get("BTC/USD")` cannot match a
+    `BTCUSD` key, so `current_w` reads `0.0` and `needs_rebalance` takes its "I hold nothing" branch.
+  - `_update_trailing_stops` sends `pos.symbol` to `get_latest_bars`, which for a crypto holding
+    routes to the equity endpoint and returns an empty frame.
+  - `modify_stop(pos.symbol, …)` resolves against the internal order log keyed by the canonical
+    symbol used at submission. Not a broker call, so not a mutation hazard.
+- **SELL pricing** remains bar-derived. Improving it would require a quote dependency on a
+  risk-reducing path, where a dead feed must never impede an exit — a different decision with a
+  different precondition.
+- **`"reduce"` is dormant.** `check_correlation` computes it against `correlation_reduce_threshold`,
+  but the only production caller acts on `"reject"` alone, so the `0.70` threshold has no effect on
+  any decision today. Neither B5 nor B6 wired it up.
+- **`abs(corr)`** treats a genuine hedge as concentration. Unchanged by B5 and B6.
+- **`_with_retry` retries a 404** ten times with exponential backoff. The correlation path never
+  calls `get_position` and market-data endpoints pass symbols as request **params** rather than URL
+  path segments, so B6 cannot trigger it.
 - **SELL pricing** remains bar-derived. Improving it would require a quote dependency on a
   risk-reducing path, where a dead feed must never impede an exit — a different decision with a
   different precondition.

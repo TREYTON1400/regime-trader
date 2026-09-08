@@ -614,12 +614,21 @@ against the broker** before any retry, then retried at most **once**.
   adding to it. If a held-symbol BUY **still** rejects for correlation, that is now a real result:
   inspect the **distinct** holdings and the `correlation_reject_threshold` (0.85), not the
   self-comparison.
-- **Crypto correlation is still not trustworthy (R2-B6).** Crypto *holdings* are effectively invisible
-  to the correlation check, because the broker reports crypto positions slash-free (`BTCUSD`) while
-  the rest of the system uses `BTC/USD` — so the symbol is neither excluded as self nor fetched as
-  crypto. Separately, return series are aligned by **position rather than date**, and crypto's 65
-  daily bars span ~64 calendar days against an equity's ~95, so any crypto-versus-equity correlation
-  compares mismatched dates. Do not read a crypto correlation result as meaningful until B6 lands.
+- **Correlation evidence is now correct (R2-B6).** Holdings are canonicalized at the correlation
+  boundary, so a broker-reported `BTCUSD` position is recognised as the configured `BTC/USD` pair;
+  and returns are computed on **common normalized-date grids**, sampling closes *before*
+  differencing, so an equity Friday→Monday return is compared against the crypto Friday→Monday
+  return rather than the Sunday→Monday one. A cross-asset correlation is a **session-to-session**
+  statistic; weekend and holiday movement is carried inside the longer crypto return between equity
+  session endpoints.
+- **Correlation still fails open.** Fewer than 10 comparable returns, or no overlapping dates, skips
+  that pair. That skip is logged at DEBUG with the comparable-return and common-date counts, so
+  "no comparable history" is distinguishable from "low correlation" in the logs.
+- **Application-wide crypto position identity is still R2-B7.** B6 fixed correlation only.
+  `PositionTracker`, `PortfolioState` outside correlation, `current_weights`/crypto rebalance and
+  trailing-stop routing all still carry the broker symbol form. **Do not treat crypto rebalance,
+  crypto exposure limits, or crypto trailing-stop state as complete until B7 lands**: a held crypto
+  position reads as a zero weight to the rebalance and is invisible to the exposure steps.
 
 ### Initial BUY quote-evidence invariant (R2-B4)
 
