@@ -38,6 +38,11 @@ from core.quantity_policy import (
     assess_quantity,
 )
 from core.spread_policy import SpreadPolicyError
+from core.symbol_policy import (
+    SymbolPolicyError,
+    broker_symbol as _broker_symbol,
+    canonical_symbol_map,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -338,6 +343,35 @@ class OrderExecutor:
         bc = (config or {}).get("broker", config or {})
 
         self._offset_pct: float = float(bc.get("limit_order_offset_pct", 0.001))
+
+        # --- Broker position identity (R2-B7) -----------------------------
+        #
+        # The domain speaks the CANONICAL tradable symbol everywhere, and
+        # that is correct -- except at `/v2/positions/{id}`, which addresses
+        # a position by the HELD ASSET. `/positions/BTC/USD` 404s because the
+        # SDK interpolates the identifier raw into the URL path and the slash
+        # adds a segment; `/positions/BTCUSD` answers properly. So the one
+        # broker-position lookup in this class translates back.
+        #
+        # Same authority as R2-B6 and the PositionTracker: one module,
+        # multiple consumers. A construction failure falls back to the
+        # identity mapping and is remembered, never raised -- the executor
+        # must stay constructable, and an unmapped symbol simply reproduces
+        # the pre-B7 behaviour for that pair.
+        self._symbol_map = canonical_symbol_map(None)
+        self._symbol_map_error: Optional[str] = None
+        try:
+            self._symbol_map = canonical_symbol_map(bc.get("crypto_symbols"))
+        except (SymbolPolicyError, ValueError, TypeError) as exc:
+            self._symbol_map = canonical_symbol_map(None)
+            self._symbol_map_error = str(exc)
+            logging.getLogger(__name__).critical(
+                "OrderExecutor: canonical symbol map unavailable (%s); "
+                "crypto broker position lookups will use the canonical "
+                "pair, which the Alpaca positions endpoint rejects, so a "
+                "crypto SELL retry will refuse. BUY paths and equities are "
+                "unaffected.", exc,
+            )
         self._timeout: int = int(bc.get("order_timeout_seconds", 30))
         self._rr_ratio: float = float(bc.get("default_rr_ratio", 2.0))
         self._retry_as_market: bool = bool(bc.get("retry_as_market", True))
@@ -1063,9 +1097,29 @@ class OrderExecutor:
 
         Read-only. `close_position` and `close_all_positions` are untouched
         and remain position-based, so neither can oversell.
+
+        BROKER IDENTITY, NOT DOMAIN IDENTITY (R2-B7). *symbol* arrives as the
+        CANONICAL tradable symbol -- the caller passes `signal.symbol` -- and
+        that is invalid at `/v2/positions/{id}`, which names the HELD ASSET.
+        Before B7 this sent "SOL/USD", producing a bare 404 whose message
+        contains neither "404" nor "position does not exist", so
+        `AlpacaClient.get_position` re-raised instead of returning None and
+        `_with_retry` treated it as retryable: TEN attempts with exponential
+        backoff, ~511 s = 8.5 MINUTES of blocking, and then a CRITICAL alert
+        claiming the position could not be established. The clamp failed
+        CLOSED, so no oversell was possible -- but a risk-reducing crypto
+        SELL retry could never execute, and the trading cycle stalled.
+        Translating the identifier removes both. `_with_retry` itself is
+        untouched: its 404 classification remains a separate deferred issue.
         """
+        lookup_symbol = _broker_symbol(symbol, self._symbol_map)
+        if lookup_symbol != symbol:
+            logger.debug(
+                "SELL clamp: looking up broker position for %s as %s "
+                "(held-asset identifier)", symbol, lookup_symbol,
+            )
         try:
-            position = self._client.get_position(symbol)
+            position = self._client.get_position(lookup_symbol)
         except Exception as exc:
             self._log_execution_incident(
                 symbol,

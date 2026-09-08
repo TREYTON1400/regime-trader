@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
+from core.symbol_policy import (
+    SymbolPolicyError,
+    canonical_symbol_map,
+    canonicalize_symbol,
+)
+
 import pandas as pd
 
 
@@ -55,6 +61,24 @@ class TrackedPosition:
     trade_id: str
     weight: float
 
+    #: The broker's HELD-ASSET identifier for this position (R2-B7).
+    #:
+    #: `symbol` above is the CANONICAL tradable representation -- the one
+    #: strategies, config, market data, order submission and every policy
+    #: module use ("BTC/USD"). Alpaca addresses a POSITION by the held asset
+    #: instead ("BTCUSD"), and that is deliberate venue semantics rather than
+    #: malformed data: the positions list names what you OWN, an order names
+    #: what you EXCHANGE. Neither string is valid at the other's boundary --
+    #: `/v2/positions/BTC/USD` 404s because the slash adds a path segment,
+    #: and the crypto bars endpoint rejects "BTCUSD" outright.
+    #:
+    #: So this field is not a duplicate of `symbol`; it is the identifier the
+    #: Alpaca positions resource requires. Equities and unmapped symbols
+    #: carry the same value in both fields.
+    #:
+    #: Defaulted so the pre-B7 construction sites remain valid unchanged.
+    broker_symbol: str = ""
+
 
 @dataclass
 class PortfolioSnapshot:
@@ -94,6 +118,7 @@ class PositionTracker:
         circuit_breaker=None,
         config: Optional[dict] = None,
         logger=None,
+        canonicalize: "Optional[Callable[[str], str]]" = None,
     ) -> None:
         """
         Args:
@@ -101,6 +126,12 @@ class PositionTracker:
             circuit_breaker: Optional CircuitBreaker for drawdown gating.
             config:          Full app config dict; reads from config['broker'].
             logger:          Optional logger; falls back to stdlib if None.
+            canonicalize:    Optional symbol canonicalizer (R2-B7). Defaults
+                             to one derived from
+                             config['broker']['crypto_symbols'] via
+                             core.symbol_policy -- injected rather than
+                             imported globally so a test can supply a plain
+                             function with no config.
         """
         self._client = client
         self._circuit_breaker = circuit_breaker
@@ -111,6 +142,53 @@ class PositionTracker:
         bc: dict = _cfg.get("broker", _cfg)
         self._reconnect_attempts: int = int(bc.get("reconnect_max_attempts", 10))
         self._base_delay: float = float(bc.get("reconnect_base_delay_seconds", 1.0))
+
+        # --- Canonical position identity (R2-B7) --------------------------
+        #
+        # ONE authority: core/symbol_policy.py, the same module R2-B6 already
+        # uses for correlation. This is a second CONSUMER of an immutable
+        # mapping derived from the same configured universe, not a second
+        # normalization algorithm.
+        #
+        # A construction failure (an ambiguous configured set) logs CRITICAL
+        # and falls back to the IDENTITY mapping. It must never refuse to
+        # track positions: position visibility is risk-reducing information,
+        # and losing all of it because one config entry is ambiguous would be
+        # strictly worse than mis-keying one crypto holding. Equities are
+        # unaffected either way, since they have no distinct broker form.
+        self._symbol_map = canonical_symbol_map(None)
+        self._symbol_map_error: Optional[str] = None
+        if canonicalize is not None:
+            self._canonicalize: Callable[[str], str] = canonicalize
+        else:
+            try:
+                self._symbol_map = canonical_symbol_map(bc.get("crypto_symbols"))
+            except (SymbolPolicyError, ValueError, TypeError) as exc:
+                self._symbol_map = canonical_symbol_map(None)
+                self._symbol_map_error = str(exc)
+                self._logger.critical(
+                    "PositionTracker: canonical symbol map unavailable (%s); "
+                    "falling back to broker-form position keys. Crypto "
+                    "positions will not be matched to their configured pair, "
+                    "so rebalance weights, trailing stops and correlation "
+                    "may mis-read them. Positions remain fully visible.",
+                    exc,
+                )
+            self._canonicalize = (
+                lambda s: canonicalize_symbol(s, self._symbol_map))
+
+        # The configured tradable universe, for detecting a broker position
+        # this bot cannot manage. Membership is checked, never guessed.
+        self._known_symbols: set = set()
+        for s in (bc.get("symbols") or []):
+            if isinstance(s, str) and s.strip():
+                self._known_symbols.add(s.strip())
+        self._known_symbols |= set(self._symbol_map.keys())
+        self._known_symbols |= set(self._symbol_map.values())
+
+        #: Unmapped broker symbols already warned about, so an unmanaged
+        #: holding is reported once rather than on every sync.
+        self._unmanaged_warned: set = set()
 
         # Thread-safe state
         self._lock = threading.Lock()
@@ -183,6 +261,72 @@ class PositionTracker:
     # REST sync
     # ------------------------------------------------------------------
 
+    def _canonical_broker_view(self, broker_positions) -> dict:
+        """
+        A CANONICAL view of the broker's positions (R2-B7).
+
+        Returns `{canonical_symbol: BrokerPosition}`.
+
+        CANONICALIZE ONCE, UP FRONT. Everything downstream -- the write key,
+        the broker-symbol set, the stale-removal arithmetic, mismatch
+        detection and `TrackedPosition.symbol` -- must speak ONE identity.
+        Canonicalizing only the write key would be actively destructive:
+        `sync()` deletes any tracked key absent from the broker set, so a
+        canonical key written from a "BTCUSD" position would be removed in
+        the SAME call, and `reconcile()`'s set arithmetic has the identical
+        shape. That failure is invisible to a single-position test and only
+        appears on a SECOND consecutive sync.
+
+        UNMANAGED POSITIONS ARE RETAINED, NEVER GUESSED OR DROPPED. If the
+        broker reports a symbol that is neither a configured crypto pair (in
+        either representation) nor a configured equity, it is kept under its
+        own symbol and warned about ONCE. It must stay visible through
+        `get_all_positions`, `get_weights` and `PortfolioState`, and keep
+        contributing to the position count, total exposure and gross
+        leverage -- the bot cannot trade what it cannot name, but an
+        unexpected holding is precisely what an operator must see. Inventing
+        a pair for it would be worse than either: it would name a DIFFERENT
+        instrument.
+
+        A duplicate canonical key cannot arise from a well-formed configured
+        set, because `canonical_symbol_map` refuses an ambiguous one at
+        construction. If one somehow does, the later position wins and a
+        warning is emitted rather than silently merging two holdings.
+        """
+        view: dict = {}
+        for bp in broker_positions:
+            raw = getattr(bp, "symbol", None)
+            if not isinstance(raw, str) or not raw:
+                self._logger.warning(
+                    "PositionTracker: broker position with unusable symbol "
+                    "%r skipped", raw,
+                )
+                continue
+
+            canonical = self._canonicalize(raw)
+
+            if canonical not in self._known_symbols and raw not in self._known_symbols:
+                if raw not in self._unmanaged_warned:
+                    self._unmanaged_warned.add(raw)
+                    self._logger.warning(
+                        "PositionTracker: UNMAPPED broker position %r is not "
+                        "in the configured tradable universe (neither "
+                        "broker.symbols nor broker.crypto_symbols). It is "
+                        "retained and counts toward exposure, but the bot "
+                        "will not manage it. No tradable pair was guessed "
+                        "for it.", raw,
+                    )
+
+            if canonical in view:
+                self._logger.warning(
+                    "PositionTracker: two broker positions (%r and %r) map "
+                    "to the canonical symbol %r; keeping the later one",
+                    getattr(view[canonical], "symbol", None), raw, canonical,
+                )
+            view[canonical] = bp
+
+        return view
+
     def sync(self) -> None:
         """
         Pull latest account and position data from Alpaca and update cache.
@@ -214,13 +358,19 @@ class PositionTracker:
             )
             return
 
+        # R2-B7: one canonical identity for the whole reconciliation. The
+        # set below and the write key below MUST come from the same view, or
+        # a canonical key would be created and then deleted as stale.
+        broker_view = self._canonical_broker_view(broker_positions)
+
         with self._lock:
-            broker_symbols = {bp.symbol for bp in broker_positions}
+            broker_symbols = set(broker_view.keys())
 
             # Update or create tracked positions
-            for bp in broker_positions:
-                existing = self._positions.get(bp.symbol)
-                self._positions[bp.symbol] = self._broker_pos_to_tracked(bp, existing)
+            for canonical, bp in broker_view.items():
+                existing = self._positions.get(canonical)
+                self._positions[canonical] = self._broker_pos_to_tracked(
+                    bp, existing, canonical_symbol=canonical)
 
             # Remove positions no longer held at the broker
             stale = [sym for sym in list(self._positions.keys())
@@ -254,7 +404,9 @@ class PositionTracker:
                 "qty_mismatches": [],
             }
 
-        broker_map = {bp.symbol: bp for bp in broker_positions}
+        # R2-B7: canonical identity, exactly as in sync(), so the set
+        # arithmetic below compares like with like.
+        broker_map = self._canonical_broker_view(broker_positions)
 
         with self._lock:
             internal_symbols = set(self._positions.keys())
@@ -282,7 +434,8 @@ class PositionTracker:
             # Add positions missing from internal tracker
             for sym in missing_internal:
                 bp = broker_map[sym]
-                self._positions[sym] = self._broker_pos_to_tracked(bp, existing=None)
+                self._positions[sym] = self._broker_pos_to_tracked(
+                    bp, existing=None, canonical_symbol=sym)
                 self._logger.warning(
                     "PositionTracker.reconcile: added missing internal position %s", sym
                 )
@@ -517,6 +670,7 @@ class PositionTracker:
 
             updated = TrackedPosition(
                 symbol=pos.symbol,
+                broker_symbol=pos.broker_symbol,
                 side=pos.side,
                 qty=pos.qty,
                 entry_price=pos.entry_price,
@@ -770,6 +924,7 @@ class PositionTracker:
                 changed = bool(pos.regime_at_entry) and (regime_name != pos.regime_at_entry)
                 self._positions[sym] = TrackedPosition(
                     symbol=pos.symbol,
+                    broker_symbol=pos.broker_symbol,
                     side=pos.side,
                     qty=pos.qty,
                     entry_price=pos.entry_price,
@@ -805,11 +960,21 @@ class PositionTracker:
         self,
         bp,
         existing: Optional[TrackedPosition] = None,
+        *,
+        canonical_symbol: Optional[str] = None,
     ) -> TrackedPosition:
         """
         Convert a BrokerPosition to a TrackedPosition, preserving context
         (entry_time, entry_price, stop_loss, regime, trade_id) from *existing*
         if available.
+
+        `canonical_symbol` is the DOMAIN identity (R2-B7) and is supplied by
+        `_canonical_broker_view` so the whole reconciliation agrees on one
+        key. The broker's own representation is retained separately as
+        `broker_symbol`, because the Alpaca positions resource requires it
+        and the canonical pair is invalid in that URL path. Omitting the
+        argument falls back to the broker form, which keeps any direct
+        caller working unchanged.
         """
         now = datetime.now()
         entry_time = existing.entry_time if existing else now
@@ -821,7 +986,9 @@ class PositionTracker:
         holding_hours = (now - entry_time).total_seconds() / 3600.0
 
         return TrackedPosition(
-            symbol=bp.symbol,
+            symbol=(canonical_symbol if canonical_symbol is not None
+                    else bp.symbol),
+            broker_symbol=bp.symbol,
             side=bp.side,
             qty=bp.qty,
             entry_price=entry_price,

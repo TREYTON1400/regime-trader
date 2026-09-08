@@ -41,6 +41,7 @@ import pytest
 
 from core.symbol_policy import (
     CALENDAR_DAYS_PER_WEEK,
+    broker_symbol,
     EQUITY_SESSIONS_PER_WEEK,
     EQUITY_SOURCE_MARGIN_BARS,
     HOLIDAY_MARGIN_DAYS,
@@ -321,6 +322,83 @@ class TestSourceBarsRequired:
     def test_invalid_lookback_refuses(self, bad):
         with pytest.raises(SymbolPolicyError):
             source_bars_required(bad, is_crypto=False)
+
+
+# ===========================================================================
+# G. CANONICAL -> BROKER HELD-ASSET FORM  (R2-B7, required 1-8)
+# ===========================================================================
+
+class TestBrokerSymbol:
+    """
+    The inverse direction, needed at exactly one boundary:
+    `/v2/positions/{id}` addresses a position by the HELD ASSET, and a
+    slash-bearing pair is invalid there because the SDK interpolates the
+    identifier raw into the URL path.
+    """
+
+    def test_1_btc_usd_to_btcusd(self, mapping):
+        assert broker_symbol("BTC/USD", mapping) == "BTCUSD"
+
+    def test_2_eth_usd_to_ethusd(self, mapping):
+        assert broker_symbol("ETH/USD", mapping) == "ETHUSD"
+
+    def test_3_sol_usd_to_solusd(self, mapping):
+        assert broker_symbol("SOL/USD", mapping) == "SOLUSD"
+
+    def test_4_equity_is_identity(self, mapping):
+        for sym in ("SPY", "QQQ", "AAPL", "BRK.B"):
+            assert broker_symbol(sym, mapping) == sym
+
+    def test_5_unknown_symbol_unchanged(self, mapping):
+        """
+        Critically including a slash-bearing pair that is NOT configured: a
+        `replace("/", "")` implementation would strip the slash and invent a
+        broker identifier for an instrument this bot cannot trade.
+        """
+        for sym in ("DOGEUSD", "FOO/BAR", "BTC/EUR", "ETH/BTC", "btc/usd"):
+            assert broker_symbol(sym, mapping) == sym
+        assert broker_symbol("BTC/EUR", mapping) != "BTCEUR"
+
+    def test_6_derives_from_the_same_configured_authority(self, mapping):
+        """
+        Configuring the pair is what enables the translation -- the helper
+        has no independent knowledge of how to split a ticker.
+        """
+        assert broker_symbol("DOGEUSD", mapping) == "DOGEUSD"
+        extended = canonical_symbol_map(CONFIGURED + ["DOGE/USD"])
+        assert broker_symbol("DOGE/USD", extended) == "DOGEUSD"
+        narrowed = canonical_symbol_map(["LTC/USD"])
+        assert broker_symbol("BTC/USD", narrowed) == "BTC/USD"
+
+    def test_7_no_second_mapping_table(self):
+        """
+        Source-level: the helper must INVERT the mapping, not recompute the
+        broker form with its own string surgery. An independent algorithm
+        could drift from `canonical_symbol_map` and would happily strip a
+        slash from an unconfigured pair.
+        """
+        code = _code_only(broker_symbol)
+        assert 'replace("/"' not in code and "replace('/'" not in code
+        assert "split" not in code
+        assert "mapping.items()" in code
+
+    def test_7b_round_trips_with_canonicalize_symbol(self, mapping):
+        for pair in CONFIGURED + ["SPY", "AAPL"]:
+            assert canonicalize_symbol(
+                broker_symbol(pair, mapping), mapping) == pair
+
+    def test_7c_broker_form_input_is_already_a_broker_form(self, mapping):
+        """Idempotent: feeding it a held-asset form returns it unchanged."""
+        for bf in ("BTCUSD", "ETHUSD", "SOLUSD"):
+            assert broker_symbol(bf, mapping) == bf
+
+    def test_8_pure_offline_and_non_string_safe(self, mapping):
+        for bad in (None, 42, 3.5, ["BTC/USD"]):
+            assert broker_symbol(bad, mapping) is bad
+        assert broker_symbol("BTC/USD", canonical_symbol_map(None)) == "BTC/USD"
+        # deterministic
+        for _ in range(3):
+            assert broker_symbol("SOL/USD", mapping) == "SOLUSD"
 
 
 # ===========================================================================

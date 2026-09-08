@@ -69,11 +69,21 @@ boundary semantics: `MarketData._is_crypto` already returns False for
 anything slash-free, `get_latest_bars` already routes those to the equity
 endpoint, and a genuinely unusable symbol is already skipped per-pair.
 
-WHAT THIS DOES NOT DO. It never rewrites `PositionTracker` keys,
-`PortfolioState`, `current_weights`, trailing-stop routing or any broker
-lookup. R2-B6 applies this authority at ONE consumer -- the correlation
-boundary. Applying it at the broader domain boundary changes which trades
-occur and is R2-B7.
+CONSUMERS. This module decides nothing on its own; it is a pure authority
+with three boundaries as of R2-B7:
+
+  * `core/risk_manager.py`     correlation evidence (R2-B6)
+  * `core/position_tracker.py` position ingest -- broker form -> canonical
+                               (R2-B7)
+  * `core/order_executor.py`   the SELL-clamp position lookup -- canonical
+                               -> broker form (R2-B7)
+
+Multiple immutable mappings derived from the same configured universe are
+CONSUMERS, not competing authorities: the rule lives here and only here.
+
+WHAT THIS DOES NOT DO. It performs no I/O, keeps no state, and never
+decides whether a symbol is tradable -- only which string names it at a
+given boundary.
 """
 from __future__ import annotations
 
@@ -89,6 +99,7 @@ __all__ = [
     "EQUITY_SOURCE_MARGIN_BARS",
     "canonical_symbol_map",
     "canonicalize_symbol",
+    "broker_symbol",
     "source_bars_required",
 ]
 
@@ -238,6 +249,54 @@ def canonicalize_symbol(
     if not isinstance(symbol, str):
         return symbol
     return mapping.get(symbol, symbol)
+
+
+def broker_symbol(
+    symbol: str,
+    mapping: "Mapping[str, str]",
+) -> str:
+    """
+    Translate a canonical symbol into the broker's HELD-ASSET identifier.
+
+    The inverse of `canonicalize_symbol`, and the one place the domain is
+    allowed to speak the broker's representation: `/v2/positions/{id}`
+    addresses a position by the held asset, and a slash-bearing pair is
+    invalid there because the SDK interpolates the identifier raw into the
+    URL path (`/positions/BTC/USD` is an extra path segment and 404s, while
+    `/positions/BTCUSD` returns a structured domain answer).
+
+    So this is NOT "undoing" canonicalization -- it is crossing back to the
+    boundary where the other representation is the correct one:
+
+        BTC/USD -> BTCUSD          configured crypto pair
+        SPY     -> SPY             equity: no distinct held-asset form
+        DOGEUSD -> DOGEUSD         unconfigured: unchanged, never guessed
+
+    DERIVED FROM THE SAME MAPPING, not from a second rule. It is tempting to
+    write `symbol.replace("/", "")` here, and for the configured pairs that
+    would agree -- but it would be an INDEPENDENT algorithm that could drift
+    from `canonical_symbol_map`, and it would happily strip a slash from an
+    UNCONFIGURED pair, inventing a broker identifier for an instrument this
+    bot cannot trade. Inverting the mapping keeps exactly one source of
+    truth: the configured universe.
+
+    Args:
+        symbol:  Canonical symbol (or anything else).
+        mapping: From `canonical_symbol_map`.
+
+    Returns:
+        The broker held-asset identifier when *symbol* is a configured
+        crypto pair; otherwise *symbol* unchanged. A non-string is returned
+        unchanged, matching `canonicalize_symbol`.
+    """
+    if not isinstance(symbol, str):
+        return symbol
+    for broker_form, canonical in mapping.items():
+        # Skip the identity entries: only a broker form that DIFFERS from
+        # its canonical pair is a distinct held-asset identifier.
+        if canonical == symbol and broker_form != canonical:
+            return broker_form
+    return symbol
 
 
 def source_bars_required(

@@ -1179,20 +1179,101 @@ and no positional pairs are fabricated. The skip is now logged at **DEBUG** with
 and common-date counts, so "no comparable history" is distinguishable from "low correlation". No new
 rejection reason was added.
 
+### Application position identity (R2-B7) — complete
+
+**The domain invariant.** Inside regime-trader's trading logic a position's `symbol` is **always the
+canonical tradable representation** — the same string used by config, strategies, `TradeSignal`,
+market data, order submission, spread policy, quantity policy, `OrderRecord` and B6 correlation.
+
+| Field | Representation | Example |
+|---|---|---|
+| `TrackedPosition.symbol` | **canonical tradable** (domain) | `BTC/USD`, `SPY` |
+| `TrackedPosition.broker_symbol` | **broker held-asset** (boundary metadata) | `BTCUSD`, `SPY` |
+
+**`BTCUSD` is not malformed, and `BTC/USD` is not a replacement for it.** Alpaca names the *held
+asset* `BTCUSD` and the *tradable pair* `BTC/USD` deliberately: the positions list says what you
+**own**, an order says what you **exchange**. Neither string is valid at the other's boundary —
+`/v2/positions/BTC/USD` 404s because the SDK interpolates the identifier raw into the URL path, and
+the crypto bars endpoint rejects `BTCUSD` against `^[A-Z]+x?/[A-Z]+$`. B7 does not pick a winner; it
+puts each representation where it belongs.
+
+**Canonicalization happens once, at position ingest.** `PositionTracker._canonical_broker_view()`
+builds a `{canonical_symbol: BrokerPosition}` view, and **both** `sync()` and `reconcile()` derive
+everything from it — the write key, the broker-symbol set, `broker_map`, the stale-removal set
+arithmetic, mismatch detection and `TrackedPosition.symbol`. Canonicalizing only the *write* key
+would be destructive: `sync()` deletes any tracked key absent from the broker set, so a canonical key
+would be created and removed in the **same call**, and that failure is invisible until a *second*
+consecutive sync.
+
+**The broker lookup translates back.** `OrderExecutor._clamp_sell_retry_qty` converts the canonical
+signal symbol to the held-asset identifier via `symbol_policy.broker_symbol` before
+`/v2/positions/{id}`. Before B7 it sent `SOL/USD`, producing a bare 404 whose message contains
+neither `"404"` nor `"position does not exist"` — so `AlpacaClient.get_position` re-raised and
+`_with_retry` treated it as retryable: **ten attempts, ~511 s = 8.5 minutes** of blocking, then a
+CRITICAL alert. The clamp failed *closed*, so no oversell was possible, but a **risk-reducing crypto
+SELL retry could never execute**. `_with_retry` itself is untouched.
+
+**What B7 fixes, precisely:**
+
+| | Before | After |
+|---|---|---|
+| `current_weights.get("BTC/USD")` for a 10%-weighted holding | **0.00%** → `needs_rebalance` takes its "I hold nothing" branch on **every** crypto bar | 10.00% → no false rebalance |
+| Crypto trailing stops | `get_latest_bars("BTCUSD")` → equity endpoint → empty frame → could never tighten | `BTC/USD` → crypto endpoint |
+| `modify_stop(pos.symbol)` | `"BTCUSD"` matched no `OrderRecord` | matches the already-canonical record |
+| Crypto SELL retry clamp | 8.5-minute stall, then refuse | resolves the position via `BTCUSD` |
+| Risk **step 8** membership | `BTC/USD` looked like a NEW position | recognised as already held |
+
+**What B7 does not fix, and is not credited with.** Risk **steps 11 and 13** sum position *values*
+and never look up a key, so crypto exposure and gross leverage were **always** counted — their
+numerical totals are unchanged, and a test asserts that. Only step 8's membership test and step 14's
+symbol matching were key-dependent.
+
+**Unknown broker positions remain visible and unmanaged.** A symbol that is in neither
+`broker.symbols` nor `broker.crypto_symbols` (in either representation) is **retained under its own
+symbol**, warned about **once**, and keeps contributing to the position count, total exposure and
+gross leverage. No pair is guessed for it — inventing `DOGE/USD` would name a *different*
+instrument — and the refresh is never refused, because losing sight of all positions over one
+unrecognised holding would be strictly worse.
+
+**Symbol-policy failure degrades, never blinds.** If the configured map is ambiguous,
+`PositionTracker` logs **CRITICAL** and falls back to the identity mapping: keys revert to
+pre-B7 broker form, crypto weights and trailing stops mis-read, but **every position stays visible**
+and equities are unaffected. B6's correlation guard fails independently.
+
+**B6 correlation canonicalization stays as defense-in-depth.** After B7 normal configured crypto
+positions arrive canonical, so B6's guard is redundant for them — which is what defense-in-depth
+means. It is retained because `check_correlation` is **public**, because it is the only guard if the
+tracker's map falls back, and because the two layers fail independently.
+
+**Snapshots do not restore position identity.** `positions_at_close` is written from `pos.symbol` and
+read only by the dashboard and `print_status`. `_restore_snapshot` restores regime, equity counters
+and circuit-breaker state and **never** touches positions — asserted by an AST test. Positions come
+only from `tracker.sync()` against the broker. New snapshots may show `BTC/USD` where an old one
+showed `BTCUSD`; that is cosmetic, needs no migration, and cannot influence restored trading state.
+
+`symbol_policy` now has **three consumers** — `risk_manager` (correlation, B6), `position_tracker`
+(ingest, B7) and `order_executor` (broker lookup, B7). One authority, several boundaries; a test
+pins that there is no fourth.
+
 ### Still out of scope
 
-- **R2-B7 — application position identity boundary.** B6 created the canonical authority and applied
-  it at **one** consumer. Everything below still carries the broker form, and applying
-  canonicalization there **changes which trades occur**, so it needs its own review:
-  - `PositionTracker` keys on `bp.symbol` (the broker form).
-  - `PortfolioState.positions` outside correlation, so crypto exposure is invisible to risk steps 8
-    and 10–13.
-  - `current_weights` / the crypto rebalance: `current_weights.get("BTC/USD")` cannot match a
-    `BTCUSD` key, so `current_w` reads `0.0` and `needs_rebalance` takes its "I hold nothing" branch.
-  - `_update_trailing_stops` sends `pos.symbol` to `get_latest_bars`, which for a crypto holding
-    routes to the equity endpoint and returns an empty frame.
-  - `modify_stop(pos.symbol, …)` resolves against the internal order log keyed by the canonical
-    symbol used at submission. Not a broker call, so not a mutation hazard.
+- **`_on_trade_update` key form.** The trade-update handler keys by the *order* symbol, which for
+  crypto is the canonical pair submitted to the venue, while `sync()` keys by the *position* symbol.
+  Before B7 those disagreed, so the same crypto holding could exist under two keys and the next
+  `sync()` would delete the fill-created one as stale. Canonicalizing at ingest makes both agree, and
+  the next sync/reconcile converges the tracker onto the canonical key either way — but the premise
+  that the order resource echoes the slash-bearing symbol is **not** directly verified (it would
+  require a crypto order), so no transformation logic was invented for that path.
+- **`asset_id` plumbing.** `BrokerPosition` discards Alpaca's `Position.asset_id`, and
+  `/v2/positions/{asset_uuid}` was verified to work and to avoid the slash-path problem entirely. It
+  is the better long-term key, but `broker_symbol` needs no new plumbing and B7 stayed minimal.
+- **`_with_retry` 404 classification.** It retries *every* exception, so any genuine 404 on any
+  endpoint still costs ~8.5 minutes. B7 removed the crypto SELL stall by fixing the **symbol form**,
+  which was the actual defect; the retry classification remains a latent robustness issue.
+- **`AlpacaClient.get_position`'s `"404" in str(exc)` test**, which is why a bare `Not Found`
+  re-raised instead of becoming `None`.
+- **SELL pricing** remains bar-derived.
+- **`"reduce"` is dormant**, and **`abs(corr)`** still treats a hedge as concentration.
 - **SELL pricing** remains bar-derived. Improving it would require a quote dependency on a
   risk-reducing path, where a dead feed must never impede an exit — a different decision with a
   different precondition.

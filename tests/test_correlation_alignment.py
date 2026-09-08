@@ -916,47 +916,85 @@ class TestPreservation:
 # I. B7 BOUNDARY REMAINS OPEN  (required 51-53)
 # ===========================================================================
 
-class TestB7BoundaryRemainsOpen:
+class TestB7BoundaryResolved:
     """
-    B6 creates the canonical authority and applies it at ONE consumer.
-    Everything below still carries the broker form, and these tests assert
-    that so B6 cannot be mistaken for having done B7's work -- which would
-    change WHICH TRADES OCCUR.
+    FLIPPED BY R2-B7. This class was written to assert the broader position
+    identity boundary was still OPEN, so B6 could not be mistaken for having
+    done B7's work. B7 has now closed it:
+
+      * `PositionTracker` canonicalizes the broker-position view up front in
+        both `sync()` and `reconcile()`, so `_positions` is keyed by the
+        canonical tradable symbol and `TrackedPosition.broker_symbol`
+        retains the held-asset form.
+      * `OrderExecutor._clamp_sell_retry_qty` translates back to the
+        held-asset identifier before the `/v2/positions/{id}` lookup.
+
+    `symbol_policy` therefore has THREE consumers now -- risk_manager
+    (correlation, B6), position_tracker (ingest, B7) and order_executor
+    (broker lookup, B7) -- one authority, several boundaries.
+
+    The Orchestrator is still untouched, and deliberately so: it needs no
+    canonicalization layer of its own because the tracker now hands it
+    canonical symbols. `test_52`/`test_53` assert exactly that.
+
+    Full B7 coverage lives in tests/test_position_identity.py.
     """
 
-    def test_51_position_tracker_still_keys_on_the_broker_symbol(self):
+    def test_51_position_tracker_keys_on_the_canonical_symbol(self):
+        """RESOLVED, R2-B7. The write key comes from the canonical view."""
         code = _code_only(_read("core/position_tracker.py"))
-        assert "self._positions[bp.symbol]" in code
-        assert "canonicalize_symbol" not in code
-        assert "symbol_policy" not in code
+        assert "self._positions[bp.symbol]" not in code
+        assert "_canonical_broker_view(broker_positions)" in code
+        assert "canonicalize_symbol" in code
+        assert "symbol_policy" in _read("core/position_tracker.py")
 
-    def test_52_orchestrator_is_untouched_by_b6(self):
+    def test_52_orchestrator_still_needs_no_canonicalization_layer(self):
+        """
+        UNCHANGED, and that is the point: the tracker hands the Orchestrator
+        canonical symbols, so no second layer was added there.
+        """
         code = _code_only(_read("core/orchestrator.py"))
         assert "canonicalize_symbol" not in code
         assert "symbol_policy" not in code
-        # current_weights still consulted with the signal's own symbol
         assert "current_weights.get(symbol, 0.0)" in code
 
     def test_53_trailing_stops_still_use_the_position_symbol(self):
+        """
+        UNCHANGED expression, now carrying a canonical value -- which is how
+        B7 fixes crypto market-data routing without touching this code.
+        """
         code = _code_only(_read("core/orchestrator.py"))
         assert "self.market_data.get_latest_bars(pos.symbol" in code
         assert "modify_stop(pos.symbol" in code
 
-    def test_53b_order_executor_has_no_symbol_policy_dependency(self):
+    def test_53b_order_executor_now_translates_at_the_broker_boundary(self):
+        """
+        FLIPPED BY R2-B7. The executor gained exactly one symbol-policy use:
+        the held-asset translation for the position lookup. It must NOT have
+        acquired canonicalization of domain symbols.
+        """
         code = _code_only(_read("core/order_executor.py"))
-        assert "symbol_policy" not in code
-        assert "canonicalize_symbol" not in code
+        assert "symbol_policy" in _read("core/order_executor.py")
+        assert "_broker_symbol(symbol, self._symbol_map)" in code
+        # The domain direction must NOT appear in the executor.
+        assert "canonicalize_symbol(" not in code
 
-    def test_53c_b7_is_documented_as_the_remaining_work(self):
+    def test_53d_symbol_policy_has_exactly_three_consumers(self):
+        """
+        FLIPPED BY R2-B7. One authority, three boundaries -- and no fourth,
+        so a future consumer is a deliberate decision rather than drift.
+        """
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent / "core"
+        consumers = sorted(p.name for p in root.glob("*.py")
+                           if "symbol_policy" in p.read_text()
+                           and p.name != "symbol_policy.py")
+        assert consumers == ["order_executor.py", "position_tracker.py",
+                             "risk_manager.py"], consumers
+
+    def test_53c_b7_is_documented_as_complete(self):
         arch = _read("docs/ARCHITECTURE.md")
         runbook = _read("docs/RUNBOOK.md")
         assert "R2-B7" in arch and "R2-B7" in runbook
         assert "R2-B6" in arch
-
-    def test_53d_only_risk_manager_consumes_symbol_policy(self):
-        import pathlib
-        root = pathlib.Path(__file__).resolve().parent.parent / "core"
-        consumers = [p.name for p in root.glob("*.py")
-                     if "symbol_policy" in p.read_text()
-                     and p.name != "symbol_policy.py"]
-        assert consumers == ["risk_manager.py"], consumers
+        assert "broker_symbol" in arch

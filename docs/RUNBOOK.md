@@ -624,11 +624,33 @@ against the broker** before any retry, then retried at most **once**.
 - **Correlation still fails open.** Fewer than 10 comparable returns, or no overlapping dates, skips
   that pair. That skip is logged at DEBUG with the comparable-return and common-date counts, so
   "no comparable history" is distinguishable from "low correlation" in the logs.
-- **Application-wide crypto position identity is still R2-B7.** B6 fixed correlation only.
-  `PositionTracker`, `PortfolioState` outside correlation, `current_weights`/crypto rebalance and
-  trailing-stop routing all still carry the broker symbol form. **Do not treat crypto rebalance,
-  crypto exposure limits, or crypto trailing-stop state as complete until B7 lands**: a held crypto
-  position reads as a zero weight to the rebalance and is invisible to the exposure steps.
+- **Position identity is now canonical throughout (R2-B7).** A held crypto position is tracked as
+  `BTC/USD` (the tradable pair) with the broker's held-asset form `BTCUSD` retained alongside it. So
+  crypto rebalance weights, trailing stops, step-8 membership and correlation all now see the
+  position. The broker's positions endpoint is the one place the held-asset form is used, and the
+  crypto SELL retry clamp translates back to it — which also removed an ~8.5-minute stall on that
+  path.
+
+**`UNMAPPED broker position` (WARNING).** The broker reports a position whose symbol is in neither
+`broker.symbols` nor `broker.crypto_symbols`. The bot **retains** it, counts it toward the position
+count, total exposure and gross leverage, and warns **once** — but will not manage or trade it, and
+deliberately does not guess a tradable pair for it.
+
+- Usual causes: a manual trade, a symbol removed from config while the holding remained, or a venue
+  listing change.
+- Action: decide whether to add the symbol to config (so the bot manages it) or close it manually.
+  Nothing is urgent — the position is visible and counted, just unmanaged.
+
+**`canonical symbol map unavailable` (CRITICAL, PositionTracker).** `broker.crypto_symbols` contains
+an ambiguous set — two pairs that reduce to the same broker form, e.g. `BTC/USD` and `BTCUSD`
+together. The tracker falls back to **broker-form keys**: every position stays visible and equities
+are unaffected, but crypto rebalance weights, crypto trailing stops and correlation will mis-read
+crypto holdings until the config is fixed.
+
+- Action: correct `broker.crypto_symbols` to list each pair once, in slash-bearing form only, then
+  restart. Do **not** treat crypto position state as trustworthy while this CRITICAL is present.
+- The same message from **OrderExecutor** means crypto SELL retries will refuse (failing closed, so
+  no oversell) until the config is fixed.
 
 ### Initial BUY quote-evidence invariant (R2-B4)
 
