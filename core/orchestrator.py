@@ -211,6 +211,16 @@ class Orchestrator:
         # they are different faults needing different operator actions. This
         # is the same argument A4 makes for not counting crypto cycles and
         # equity cycles in one counter.
+        # Venue quantity rules per crypto symbol (R2-B3c). Process-lifetime
+        # cache: listing metadata changes on a venue cadence, not a market
+        # one, so there is no evidence for a refresh interval and inventing
+        # one would repeat the R2-B1.1 error. A restart re-resolves.
+        #
+        # ONLY SUCCESSES ARE CACHED. A transient resolution failure is not
+        # remembered, because a later cycle may resolve it -- caching the
+        # failure would disable crypto BUYs for the whole process over one
+        # bad network moment.
+        self._quantity_rules_cache: dict = {}
         self._quote_gate_rejections: dict[tuple[str, str], int] = {}
         #: Keys already alerted on, so the WARNING fires exactly once per run
         #: of consecutive rejections instead of on every subsequent cycle.
@@ -369,9 +379,16 @@ class Orchestrator:
             # executor holds an opaque callable and never names
             # get_latest_quote itself.
             quote_fetcher=self.market_data.get_latest_quote,
+            # Venue quantity rules for the crypto admissibility check
+            # (R2-B3c). Narrow resolver, cached, best-effort: an unresolved
+            # symbol refuses that crypto BUY and nothing else.
+            quantity_rules_resolver=self._resolve_quantity_rules,
         )
 
         self.dashboard = TerminalDashboard(self.config)
+
+        # Warm the crypto quantity-rules cache (R2-B3c). Best effort only.
+        self._prefetch_quantity_rules()
 
         # 5. Load or train HMM
         self.hmm = self._load_or_train_hmm()
@@ -1038,6 +1055,74 @@ class Orchestrator:
                 self.alert_manager.data_feed_down(self._missed_bars, observed)
             except Exception as exc:      # alerting must not break the loop
                 logger.warning("data_feed_down alert failed: %s", exc)
+
+    def _resolve_quantity_rules(self, symbol: str):
+        """
+        Resolve and cache the venue quantity rules for *symbol* (R2-B3c).
+
+        The narrow resolver injected into OrderExecutor. Returns validated
+        `QuantityRules`, or None when they could not be resolved.
+
+        Three outcomes, deliberately distinguished:
+
+          * cached rules            -> returned with no network call
+          * resolved and valid      -> cached for the process lifetime
+          * unresolved (transient)  -> None, and NOT cached
+
+        A malformed-metadata `QuantityPolicyError` is allowed to PROPAGATE
+        rather than becoming None, so the executor can tell "the broker sent
+        something impossible" (investigate) from "we could not reach it"
+        (may work next cycle). Neither is cached.
+
+        Best-effort by design: an unresolvable symbol refuses that crypto
+        BUY and nothing else. It does not stop startup, does not touch
+        equities, and does not block risk-reducing SELLs -- this gap is far
+        less severe than R2-B3a's double-fill paths, and a global
+        availability dependency would be a worse trade than the gap itself.
+        """
+        from core.quantity_policy import quantity_rules_from_asset
+
+        cached = self._quantity_rules_cache.get(symbol)
+        if cached is not None:
+            return cached
+
+        try:
+            raw = self.client.get_asset_quantity_rules(symbol)
+        except Exception as exc:
+            logger.warning(
+                "venue quantity rules unresolved for %s (%s: %s); a crypto "
+                "BUY for it will be refused until they resolve.",
+                symbol, type(exc).__name__, exc)
+            return None
+
+        # QuantityPolicyError propagates on purpose -- see the docstring.
+        rules = quantity_rules_from_asset(raw, symbol=symbol)
+        self._quantity_rules_cache[symbol] = rules
+        return rules
+
+    def _prefetch_quantity_rules(self) -> None:
+        """
+        Warm the quantity-rules cache for the configured crypto universe.
+
+        BEST EFFORT, and deliberately not a fail-stop. A failure here is
+        logged and startup continues: equities and every risk-reducing path
+        remain fully available, and a crypto BUY that needs an unresolved
+        rule refuses on its own at the execution boundary. Turning a
+        metadata network hiccup into a refusal to start would be a broader
+        availability dependency than this gap warrants.
+        """
+        for symbol in (self._crypto_symbols or []):
+            try:
+                if self._resolve_quantity_rules(symbol) is not None:
+                    continue
+                logger.warning(
+                    "startup: venue quantity rules unavailable for %s; "
+                    "crypto BUYs for it will refuse until resolved.", symbol)
+            except Exception as exc:
+                logger.warning(
+                    "startup: venue quantity rules for %s are unusable "
+                    "(%s: %s); crypto BUYs for it will refuse.",
+                    symbol, type(exc).__name__, exc)
 
     def _record_quote_gate_outcome(self, signal, decision) -> None:
         """

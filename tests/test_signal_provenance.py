@@ -125,8 +125,23 @@ def _b3b_quote(symbol="SPY", bid=99.95, ask=100.05, age_seconds=1.0,
                      seconds=age_seconds))
 
 
+def _b3c_quantity_rules(symbol):
+    """
+    Venue quantity rules for the R2-B3c admissibility check. Minimums are
+    the values measured read-only on 2026-09-08, used here as FIXTURES --
+    production always resolves them from broker metadata.
+    """
+    from core.quantity_policy import QuantityRules
+    minimums = {"BTC/USD": 1.2593e-05, "ETH/USD": 4.00272e-04,
+                "SOL/USD": 9.594166e-03}
+    m = minimums.get(symbol)
+    return None if m is None else QuantityRules(
+        symbol=symbol, min_order_size=m, min_trade_increment=1e-09)
+
+
 def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
-              quote_fetcher=None, risk_manager=None):
+              quote_fetcher=None, risk_manager=None,
+              quantity_rules_resolver=None):
     return OrderExecutor(
         client if client is not None else _broker_client(),
         risk_manager if risk_manager is not None else _b3b_risk_manager(),
@@ -136,6 +151,9 @@ def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
         now_fn=lambda: now,
         quote_fetcher=(quote_fetcher if quote_fetcher is not None
                        else (lambda sym: _b3b_quote(sym, now=now))),
+        quantity_rules_resolver=(quantity_rules_resolver
+                                 if quantity_rules_resolver is not None
+                                 else _b3c_quantity_rules),
     )
 
 

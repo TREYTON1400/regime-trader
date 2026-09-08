@@ -612,9 +612,25 @@ against the broker** before any retry, then retried at most **once**.
 - **The initial limit is still bar-derived**, not quote-derived. For several symbols it lands below
   the live ask, so the retry path runs routinely rather than exceptionally.
 
-### Known gap: crypto minimum order size
+### Crypto minimum order size (R2-B3c)
 
-Alpaca enforces a per-pair minimum (BTC/USD ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD
-~9.594166e-03). A reconciled remainder can fall below one, and **this is not yet checked** — the
-broker will reject such a retry at submission. Quantity *correctness* is validated; quantity
-*admissibility* is not. If you see a broker rejection on a very small crypto remainder, this is why.
+Alpaca enforces a per-pair minimum quantity, and **crypto BUYs are now checked against it before
+submission**. The minimum is read from broker metadata at startup and cached, not hardcoded.
+
+| Log line | Meaning | Action |
+|---|---|---|
+| `order not submitted (quantity_below_minimum)` | A crypto BUY quantity — usually a retry remainder after a >99% fill — is below the venue minimum | Normal. Nothing was sent; the quantity is deliberately **not** rounded up |
+| `bounded BUY retry refused (quantity_below_minimum)` | Same, on the retry path | Normal |
+| `… (quantity_rules_unavailable)` | Venue minimum could not be resolved for that pair | Transient. Equities and SELLs are unaffected; a later cycle may resolve. Check market-data/API reachability if it persists |
+| `… (quantity_rules_invalid)` | The broker returned metadata that cannot be a minimum | **Investigate** before resuming crypto BUYs |
+| `startup: venue quantity rules unavailable for <pair>` | Best-effort prefetch failed | The bot starts anyway. Crypto BUYs for that pair refuse until resolved |
+| `[CRYPTO DUST] … below the venue minimum … Attempting anyway` | A crypto **SELL** remainder is sub-minimum | It is attempted, because refusing would guarantee a residual. If the broker rejects it, a small residual remains — **liquidate it deliberately**; the bot does not auto-liquidate |
+
+**Metadata unavailability never disables risk-reducing operation.** It fails closed for crypto BUY
+only — startup still completes, equities are untouched, and SELL reductions remain available.
+
+**Equities are unaffected**: Alpaca reports no authoritative minimum for them, so none is applied.
+
+**`min_trade_increment` is not enforced** — it is 1e-09 for every configured pair and a float-based
+check would refuse the exact broker minimum. Do not read a `quantity_below_minimum` refusal as an
+increment problem.

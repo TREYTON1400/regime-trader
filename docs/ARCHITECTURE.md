@@ -925,7 +925,48 @@ bounds come from `RiskManager.quote_age_bounds()` rather than a second config in
 - **The initial limit price** is still `_compute_limit_price(signal.entry_price, side)` — derived
   from the bar close, not the B2 quote. Measured, this lands *below* the live ask for 4 of 10
   configured symbols, so those orders routinely time out into the retry. Repricing it is **R2-B4**.
-- **Crypto `min_order_size` is not validated.** Alpaca reports per-pair minimums (BTC/USD
-  ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD ~9.594166e-03) and a reconciled remainder can fall
-  below one, which the broker would reject at submission. Quantity *correctness* is validated;
-  quantity *admissibility* is not.
+### Venue quantity admissibility (R2-B3c)
+
+Every **qty-based crypto BUY** — the initial order and the bounded retry alike — is checked against
+the broker-resolved `min_order_size` **before submission**, through one shared boundary
+(`_crypto_quantity_refusal`). An inadmissible order produces **zero** submissions rather than being
+left for the broker to reject.
+
+| | Behaviour |
+|---|---|
+| crypto BUY, `qty >= min_order_size` | proceeds, quantity **unchanged** |
+| crypto BUY, `qty < min_order_size` | refused — `quantity_below_minimum` |
+| crypto BUY, rules unresolved | refused — `quantity_rules_unavailable` |
+| crypto BUY, rules malformed | refused — `quantity_rules_invalid` |
+| crypto SELL, sub-minimum | **attempted**, with a `[CRYPTO DUST]` warning |
+| equity, any quantity | unaffected |
+
+**Minimums are metadata-derived, never hardcoded.** `AlpacaClient.get_asset_quantity_rules` reads
+them (read-only `GET /v2/assets/{symbol}`); `core/quantity_policy.py` validates them. The values
+observed on 2026-09-08 (BTC/USD ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD ~9.594166e-03) appear
+only in tests and documentation — a hardcoded table would diverge from the venue the first time a
+listing changed.
+
+The comparison is **exact and inclusive**: a quantity equal to the minimum is admissible, with no
+epsilon. **Quantity is never rounded** — growing a BUY to reach a minimum would manufacture
+exposure nobody sized, and shrinking one would alter a broker-confirmed remainder.
+
+**Rules are cached for the process lifetime**, warmed by a best-effort prefetch at startup. Only
+successes are cached: a transient failure is not remembered, because a later cycle may resolve it.
+Metadata unavailability **fails closed for a crypto BUY only** — it does not stop startup, does not
+affect equities, and does not block risk-reducing SELLs. This gap is far less severe than the
+R2-B3a double-fill paths, so a global availability dependency would be a worse trade than the gap.
+
+**SELL dust is attempted, warned, and never auto-liquidated.** Refusing a reduction would guarantee
+a residual position; attempting it costs at most a broker rejection. B3c does not switch to a
+position-liquidation endpoint and does not alter intended position state — dust cleanup is a
+deliberate operator action.
+
+**`min_trade_increment` is not enforced.** It is 1e-09 for every configured pair, so it is
+non-binding; and `min_order_size / min_trade_increment` is an exact integer in *decimal* but not in
+*float* for BTC/USD and SOL/USD, so a naive check would refuse the exact broker minimum. Any future
+enforcement must be decimal-safe and rest on authoritative broker semantics — the SDK documents
+none of these fields.
+
+- **Equities have no metadata-derived quantity minimum.** Alpaca reports `min_order_size` as `None`
+  for every configured equity, and B3c invents nothing.

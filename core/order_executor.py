@@ -33,6 +33,10 @@ from core.data_freshness import (
     assert_quote_usable,
     assert_regime_fresh,
 )
+from core.quantity_policy import (
+    QuantityPolicyError,
+    assess_quantity,
+)
 from core.spread_policy import SpreadPolicyError
 
 
@@ -241,12 +245,21 @@ class OrderExecutor:
     rest until this order times out -- and then stop, since a retry is never
     retried.
 
-    STILL DEFERRED: crypto `min_order_size` is not validated. Alpaca reports
-    per-pair minimums (BTC/USD ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD
-    ~9.594166e-03) and a reconciled remainder can fall below one, which the
-    broker would reject at submission. Quantity ADMISSIBILITY is therefore
-    not fully validated here -- only quantity CORRECTNESS. See
-    `tests/test_retry_reconciliation.py::TestDeferredCryptoMinimumOrderSize`.
+    VENUE QUANTITY ADMISSIBILITY (R2-B3c). Every qty-based CRYPTO BUY --
+    the initial order and the bounded retry alike -- is checked against the
+    broker-resolved `min_order_size` before submission, through the shared
+    `_crypto_quantity_refusal` boundary. Minimums are resolved from asset
+    metadata and cached; none is hardcoded. The quantity is never adjusted:
+    growing a BUY to reach a minimum would manufacture exposure nobody
+    sized. A crypto BUY whose admissibility cannot be established is
+    refused. A sub-minimum crypto SELL is attempted with a dust WARNING,
+    because refusing a reduction would guarantee residual exposure.
+
+    Equities are untouched -- Alpaca reports no authoritative `min_order_size`
+    for them, and B3c invents none. `min_trade_increment` is NOT enforced:
+    it is 1e-09 for every configured pair, and a float-based check would
+    refuse the exact broker minimum for BTC/USD and SOL/USD (see
+    core/quantity_policy.py).
     """
 
     def __init__(
@@ -260,6 +273,7 @@ class OrderExecutor:
         now_fn: Optional[Callable[[], datetime]] = None,
         alert_manager=None,
         quote_fetcher: Optional[Callable[[str], object]] = None,
+        quantity_rules_resolver: Optional[Callable[[str], object]] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -307,6 +321,14 @@ class OrderExecutor:
         #: fetcher FAILS CLOSED, refusing the BUY retry rather than falling
         #: back to an unpriced market order.
         self._quote_fetcher: Optional[Callable[[str], object]] = quote_fetcher
+        #: Venue quantity rules for the admissibility check (R2-B3c). Narrow
+        #: contract -- symbol -> QuantityRules or None -- injected rather than
+        #: constructed, so the executor never builds a TradingClient of its
+        #: own. None returned means UNRESOLVED (transient); a raised
+        #: QuantityPolicyError means the broker's metadata is unusable.
+        #: Absent resolver FAILS CLOSED for a crypto BUY.
+        self._quantity_rules_resolver: Optional[Callable[[str], object]] = (
+            quantity_rules_resolver)
         self._now_fn: Callable[[], datetime] = (
             now_fn if now_fn is not None
             else (lambda: datetime.now(timezone.utc))
@@ -480,6 +502,133 @@ class OrderExecutor:
                 )
             except Exception as exc:
                 logger.warning("system_error alert failed: %s", exc)
+
+    def _crypto_quantity_refusal(
+        self,
+        symbol: str,
+        qty: float,
+        *,
+        is_buy: bool,
+    ) -> Optional[str]:
+        """
+        The shared crypto quantity-admissibility boundary (R2-B3c).
+
+        Returns a reason string when a crypto BUY quantity must be refused,
+        or None to proceed. Called at every point where a quantity meets the
+        broker, so the same invariant covers the INITIAL crypto BUY and the
+        bounded crypto BUY RETRY through one implementation rather than two.
+
+        EQUITIES ARE UNTOUCHED. Alpaca reports `min_order_size` as None for
+        every configured equity, so there is no authoritative rule to apply
+        and B3c invents none. Returns None immediately for them.
+
+        BUY FAILS CLOSED. Three distinct reasons, because the operator
+        actions differ:
+
+          * `quantity_rules_unavailable` -- metadata could not be resolved.
+            Transient; a later cycle may succeed.
+          * `quantity_rules_invalid`     -- the broker returned metadata that
+            cannot be a minimum. Investigate before resuming.
+          * `quantity_below_minimum`     -- the rule resolved and this
+            quantity is dust. Expected occasionally after a >99% fill.
+
+        SELL NEVER REFUSES. A reduction that is refused guarantees residual
+        exposure, whereas one that is attempted costs at most a broker
+        rejection -- already handled. A sub-minimum SELL emits a distinct
+        dust WARNING and proceeds. B3a's position clamp remains the only
+        bound on SELL quantity, and nothing here switches to a liquidation
+        endpoint or alters intended position state: dust cleanup is a
+        deliberate operator action, not something to smuggle into a retry.
+
+        Quantity is never adjusted. Growing a BUY to reach a minimum would
+        manufacture exposure nobody sized; shrinking one would alter a
+        broker-confirmed remainder.
+        """
+        from core.market_data import MarketData
+        if not MarketData._is_crypto(symbol):
+            return None
+
+        resolver = self._quantity_rules_resolver
+        if resolver is None:
+            if is_buy:
+                self._log_execution_incident(
+                    symbol,
+                    "no venue quantity-rules resolver is wired, so crypto "
+                    "order admissibility could not be established",
+                    alert=False)
+                return "quantity_rules_unavailable"
+            return None
+
+        try:
+            rules = resolver(symbol)
+        except QuantityPolicyError as exc:
+            if is_buy:
+                self._log_execution_incident(
+                    symbol,
+                    f"venue quantity rules are unusable: {exc}",
+                    alert=False)
+                return "quantity_rules_invalid"
+            logger.warning(
+                "%s: venue quantity rules unusable (%s); SELL proceeds "
+                "because a refused reduction guarantees residual exposure.",
+                symbol, exc)
+            return None
+        except Exception as exc:
+            if is_buy:
+                self._log_execution_incident(
+                    symbol,
+                    f"venue quantity rules could not be resolved: "
+                    f"{type(exc).__name__}: {exc}",
+                    alert=False)
+                return "quantity_rules_unavailable"
+            logger.warning(
+                "%s: venue quantity rules unresolved (%s: %s); SELL "
+                "proceeds.", symbol, type(exc).__name__, exc)
+            return None
+
+        if rules is None:
+            if is_buy:
+                self._log_execution_incident(
+                    symbol,
+                    "venue quantity rules are unresolved for this symbol, so "
+                    "order admissibility could not be established",
+                    alert=False)
+                return "quantity_rules_unavailable"
+            return None
+
+        try:
+            assessment = assess_quantity(qty, symbol=symbol, rules=rules)
+        except QuantityPolicyError as exc:
+            if is_buy:
+                self._log_execution_incident(
+                    symbol, f"quantity could not be judged: {exc}",
+                    alert=False)
+                return "quantity_rules_invalid"
+            return None
+
+        if assessment.admissible:
+            return None
+
+        if is_buy:
+            self._log_execution_incident(
+                symbol,
+                f"order quantity {assessment.qty} is below the venue "
+                f"minimum {assessment.min_order_size} — refused before "
+                f"submission rather than left for the broker to reject. "
+                f"Quantity is NOT rounded up: that would manufacture "
+                f"exposure nobody sized",
+                alert=False)
+            return "quantity_below_minimum"
+
+        # SELL dust: warn, then proceed.
+        logger.warning(
+            "[CRYPTO DUST] %s: reduction quantity %s is below the venue "
+            "minimum %s. Attempting anyway -- refusing would guarantee a "
+            "residual position. If the broker rejects it, a sub-minimum "
+            "residual remains and must be liquidated deliberately; B3c does "
+            "NOT auto-liquidate.",
+            symbol, assessment.qty, assessment.min_order_size)
+        return None
 
     @staticmethod
     def _safe_qty(value: object) -> Optional[float]:
@@ -816,6 +965,33 @@ class OrderExecutor:
         alpaca_side = (
             alpaca_OrderSide.BUY if signal.side.lower() == "buy" else alpaca_OrderSide.SELL
         )
+
+        # Venue quantity admissibility (R2-B3c), BEFORE the broker sees it.
+        # Crypto only -- equities report no authoritative minimum. A BUY
+        # below the venue minimum is refused here rather than left for the
+        # broker to reject, so an inadmissible order produces ZERO
+        # submissions. Sizing is untouched: this judges the quantity
+        # RiskManager already chose, it never proposes one.
+        refusal = self._crypto_quantity_refusal(
+            signal.symbol, shares,
+            is_buy=(alpaca_side == alpaca_OrderSide.BUY))
+        if refusal is not None:
+            record = OrderRecord(
+                trade_id=trade_id, symbol=signal.symbol, side=signal.side,
+                order_type="limit", qty=shares, limit_price=limit_price,
+                stop_loss=signal.stop_loss, take_profit=None,
+                submitted_at=datetime.utcnow(), filled_at=None,
+                filled_qty=0.0, filled_avg_price=0.0,
+                status=OrderStatus.FAILED, alpaca_order_id=None,
+                regime_at_entry=signal.regime_name,
+                confidence_at_entry=signal.confidence,
+                risk_decision_id=str(id(risk_decision)),
+                error=f"quantity inadmissible: {refusal}",
+            )
+            self._order_log[trade_id] = record
+            return FillResult(
+                trade_id=trade_id, order_record=record, success=False,
+                message=f"order not submitted ({refusal})")
 
         order_req = LimitOrderRequest(
             symbol=signal.symbol,
@@ -1779,6 +1955,21 @@ class OrderExecutor:
                 f"derived retry limit {limit_price!r} is not a positive "
                 f"finite number", "quote_invalid")
 
+        # Venue quantity admissibility (R2-B3c). Placed AFTER A3 and after
+        # quote validation, deliberately: A3 needs no network and refuses a
+        # decision that has aged out regardless of quantity, so checking it
+        # first avoids resolving metadata for an already-invalid retry. The
+        # only hard requirement is that admissibility precede SUBMISSION,
+        # which it does.
+        refusal = self._crypto_quantity_refusal(signal.symbol, shares,
+                                                is_buy=True)
+        if refusal is not None:
+            original_record.error = f"quantity inadmissible: {refusal}"
+            return FillResult(
+                trade_id=trade_id, order_record=original_record,
+                success=False,
+                message=f"bounded BUY retry refused ({refusal})")
+
         prior_filled = float(getattr(original_record, "filled_qty", 0.0) or 0.0)
 
         order_req = LimitOrderRequest(
@@ -1901,6 +2092,13 @@ class OrderExecutor:
                 success=False,
                 message="retry refused: one retry per trade already used",
             )
+
+        # Venue quantity admissibility (R2-B3c), SELL side. This never
+        # refuses -- it emits a dust warning when the reduction is below the
+        # venue minimum and proceeds, because a refused reduction guarantees
+        # residual exposure while an attempted one costs at most a broker
+        # rejection.
+        self._crypto_quantity_refusal(signal.symbol, shares, is_buy=False)
 
         # Whatever the ORIGINAL order already filled. Carried into the
         # retry's finalization so the record reports total exposure for this

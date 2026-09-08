@@ -626,6 +626,50 @@ class AlpacaClient:
             current_price=float(pos.current_price),
         )
 
+    def get_asset_quantity_rules(self, symbol: str) -> dict:
+        """
+        Return the venue QUANTITY rules for *symbol* (R2-B3c). READ-ONLY.
+
+        One authenticated GET of `/v2/assets/{symbol}`. It places no order,
+        cancels nothing and modifies no state.
+
+        Deliberately narrow. It returns the two quantity fields rather than
+        the whole `Asset`, so nothing downstream can start depending on
+        `tradable`, `marginable`, `price_increment` or the rest through this
+        door. Widening it later is a decision someone has to make on
+        purpose.
+
+        Values are returned RAW, exactly as the provider sent them --
+        including None. Validation belongs to
+        `core.quantity_policy.quantity_rules_from_asset`, which is pure and
+        testable with a plain dict; a wrapper that both fetched and judged
+        would only be exercisable with a network.
+
+        Note the SDK documents neither field: `alpaca.trading.models.Asset`
+        declares `min_order_size` and `min_trade_increment` but its
+        `Attributes:` docstring omits both. Their meaning here is the plain
+        reading of the names, corroborated by observed values, and Alpaca's
+        server-side enforcement was not verified.
+
+        Args:
+            symbol: Ticker. Crypto uses the slash-bearing form ("BTC/USD").
+
+        Returns:
+            {"symbol", "min_order_size", "min_trade_increment"} -- the two
+            quantity values unvalidated, possibly None.
+
+        Raises:
+            Whatever the provider raises. The caller decides whether an
+            unresolvable symbol is fatal; this method does not guess.
+        """
+        self._rate_limit()
+        asset = self._with_retry(self._trading.get_asset, symbol)
+        return {
+            "symbol": str(getattr(asset, "symbol", symbol) or symbol),
+            "min_order_size": getattr(asset, "min_order_size", None),
+            "min_trade_increment": getattr(asset, "min_trade_increment", None),
+        }
+
     # ------------------------------------------------------------------
     # Orders
     # ------------------------------------------------------------------

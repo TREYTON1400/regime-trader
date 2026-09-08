@@ -228,25 +228,65 @@ class FakeAlerts:
         self.calls.append(str(error))
 
 
+#: Venue minimums measured read-only on 2026-09-08. FIXTURES ONLY -- the
+#: production rule is always metadata-derived (see core/quantity_policy.py).
+MEASURED_MINIMUMS = {"BTC/USD": 1.2593e-05, "ETH/USD": 4.00272e-04,
+                     "SOL/USD": 9.594166e-03}
+
+
+class RulesResolver:
+    """Counting venue quantity-rules resolver (R2-B3c)."""
+
+    def __init__(self, minimums=None, raises=None, returns_none=False):
+        self.calls = []
+        self._min = MEASURED_MINIMUMS if minimums is None else minimums
+        self._raises = raises
+        self._none = returns_none
+
+    def __call__(self, symbol):
+        self.calls.append(symbol)
+        if self._raises is not None:
+            raise self._raises
+        if self._none:
+            return None
+        m = self._min.get(symbol)
+        if m is None:
+            return None
+        from core.quantity_policy import QuantityRules
+        return QuantityRules(symbol=symbol, min_order_size=m,
+                             min_trade_increment=1e-09)
+
+    @property
+    def count(self):
+        return len(self.calls)
+
+
 _MISSING = object()
 
 
 def executor(trading=None, *, fetcher=_MISSING, risk_manager=_MISSING,
              position=None, dry_run=False, alerts=None,
-             retry_as_market=True, now=NOW):
+             retry_as_market=True, now=NOW, rules=_MISSING):
     trading = trading if trading is not None else FakeTrading()
     client = FakeClient(trading, position=position)
     if fetcher is _MISSING:
         fetcher = Fetcher()
     if risk_manager is _MISSING:
         risk_manager = RiskManager(POLICY_CONFIG)
+    if rules is _MISSING:
+        # R2-B3c: a crypto BUY now needs venue quantity rules. Defaults to a
+        # working resolver so B3b's price and policy tests still exercise a
+        # real retry.
+        rules = RulesResolver()
     cfg = {"broker": dict(EXEC_CONFIG["broker"],
                           retry_as_market=retry_as_market)}
     ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
                        now_fn=lambda: now,
                        alert_manager=alerts if alerts is not None
                        else FakeAlerts(),
-                       quote_fetcher=fetcher)
+                       quote_fetcher=fetcher,
+                       quantity_rules_resolver=rules)
+    ex._test_rules = rules
     return ex, trading, client, fetcher
 
 
@@ -649,12 +689,24 @@ class TestPolicy:
                         "crypto_max_spread_bps": {"BTC/USD": 15},
                         "equity_quote_max_age_seconds": 15,
                         "crypto_quote_max_age_seconds": 300}}
+        # DOGE gets known QUANTITY rules so the refusal exercised here is
+        # the missing SPREAD threshold, not R2-B3c's admissibility check.
         result, t, _, _ = run(
             symbol="DOGE/USD", entry=0.1,
             risk_manager=RiskManager(cfg),
+            rules=RulesResolver({**MEASURED_MINIMUMS, "DOGE/USD": 1.0}),
             fetcher=Fetcher(quote("DOGE/USD", 0.1000, 0.1001)))
         assert retries(t) == []
         assert "spread_threshold_missing" in result.message
+
+    def test_35b_unknown_crypto_pair_also_refuses_on_quantity_rules(self):
+        """The other half: no quantity rules for the pair refuses too."""
+        result, t, _, _ = run(
+            symbol="DOGE/USD", entry=0.1,
+            rules=RulesResolver(),          # knows nothing about DOGE
+            fetcher=Fetcher(quote("DOGE/USD", 0.1000, 0.1001)))
+        assert retries(t) == []
+        assert "quantity_rules_unavailable" in result.message
 
     def test_36_one_quote_drives_freshness_spread_and_price(self):
         """
@@ -873,65 +925,85 @@ class TestPreservation:
 # revisited deliberately.
 # ===========================================================================
 
-class TestDeferredCryptoMinimumOrderSize:
+class TestCryptoMinimumOrderSizeEnforced:
     """
-    Alpaca reports a per-pair `min_order_size` (measured 2026-09-08):
+    Was TestDeferredCryptoMinimumOrderSize, which asserted the gap was OPEN.
+    R2-B3c closes it: a crypto BUY below the venue minimum is refused before
+    submission.
+
+    Venue minimums measured read-only on 2026-09-08 --
 
         BTC/USD  ~1.2593e-05
         ETH/USD  ~4.00272e-04
         SOL/USD  ~9.594166e-03
 
-    R2-B3a's reconciliation can produce a positive remainder BELOW one of
-    these, and neither B3a nor B3b checks it -- the broker would reject the
-    retry at submission. So quantity CORRECTNESS is validated; quantity
-    ADMISSIBILITY is not.
+    -- appear here and in documentation ONLY. The production rule is always
+    resolved from broker metadata; a hardcoded table would diverge from the
+    venue the first time a listing changed.
 
-    NEXT STEP: an R2-B3c that resolves `min_order_size` per pair (read-only
-    `TradingClient.get_asset`, injected as a resolver, never constructed in
-    the executor) and refuses -- or reports -- a sub-minimum remainder rather
-    than submitting it. It belongs with quantity, so it is closer to B3a than
-    to B3b.
+    min_trade_increment remains UNENFORCED. See
+    tests/test_quantity_policy.py for why, and for the float trap that makes
+    the obvious implementation wrong.
     """
 
-    #: Measured, for whoever implements the check.
-    MEASURED_MINIMUMS = {"BTC/USD": 1.2593e-05, "ETH/USD": 4.00272e-04,
-                         "SOL/USD": 9.594166e-03}
-
-    def test_minimum_order_size_is_not_yet_enforced(self):
+    def test_sub_minimum_sol_remainder_is_now_refused(self):
         """
-        Deliberate NEGATIVE test. A sub-minimum SOL remainder is still
-        submitted, because nothing checks it. When B3c lands this must flip
-        to assert a refusal.
+        The motivating case, inverted. A 0.005 SOL remainder is below the
+        ~0.0096 minimum and is now refused before the broker sees it, where
+        B3a/B3b would have submitted it.
         """
-        remainder = 0.005          # below SOL's ~0.0096 minimum
-        assert remainder < self.MEASURED_MINIMUMS["SOL/USD"]
+        remainder = 0.005
+        assert remainder < MEASURED_MINIMUMS["SOL/USD"]
         t = FakeTrading([("partially_filled", "0.105", "0.1"),
                          ("canceled", "0.105", "0.1")])
-        _, t, _, _ = run(symbol="SOL/USD", entry=100.0, qty=0.105,
-                         trading=t,
-                         fetcher=Fetcher(quote("SOL/USD", 99.95, 100.05)))
-        assert len(retries(t)) == 1
-        assert float(retries(t)[0].qty) == pytest.approx(0.005)
-        # THE GAP: this quantity is below the venue minimum and is submitted
-        # anyway. Not a bug introduced by B3b -- an unclosed gap it inherits.
+        result, t, _, _ = run(symbol="SOL/USD", entry=100.0, qty=0.105,
+                              trading=t,
+                              fetcher=Fetcher(quote("SOL/USD", 99.95, 100.05)))
+        assert retries(t) == [], "the sub-minimum remainder must not be sent"
+        assert "quantity_below_minimum" in result.message
 
-    def test_no_minimum_order_size_check_exists_anywhere(self):
-        """Guards against a half-done implementation that looks complete."""
-        for path in ("core/order_executor.py", "core/risk_manager.py",
-                     "core/spread_policy.py"):
+    def test_enforcement_is_metadata_derived_not_hardcoded(self):
+        """No production constant may carry a venue minimum."""
+        for path in ("core/quantity_policy.py", "core/order_executor.py",
+                     "core/orchestrator.py", "core/alpaca_client.py"):
             code = _code_only(_read(path))
-            for token in ("min_order_size", "min_trade_increment",
-                          "minimum_order"):
-                assert token not in code, (
-                    f"{token} appears in {path}: if minimum-order-size "
-                    f"validation has landed, flip "
-                    f"test_minimum_order_size_is_not_yet_enforced"
+            for measured in ("1.2593e-05", "0.000400272", "4.00272e-04",
+                             "0.009594166", "9.594166e-03"):
+                assert measured not in code, (
+                    f"{measured} is hardcoded in {path}; the runtime rule "
+                    f"must come from broker metadata"
+                )
+        # ...and the enforcement really is wired.
+        ex = _code_only(_read("core/order_executor.py"))
+        assert "_crypto_quantity_refusal" in ex
+        assert "assess_quantity" in ex
+
+    def test_min_trade_increment_is_still_not_enforced(self):
+        """
+        B3c enforces min_order_size only. An increment check would be
+        non-binding at 1e-09 and, implemented with floats, would refuse the
+        exact broker minimum for BTC and SOL.
+        """
+        for path in ("core/order_executor.py", "core/quantity_policy.py"):
+            code = _code_only(_read(path))
+            for forbidden in ("% incr", "% increment", "is_integer()",
+                              "min_trade_increment ==", "/ increment"):
+                assert forbidden not in code, (
+                    f"{forbidden} in {path}: increment enforcement is not "
+                    f"part of B3c and must be decimal-safe if ever added"
                 )
 
-    def test_the_gap_is_documented_where_an_operator_will_see_it(self):
-        assert "min_order_size" in _read("core/order_executor.py"), (
-            "the deferred gap must be recorded in the executor docstring"
-        )
+    def test_the_float_trap_is_recorded(self):
+        """
+        The reason no increment check exists. Both are exact integers in
+        decimal; float disagrees for two of three pairs.
+        """
+        from decimal import Decimal
+        for pair, m in MEASURED_MINIMUMS.items():
+            assert (Decimal(str(m)) / Decimal("1e-9")) % 1 == 0, pair
+        assert not (1.2593e-05 / 1e-09).is_integer(), "BTC float trap"
+        assert not (9.594166e-03 / 1e-09).is_integer(), "SOL float trap"
+        assert "float trap" in _read("core/quantity_policy.py").lower()
 
 
 # ===========================================================================
