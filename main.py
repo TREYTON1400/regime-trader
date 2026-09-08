@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 
 from core.logger import TradeLogger
 from core.orchestrator import Orchestrator
+from core.spread_policy import validate_spread_policy
 
 load_dotenv()
 
@@ -34,6 +35,18 @@ def load_config(path: str = "config/settings.yaml") -> dict:
         raise ValueError(
             f"Config file is missing required sections: {missing}"
         )
+
+    # Execution spread policy (R2-B2a). Validated HERE, at config load, so a
+    # malformed policy refuses startup while an operator is watching rather
+    # than surfacing inside a WebSocket callback on the first cycle that
+    # wanted to trade a pair with no threshold.
+    #
+    # This VALIDATES ONLY. The returned policy is intentionally discarded:
+    # nothing enforces spread on a trade until R2-B2b, so B2a must not hand a
+    # policy to any decision path. Keeping the call here rather than in
+    # Orchestrator or RiskManager also keeps B2a out of both, which is what
+    # makes it behaviour-neutral for a valid config.
+    validate_spread_policy(config)
 
     return config
 

@@ -571,3 +571,152 @@ The equity bound was left at 15 s, which carries ~22× headroom over its measure
 crypto bound is expected to move again. Equity was sampled on SPY only, on single-venue IEX
 (this account has no SIP entitlement — an explicit recent-SIP request is refused outright), and
 not at the open or the close, where equity spreads and update cadence both degrade.
+
+---
+
+## Execution Spread Policy
+
+Defined and validated in **R2-B2a** (`core/spread_policy.py`). **Not enforced on any trade yet** —
+R2-B2b activates the gate. `RiskManager.check_spread` is untouched and still fails open, and
+production `TradeSignal` bid/ask are still `0.0/0.0`.
+
+`core/data_freshness.py` owns *temporal* validity — is this observation recent enough to act on?
+`core/spread_policy.py` owns *execution-market-width* policy — given a quote already proven
+structurally valid and fresh, is the market too wide to cross? The modules are kept separate
+because those are different questions with different failure modes.
+
+### The arithmetic
+
+```
+spread_usd = ask - bid
+mid        = (ask + bid) / 2
+spread_bps = spread_usd / mid * 10_000
+```
+
+The threshold applies to the **full bid/ask spread** and is **symmetric**. There is deliberately no
+side-specific half-spread rule, and that is algebra rather than an omission: because `mid` is the
+midpoint, slippage from mid is `spread_bps / 2` on *both* sides, identically. A "side-aware"
+threshold would be this rule with every number halved.
+
+Side *will* matter in R2-B2b, but only for **whether the gate applies** — BUY / new exposure is
+gated, SELL / reduction bypasses it, so bad market data can never trap the bot in a position. This
+follows the precedent already set by the R2-A3 backstop in `OrderExecutor.submit_order`, which is
+likewise BUY-only, and by `execute_rebalance`, which drops buy legs and keeps sell legs. Side never
+changes what the threshold *is*.
+
+### Two asset classes, two different kinds of claim
+
+The same asymmetry R2-B1.1 established for quote age, and for a related reason.
+
+| | Claim | Why |
+|---|---|---|
+| `risk.equity_max_spread_bps: 100` | **Provisional gross-dislocation backstop** | Only a single-venue IEX book is available; its inflation over consolidated is 1.4×–30.8× and symbol-dependent |
+| `risk.crypto_max_spread_bps` (per symbol) | **Real execution-spread policy** | Alpaca's single `us` crypto feed *is* the book the order crosses — no proxy problem |
+
+**The equity threshold is not an execution-cost limit**, is not an NBBO spread, and 100 bps is not a
+claim that 100 bps is an acceptable cost of crossing a book. It is the width beyond which an equity
+quote is treated as dislocated or broken.
+
+### Equity calibration, 2026-09-08
+
+Read-only, paper account, ~11:56–12:18 ET, 14 synchronized snapshots of the full configured
+10-symbol universe, on the real-time IEX feed:
+
+| symbol | bps p50 | bps p90 | bps max |
+|---|---|---|---|
+| SPY | 0.39 | 1.43 | 1.43 |
+| QQQ | 0.56 | 0.83 | 1.39 |
+| NVDA | 0.88 | 1.77 | 1.77 |
+| AAPL | 1.90 | 7.90 | 8.22 |
+| AMZN | 2.73 | 4.67 | 4.67 |
+| GOOGL | 5.02 | 15.37 | 15.37 |
+| MSFT | 10.35 | 19.67 | 20.48 |
+| TSLA | 23.68 | 75.60 | **75.60** |
+| AMD | 24.35 | 28.68 | 29.07 |
+| META | 27.85 | 43.10 | 43.10 |
+
+**SPY is the tightest name in its own universe and is badly unrepresentative of it.** A 10 bps
+threshold — which earlier SPY-only sampling had suggested — would refuse 53 of 140 samples (38%),
+and would refuse META, AMD and TSLA on essentially every cycle.
+
+Those widths are largely a **venue artifact, not a market state**. Paired snapshots against the
+delayed consolidated feed — used strictly as an offline calibration reference, never in the
+execution path — put the consolidated spread of every one of those names at ≤ 5.31 bps:
+
+| symbol | IEX bps p50 | consolidated bps p50 | ratio |
+|---|---|---|---|
+| AMZN | 2.73 | 1.94 | 1.4× |
+| QQQ | 0.42 | 0.28 | 1.5× |
+| NVDA | 1.33 | 0.88 | 1.5× |
+| SPY | 0.52 | 0.26 | 2.0× |
+| GOOGL | 2.36 | 1.18 | 2.0× |
+| AAPL | 4.43 | 1.26 | 3.5× |
+| MSFT | 10.55 | 1.83 | 5.8× |
+| AMD | 25.73 | 3.92 | 6.6× |
+| META | 43.10 | 2.11 | **20.4×** |
+| TSLA | 75.60 | 2.46 | **30.8×** |
+
+IEX was **never narrower** than consolidated in 60 paired observations, so it is a directionally
+conservative proxy — but an inflation factor that varies twenty-fold across the symbols being gated
+cannot be calibrated away by picking a better number. Setting the threshold where the data alone
+would suggest (~3–5 bps, the true consolidated width) would refuse almost every cycle on a feed
+artifact. That is exactly the error R2-B1.1 corrected for crypto quote age: a bound calibrated
+against a quantity that does not measure what its name claims.
+
+**100 bps** is ~1.3× the worst legitimate IEX observation and refuses 0 of the 140 measured samples,
+while still catching a book an order of magnitude beyond anything observed.
+
+**A real equity execution-cost gate would require suitable current consolidated market data.**
+Recent SIP is refused outright on this account. Delayed consolidated data exists but is 15 minutes
+behind and **must never enter the execution path** — a 15-minute-old spread authorising an order is
+the stale-price failure R2-A1 and R2-B1.1 exist to prevent.
+
+**No absolute-dollar bypass exists and none should be added.** Every configured equity trades above
+$200, where one tick ($0.01) is ≤ 0.5 bps. A `$0.02` floor would grant 20 bps at a $10 price —
+double the protection it was meant to supplement — and is strictly non-binding above $20, so its
+only reachable effect is to weaken the gate on a hypothetical cheap symbol.
+
+### Crypto calibration, 2026-09-08
+
+| symbol | max observed | threshold | headroom |
+|---|---|---|---|
+| BTC/USD | ~3.98 bps | 15 | ~3.8× |
+| ETH/USD | ~3.34 bps | 15 | ~4.5× |
+| SOL/USD | ~11.02 bps | 25 | ~2.3× |
+
+Per-symbol rather than one shared number because the gradient is structural and reproduced across
+both sampling windows: SOL's median is ~2.5× BTC's, so a single bound loose enough for SOL would be
+~6× looser than BTC needs.
+
+**Provisional.** Measured over two short daytime windows only. **Overnight and weekend behaviour is
+unmeasured.**
+
+### Fail-closed configuration
+
+There is **no crypto default**, at either the policy or the per-symbol level, and a `default` key is
+**rejected explicitly**. An unknown pair must never inherit another pair's bound or the equity
+backstop: it may be far less liquid than the three measured pairs, and the only symptom of a wrong
+inherited bound is bad fills.
+
+`main.load_config` calls `core.spread_policy.validate_spread_policy`, so a malformed policy
+**refuses startup** while an operator is watching, rather than surfacing inside a WebSocket callback
+on the first cycle that wanted to trade. Refused at startup:
+
+| Condition | Why |
+|---|---|
+| `crypto_max_spread_bps` absent | No default; a policy with no crypto bounds enforces nothing |
+| `crypto_max_spread_bps` not a mapping | A scalar read as a shared bound *is* the silent inheritance this refuses |
+| A `default` key present | Explicit catch-all refusal |
+| A pair in `broker.crypto_symbols` with no threshold | Would otherwise fail at execution time |
+| A threshold for a pair *not* in `broker.crypto_symbols` | Likely drift: a removed pair, or a `BTCUSD`/`BTC/USD` typo that would leave the real pair unconfigured while the file looks complete |
+| Any threshold not a positive finite number | bool, string, `None`, NaN, inf all refused; nothing coerced or clamped |
+
+`equity_max_spread_bps` may be omitted, falling back to the module default — safe only because
+`settings.yaml` carries the same 100, so an omitted key enforces the documented bound rather than a
+hidden different one. Present-but-malformed is always refused.
+
+The retired `risk.max_spread_pct: 0.005` is **gone, not deprecated** — no alias, no fallback, no
+compatibility path. Two sources of truth for one threshold is how the previous inert check survived
+unnoticed. `RiskManager._max_spread_pct` still exists on its own hardcoded `0.005` fallback because
+deleting it would require changing `check_spread`, which is R2-B2b's job; it is unreachable in
+production while `TradeSignal` bid/ask remain `0.0/0.0`.

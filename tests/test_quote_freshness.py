@@ -906,9 +906,23 @@ class TestConfig:
         assert "PROVISIONAL" in block
         assert "not empirically calibrated" in block.lower()
 
-    def test_43d_no_crypto_spread_threshold_yet(self, cfg):
+    def test_43d_crypto_spread_thresholds_exist_after_measurement(self, cfg):
+        """
+        This test previously asserted that NO crypto spread threshold existed
+        yet, "after measurement" being the stated precondition. R2-B2a is that
+        measurement, so the invariant legitimately inverts. Note the old
+        assertion would still have PASSED unchanged -- it forbade the name
+        `crypto_max_spread_pct`, and B2a chose bps-named keys -- so leaving it
+        would have been a test passing for the wrong reason rather than a
+        surviving invariant.
+        """
+        assert cfg["risk"]["crypto_max_spread_bps"] == {
+            "BTC/USD": 15, "ETH/USD": 15, "SOL/USD": 25}
         assert "crypto_max_spread_pct" not in cfg["risk"], (
-            "a crypto spread threshold belongs to R2-B2, after measurement"
+            "the fraction-vs-percent naming must not come back"
+        )
+        assert "default" not in cfg["risk"]["crypto_max_spread_bps"], (
+            "no catch-all: an unknown pair must never inherit a bound"
         )
 
     @pytest.mark.parametrize("bad", [0, 0.0, -1, -0.001])
@@ -1033,14 +1047,18 @@ class TestSeparation:
         )
 
     def test_54_wide_but_valid_and_fresh_quote_passes(self):
-        """7.5% spread -- fifteen times max_spread_pct -- is structurally
-        valid and fresh, so B1 accepts it. B2 will reject it as policy."""
+        """
+        A ~740 bps spread is structurally valid and fresh, so B1 accepts it.
+        The reference threshold is now `equity_max_spread_bps` rather than the
+        retired `max_spread_pct` -- the point of the test is unchanged (B1
+        accepts what spread POLICY would reject), only the key it reads.
+        """
         v = assert_quote_usable(_q(bid=390.0, ask=420.0, age_seconds=1),
                                 now=NOW, is_crypto=False)
         assert v.spread == pytest.approx(30.0)
         assert v.spread / v.mid > 0.07
         cfg = yaml.safe_load(_read("config/settings.yaml"))
-        assert v.spread / v.mid > cfg["risk"]["max_spread_pct"]
+        assert v.spread / v.mid * 10_000 > cfg["risk"]["equity_max_spread_bps"]
 
     def test_55_crossed_refused_before_any_spread_policy(self):
         """
@@ -1290,10 +1308,28 @@ class TestBehaviorPreservation:
             "wiring the existing ORDER_REJECTED hook belongs to R2-B2"
         )
 
-    def test_67_no_crypto_spread_threshold(self):
+    def test_67_spread_policy_exists_but_enforces_nothing(self):
+        """
+        Was "no crypto spread threshold". R2-B2a adds the policy, so the
+        existence half inverts -- but the INERTNESS half is what this class is
+        for, and it must still hold: a defined policy that gates no trade.
+        """
         cfg = yaml.safe_load(_read("config/settings.yaml"))
-        assert "crypto_max_spread_pct" not in cfg["risk"]
-        assert cfg["risk"]["max_spread_pct"] == 0.005
+        assert "max_spread_pct" not in cfg["risk"], "retired in R2-B2a"
+        assert cfg["risk"]["equity_max_spread_bps"] == 100
+        assert cfg["risk"]["crypto_max_spread_bps"] == {
+            "BTC/USD": 15, "ETH/USD": 15, "SOL/USD": 25}
+
+        # ...and nothing in the decision path reads it.
+        for path in ("core/orchestrator.py", "core/risk_manager.py",
+                     "core/order_executor.py"):
+            code = _code_only(_read(path))
+            for token in ("spread_policy", "SpreadPolicy", "assess_spread",
+                          "equity_max_spread_bps", "crypto_max_spread_bps",
+                          "validate_spread_policy"):
+                assert token not in code, (
+                    f"{token} reached {path} in B2a; activation is R2-B2b"
+                )
 
     def test_68_limit_pricing_unchanged(self):
         from core.order_executor import OrderExecutor

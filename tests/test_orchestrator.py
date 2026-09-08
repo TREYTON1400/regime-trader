@@ -70,7 +70,6 @@ def base_config(tmp_path):
             "max_dd_from_peak": 0.10,
             "max_sector_exposure": 0.30,
             "min_position_dollars": 100,
-            "max_spread_pct": 0.005,
             "duplicate_window_seconds": 60,
             "overnight_gap_multiplier": 3.0,
             "overnight_gap_portfolio_pct": 0.02,

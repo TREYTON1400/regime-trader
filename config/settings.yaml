@@ -71,7 +71,101 @@ risk:
   max_dd_from_peak: 0.08           # Max drawdown from equity peak before full halt
   max_sector_exposure: 0.30        # Max fraction of equity in any single sector
   min_position_dollars: 100        # Minimum order value in USD
-  max_spread_pct: 0.005            # Max bid-ask spread as fraction of mid-price
+  # ---------------------------------------------------------------------
+  # Execution spread policy (R2-B2a). Supersedes the retired
+  # `max_spread_pct: 0.005`, which is GONE rather than deprecated: two
+  # sources of truth for one threshold is how the previous inert check
+  # survived unnoticed. Units are in the key names -- BPS, always -- because
+  # `max_spread_pct: 0.005` never made clear whether it was a fraction or a
+  # percentage.
+  #
+  # THE ARITHMETIC (see core/spread_policy.py):
+  #     spread_usd = ask - bid
+  #     mid        = (ask + bid) / 2
+  #     spread_bps = spread_usd / mid * 10_000
+  #
+  # The threshold applies to the FULL bid/ask spread and is SYMMETRIC. There
+  # is no side-specific half-spread rule, and that is algebra rather than an
+  # omission: slippage from mid is exactly spread_bps / 2 on BOTH sides, so a
+  # "side-aware" threshold would be this one with every number halved. Side
+  # will matter in R2-B2b only for WHETHER the gate applies (BUY / new
+  # exposure gated; SELL / reduction bypasses it, so bad market data can
+  # never trap the bot in a position) -- never for what the threshold is.
+  #
+  # VALIDATED AT STARTUP by core.spread_policy.validate_spread_policy, called
+  # from main.load_config. A malformed policy REFUSES STARTUP rather than
+  # being discovered inside a WebSocket callback on the first cycle that
+  # wanted to trade. Contract per threshold: a positive finite number of bps,
+  # fractional allowed, bool and string rejected, NaN and inf rejected,
+  # nothing coerced or clamped.
+  #
+  # NOT ENFORCED ON ANY TRADE YET. R2-B2a defines and validates the policy;
+  # R2-B2b activates the gate. RiskManager.check_spread is untouched and
+  # still fails open, and production TradeSignal bid/ask are still 0.0/0.0.
+
+  # EQUITY: a PROVISIONAL GROSS-DISLOCATION BACKSTOP, in basis points.
+  #
+  # This is NOT an execution-cost limit, NOT an NBBO spread, and NOT a claim
+  # that 100 bps is an acceptable cost of crossing a book. It is the width
+  # beyond which an equity quote is treated as dislocated or broken.
+  #
+  # Why it cannot be tighter: this account has no SIP entitlement (a recent
+  # SIP request is refused outright), so the only real-time equity book
+  # available is single-venue IEX. Measured on 2026-09-08 across the full
+  # configured universe, IEX spread p50 ran from 0.39 bps (SPY) to 27.85 bps
+  # (META), with a worst legitimate observation of ~75.60 bps (TSLA). Paired
+  # snapshots against the DELAYED consolidated feed -- used only as an
+  # offline calibration reference, never in the execution path -- put every
+  # one of those names at <= 5.31 bps consolidated. IEX was never narrower
+  # than consolidated, so it is a directionally conservative proxy, but its
+  # inflation factor ran 1.4x to 30.8x and VARIES BY SYMBOL. No single bps
+  # number read on that book can express execution cost.
+  #
+  # 100 is ~1.3x the worst legitimate IEX observation and refuses 0 of 140
+  # measured samples. A 10 bps value -- which SPY-only sampling had
+  # suggested -- would have refused 38% of them, and META/AMD/TSLA on
+  # essentially every cycle.
+  #
+  # A real equity execution-cost gate requires suitable CURRENT consolidated
+  # market data. Delayed consolidated data must never be used in the
+  # execution path.
+  #
+  # No absolute-dollar bypass exists and none should be added: every
+  # configured equity trades above $200, where one tick is <= 0.5 bps, so a
+  # floor would be unreachable code whose only possible effect is to weaken
+  # the gate on a hypothetical cheap symbol.
+  equity_max_spread_bps: 100
+
+  # CRYPTO: a real execution-spread policy, per symbol, in basis points.
+  #
+  # Unlike equity there is no proxy problem: Alpaca serves crypto from a
+  # single `us` feed with no venue consolidation, so the quote IS the book
+  # the order would cross and the threshold means what it says.
+  #
+  # PROVISIONAL. Measured over two short daytime windows on 2026-09-08 only.
+  # Overnight and weekend behaviour is UNMEASURED.
+  #     BTC/USD  max observed ~3.98 bps  -> 15 gives ~3.8x headroom
+  #     ETH/USD  max observed ~3.34 bps  -> 15 gives ~4.5x headroom
+  #     SOL/USD  max observed ~11.02 bps -> 25 gives ~2.3x headroom
+  #
+  # Per-symbol rather than one shared number because the gradient is
+  # structural and reproduced across both windows: SOL's median is ~2.5x
+  # BTC's. A single bound loose enough for SOL would be ~6x looser than BTC
+  # needs.
+  #
+  # THERE IS DELIBERATELY NO `default` KEY, and a `default` key is REFUSED
+  # explicitly. An unknown pair must never inherit another pair's bound: it
+  # may be far less liquid than these three, and the only symptom of a wrong
+  # inherited bound is bad fills. Every symbol in broker.crypto_symbols must
+  # have an entry here, and an entry for a symbol NOT in
+  # broker.crypto_symbols is also refused as likely config drift (a removed
+  # pair whose bound was left behind, or a "BTCUSD"/"BTC/USD" typo that would
+  # leave the real pair unconfigured while this file looks complete).
+  crypto_max_spread_bps:
+    BTC/USD: 15
+    ETH/USD: 15
+    SOL/USD: 25
+  # ---------------------------------------------------------------------
   # Execution-quote age bounds (R2-B1, crypto corrected in R2-B1.1). A quote
   # is an INSTANT, not a period, so its age is plain elapsed seconds --
   # `now - quote_asof` -- with no trading-session logic at all. That is

@@ -914,10 +914,20 @@ class TestBehaviorPreservation:
         quote_keys = sorted(k for k in flat if "quote" in k.lower())
         assert quote_keys == ["risk.crypto_quote_max_age_seconds",
                               "risk.equity_quote_max_age_seconds"], quote_keys
+        # R2-B2a supplied the measurement this test was waiting for, so the
+        # spread threshold it forbade now legitimately exists -- under
+        # bps-named keys, not the `_pct` name that was only ever a guess at
+        # what B2 would call it.
         assert "crypto_max_spread_pct" not in cfg["risk"], (
-            "a crypto spread threshold is R2-B2"
+            "the retired fraction-vs-percent naming must not come back"
         )
-        assert cfg["risk"]["max_spread_pct"] == 0.005
+        assert cfg["risk"]["equity_max_spread_bps"] == 100
+        assert cfg["risk"]["crypto_max_spread_bps"] == {
+            "BTC/USD": 15, "ETH/USD": 15, "SOL/USD": 25}
+        assert "max_spread_pct" not in cfg["risk"], (
+            "max_spread_pct is RETIRED, not deprecated: leaving it would be "
+            "a second source of truth for one threshold"
+        )
 
     def test_45_no_trade_signal_quote_asof(self):
         from core.risk_manager import TradeSignal
@@ -928,13 +938,55 @@ class TestBehaviorPreservation:
             "survive B0 untouched"
         )
 
-    def test_46_max_spread_pct_unchanged(self):
+    def test_46_max_spread_pct_retired_from_config_but_vestigial_in_code(self):
+        """
+        R2-B2a retires the config key. It deliberately does NOT delete
+        `RiskManager._max_spread_pct`, because that attribute is read by
+        `check_spread`, and touching either would change the live check --
+        which is R2-B2b's job and is pinned inert by test_40/test_64.
+
+        So the attribute survives on its own hardcoded 0.005 fallback. That
+        is behaviour-IDENTICAL to before (the key it read carried the same
+        0.005), and it is not a competing source of truth because it is
+        unreachable in production: `_signal_to_trade_signal` still passes
+        bid=0.0/ask=0.0, so `check_spread`'s fail-open guard returns True
+        before the threshold is ever compared. test_46c proves that.
+        """
         cfg = yaml.safe_load(_read("config/settings.yaml"))
-        assert cfg["risk"]["max_spread_pct"] == 0.005
+        assert "max_spread_pct" not in cfg["risk"], "retired in R2-B2a"
 
         from core.risk_manager import RiskManager
-        rm = RiskManager({"risk": {"max_spread_pct": 0.005}})
-        assert rm._max_spread_pct == 0.005
+        # Absent from config, the hardcoded fallback keeps the pre-B2a value.
+        assert RiskManager({"risk": {}})._max_spread_pct == 0.005
+        assert RiskManager(cfg)._max_spread_pct == 0.005
+
+    def test_46c_vestigial_threshold_is_unreachable_in_production(self):
+        """
+        Companion to test_46: proves the surviving `_max_spread_pct` is not a
+        second live spread policy. The production bid/ask pair short-circuits
+        `check_spread` before the threshold matters, so its value cannot
+        affect any trade -- even set absurdly, it approves.
+        """
+        from core.risk_manager import RiskManager, TradeSignal
+        from core.orchestrator import Orchestrator
+
+        class _Sig:
+            symbol = "SPY"; direction = None; entry_price = 400.0
+            stop_loss = 380.0; position_size_pct = 0.1
+            regime_name = "x"; confidence = 0.9; leverage = 1.0
+            timestamp = None
+
+        orc = object.__new__(Orchestrator)
+        orc._current_regime_asof = None
+        ts = Orchestrator._signal_to_trade_signal(orc, _Sig())
+        assert (ts.bid, ts.ask) == (0.0, 0.0)
+
+        for absurd in (1e-9, 0.005, 1e9):
+            rm = RiskManager({"risk": {"max_spread_pct": absurd}})
+            assert rm.check_spread(ts) is True, (
+                "the vestigial threshold changed a production verdict; it "
+                "must remain unreachable until R2-B2b rewires check_spread"
+            )
 
     def test_46b_quote_error_types_stay_out_of_the_retrieval_layer(self):
         """
