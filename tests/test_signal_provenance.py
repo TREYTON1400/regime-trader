@@ -1012,7 +1012,11 @@ class TestDryRunInteraction:
         assert not any("STALE PROVENANCE" in m for m in msgs), msgs
 
     def test_45_dry_run_ring_still_covers_every_boundary(self):
-        """Step 29's 12 gates must all survive."""
+        """
+        Step 29's 12 gates must all survive. R2-B3a adds a 13th:
+        `_reconcile_for_retry` requests a cancellation during post-timeout
+        reconciliation, so it is a mutation boundary and carries the gate.
+        """
         import ast
         import core.order_executor as mod
         tree = ast.parse(inspect.getsource(mod))
@@ -1021,7 +1025,10 @@ class TestDryRunInteraction:
         gated = {f.name for f in k.body if isinstance(f, ast.FunctionDef)
                  and "_refuse_if_dry_run" in ast.dump(f)
                  and f.name != "_refuse_if_dry_run"}
-        assert len(gated) == 12, sorted(gated)
+        assert len(gated) == 13, sorted(gated)
+        assert "_reconcile_for_retry" in gated, (
+            "R2-B3a's reconciliation cancels orders and must be gated"
+        )
 
 
 # ---------------------------------------------------------------------------

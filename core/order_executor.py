@@ -5,12 +5,13 @@ All orders must be pre-approved by RiskManager before reaching this module.
 """
 
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 from alpaca.trading.requests import (
     LimitOrderRequest,
@@ -148,6 +149,47 @@ _CANCELLED_STATUSES = {"canceled", "cancelled", "expired", "replaced",
                        "done_for_day", "rejected", "stopped", "suspended",
                        "pending_cancel", "pending_replace"}
 
+#: Statuses that mean the order is DEAD -- it cannot fill any further, ever.
+#:
+#: Deliberately STRICTER than `_CANCELLED_STATUSES` above, and the difference
+#: is load-bearing rather than stylistic. That set exists to tell
+#: `_poll_for_fill` when to stop waiting, so it reasonably includes
+#: `pending_cancel` and `pending_replace`. But an order in `pending_cancel`
+#: HAS NOT BEEN CANCELLED YET and can still fill before the cancel lands, and
+#: `replaced` hands the remaining quantity to a successor order that may fill.
+#: Treating either as terminal is exactly how a retry double-fills.
+#:
+#: `suspended` is excluded too: it is a venue-side hold, not a cancellation,
+#: and an order can resume from it. Every exclusion errs toward NOT retrying,
+#: which is the safe direction -- a missed retry costs a fill, a wrong retry
+#: costs an unintended position.
+_TERMINAL_DEAD_STATUSES = {"canceled", "cancelled", "expired", "rejected",
+                           "done_for_day", "stopped"}
+
+
+class _RetryPlan(NamedTuple):
+    """
+    The outcome of post-timeout reconciliation (R2-B3a).
+
+    Exactly one of three things is true:
+
+      * `already_filled` -- the order filled (possibly after the last poll).
+        Finalize it; no retry is owed.
+      * `allowed` -- the order is confirmed DEAD with `qty` still owed. A
+        single retry of exactly that quantity is safe.
+      * neither -- refuse. The reason is recorded and, where exposure may
+        differ from intent, alerted.
+
+    `qty` is meaningful only when `allowed`. It always comes from the broker,
+    never from the locally captured share count.
+    """
+    allowed: bool = False
+    already_filled: bool = False
+    qty: float = 0.0
+    filled_qty: float = 0.0
+    order_qty: float = 0.0
+    reason: str = ""
+
 
 def _alpaca_status_str(order) -> str:
     """Normalise alpaca order.status to a lowercase string."""
@@ -169,6 +211,23 @@ class OrderExecutor:
     execute_rebalance() computes the delta between current and target weights,
     determines buy/sell order sizes, and submits them in a safe sequence
     (sells before buys to free up buying power).
+
+    RETRY SAFETY, and what is still open (R2-B3a):
+
+    After an initial limit order times out, `submit_order` reconciles against
+    the broker before considering a retry. A retry may happen only when the
+    order is CONFIRMED dead, the remaining quantity is broker-confirmed and
+    positive, and (for SELL) it is clamped to the current long position. At
+    most one retry per logical trade. See `_reconcile_for_retry`.
+
+    STILL OPEN -- OWNED BY R2-B3b: the BUY retry is still submitted as an
+    UNPRICED MarketOrderRequest. B3a fixed quantity and order-state
+    correctness; it deliberately did not touch pricing. So a BUY whose limit
+    times out can still cross the book at any price, and the decision-time
+    quote validated by R2-B2 has by then been superseded without a
+    replacement. B3b adds `_submit_bounded_retry`: one freshly fetched
+    execution-time quote, validated through R2-B1 and R2-B2, priced at the
+    validated ask. Until then this remains a known, documented exposure.
     """
 
     def __init__(
@@ -180,6 +239,7 @@ class OrderExecutor:
         *,
         dry_run: bool = False,
         now_fn: Optional[Callable[[], datetime]] = None,
+        alert_manager=None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -215,6 +275,11 @@ class OrderExecutor:
         self._risk_manager = risk_manager
         self._logger = logger
         self._dry_run: bool = bool(dry_run)
+        #: Optional, for execution-state incidents only (R2-B3a). Injected
+        #: rather than constructed, and never used for ordinary flow: it fires
+        #: only when live exposure may differ from intent. None is safe --
+        #: every use is guarded and the CRITICAL log is the durable record.
+        self._alert_manager = alert_manager
         self._now_fn: Callable[[], datetime] = (
             now_fn if now_fn is not None
             else (lambda: datetime.now(timezone.utc))
@@ -343,6 +408,315 @@ class OrderExecutor:
         except StaleRegimeError as exc:
             self._log_stale_refusal(action, symbol, "regime", exc)
             raise
+
+    # ------------------------------------------------------------------
+    # Retry reconciliation (R2-B3a)
+    # ------------------------------------------------------------------
+
+    def _log_execution_incident(self, symbol: str, detail: str,
+                                *, alert: bool) -> None:
+        """
+        Record an execution-state incident: live exposure may differ from
+        intent.
+
+        CRITICAL first and unconditionally, for the same reason as
+        `_log_stale_refusal` -- several callers wrap executor calls in
+        `except Exception`, so the log line is what guarantees a trace.
+
+        Alerts route to `AlertManager.system_error`, which is CRITICAL and
+        bypasses rate limiting: "a human must compare the broker position
+        against intent, now". Deliberately NOT `order_rejected`, which is a
+        WARNING gated on three CONSECUTIVE occurrences -- that would mean
+        three orders of unknown state before anyone was told, and it would
+        mix execution incidents into R2-B2b's decision-time rejection
+        counter, where a count would then mean two different things.
+
+        Observability must never create a second trading mutation, so every
+        call here is guarded and nothing in it can submit, cancel or modify
+        an order.
+        """
+        message = (
+            "[EXECUTION INCIDENT] %s: %s — no further order was submitted. "
+            "Broker position may differ from intended exposure; reconcile "
+            "manually."
+        )
+        logger.critical(message, symbol, detail)
+        if self._logger is not None:
+            try:
+                self._logger.critical(message, symbol, detail)
+            except Exception:  # pragma: no cover - logger is best-effort
+                pass
+        if alert and self._alert_manager is not None:
+            try:
+                self._alert_manager.system_error(
+                    detail, context=f"order execution: {symbol}",
+                )
+            except Exception as exc:
+                logger.warning("system_error alert failed: %s", exc)
+
+    @staticmethod
+    def _safe_qty(value: object) -> Optional[float]:
+        """
+        Parse a broker quantity, or None when it cannot be trusted.
+
+        None means UNKNOWN, and unknown must not become 0.0: a fabricated
+        zero fill would make a partially-filled order look untouched and
+        authorise a retry for the full quantity. Every rejection here is a
+        refusal to guess.
+        """
+        if value is None:
+            return None
+        try:
+            qty = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(qty) or qty < 0.0:
+            return None
+        return qty
+
+    def _read_order(self, alpaca_id: str):
+        """Re-read one order from the broker, or None if unreadable."""
+        try:
+            return self._client._trading.get_order_by_id(alpaca_id)
+        except Exception as exc:
+            logger.warning("_read_order failed for %s: %s", alpaca_id, exc)
+            return None
+
+    def _reconcile_for_retry(
+        self,
+        alpaca_id: str,
+        record: OrderRecord,
+        requested_qty: float,
+    ) -> "_RetryPlan":
+        """
+        Establish the broker's authoritative view before any retry (R2-B3a).
+
+        Replaces the pre-B3a pattern -- request a cancel, swallow whatever it
+        raised, assert CANCELLED locally, then retry the ORIGINAL quantity --
+        which had three reproducible double-fill paths:
+
+          * a partial fill retried in full (4 of 10 filled, retry asks 10,
+            total 14 against an intended 10),
+          * a late fill between the last poll and the cancel (limit fills
+            10, cancel 422s, retry asks 10, total 20),
+          * a cancel that raised for any reason at all, after which the
+            retry proceeded regardless.
+
+        The broker's state after reconciliation is the ONLY authority. A
+        cancellation is confirmed by a positive terminal read, never by the
+        absence of an exception -- and an exception from `cancel_order_by_id`
+        is not proof of failure either. Alpaca returns 422 for an
+        already-filled order, which is precisely the signal that a late fill
+        occurred, so the exception is recorded and then superseded by the
+        re-read.
+
+        `requested_qty` is a SANITY REFERENCE only. Remaining quantity always
+        comes from the broker.
+
+        Returns:
+            _RetryPlan. `already_filled` means finalize instead of retrying;
+            `allowed` means a retry of exactly `qty` is safe.
+        """
+        # This method REQUESTS A CANCELLATION, so it is a broker-mutation
+        # boundary and carries the gate. Unreachable in dry-run in practice --
+        # `submit_order` refuses first -- but gated at entry rather than at
+        # the cancel call so the whole boundary has one uniform rule, which is
+        # what the mutation-surface detector in the dry-run suite enforces.
+        self._refuse_if_dry_run("_reconcile_for_retry", record.symbol)
+
+        symbol = record.symbol
+
+        order = self._read_order(alpaca_id)
+        if order is None:
+            # State cannot be established, so cancellation cannot be
+            # confirmed and the order may still be working. Refusing is the
+            # safe direction.
+            self._log_execution_incident(
+                symbol,
+                f"order {alpaca_id} could not be re-read after timeout, so "
+                f"neither its fill nor its cancellation could be confirmed",
+                alert=True)
+            record.error = "reconciliation failed: order unreadable"
+            return _RetryPlan(reason="order_unreadable")
+
+        status = _alpaca_status_str(order)
+        cancel_error: Optional[str] = None
+
+        # If the order is still OPEN, abandon it FIRST. We have already given
+        # up waiting, so cancelling is unconditionally the risk-reducing move
+        # -- it stops further fills. Quantity validation deliberately happens
+        # afterwards, against the confirming re-read, so that an order with
+        # unreadable quantities is still cancelled rather than left live.
+        if status not in _FILLED_STATUSES and status not in _TERMINAL_DEAD_STATUSES:
+            try:
+                self._client._trading.cancel_order_by_id(alpaca_id)
+            except Exception as exc:
+                # Not proof of anything. Alpaca 422s an already-filled order,
+                # which is precisely the signal that a late fill occurred, so
+                # the exception is recorded and then superseded by the
+                # re-read below.
+                cancel_error = f"{type(exc).__name__}: {exc}"
+
+            order = self._read_order(alpaca_id)
+            if order is None:
+                self._log_execution_incident(
+                    symbol,
+                    f"order {alpaca_id} could not be re-read after a "
+                    f"cancellation request, so cancellation is UNCONFIRMED "
+                    f"(cancel_error={cancel_error})",
+                    alert=True)
+                record.error = "cancellation unconfirmed: order unreadable"
+                return _RetryPlan(reason="cancel_unconfirmed_unreadable")
+            status = _alpaca_status_str(order)
+
+        # From here on `order`/`status` are the broker's authoritative final
+        # word on this order.
+        order_qty = self._safe_qty(getattr(order, "qty", None))
+        filled = self._safe_qty(getattr(order, "filled_qty", None))
+
+        # Unusable broker arithmetic. Fail closed rather than guess which of
+        # the two numbers to believe.
+        if order_qty is None or filled is None or order_qty <= 0.0:
+            self._log_execution_incident(
+                symbol,
+                f"order {alpaca_id} reported unusable quantities "
+                f"(qty={getattr(order, 'qty', None)!r}, "
+                f"filled_qty={getattr(order, 'filled_qty', None)!r}, "
+                f"status={status})",
+                alert=True)
+            record.error = "reconciliation failed: unusable quantities"
+            return _RetryPlan(reason="unusable_quantities")
+
+        if filled > order_qty:
+            self._log_execution_incident(
+                symbol,
+                f"order {alpaca_id} reported filled_qty={filled} greater "
+                f"than qty={order_qty} (status={status}) — an impossible "
+                f"broker state",
+                alert=True)
+            record.filled_qty = filled
+            record.error = "reconciliation failed: filled_qty exceeds qty"
+            return _RetryPlan(filled_qty=filled, order_qty=order_qty,
+                              reason="filled_exceeds_qty")
+
+        # Whatever happens next, the broker-confirmed fill is now known and
+        # must be recorded. Leaving 0.0 here is what made the order log
+        # under-report real exposure on the late-fill path.
+        record.filled_qty = filled
+
+        # Fully filled -- including a fill that landed after the last poll or
+        # during the cancellation attempt. No retry is owed.
+        if status in _FILLED_STATUSES or filled >= order_qty:
+            return _RetryPlan(
+                already_filled=True, filled_qty=filled, order_qty=order_qty,
+                reason="late_fill" if cancel_error else "already_filled")
+
+        # Not filled and not dead: a successful cancel API return is NOT
+        # proof the order cannot still fill. The record must not claim
+        # CANCELLED here.
+        if status not in _TERMINAL_DEAD_STATUSES:
+            self._log_execution_incident(
+                symbol,
+                f"order {alpaca_id} is still {status!r} after a cancellation "
+                f"request, so it may still fill; cancellation is UNCONFIRMED "
+                f"(filled_qty={filled}, qty={order_qty}, "
+                f"cancel_error={cancel_error})",
+                alert=True)
+            record.error = f"cancellation unconfirmed: status={status}"
+            return _RetryPlan(filled_qty=filled, order_qty=order_qty,
+                              reason="cancel_unconfirmed_open")
+
+        record.status = OrderStatus.CANCELLED
+        return self._plan_from_remaining(record, order_qty, filled,
+                                         requested_qty, status)
+
+    def _plan_from_remaining(
+        self,
+        record: OrderRecord,
+        order_qty: float,
+        filled: float,
+        requested_qty: float,
+        status: str,
+    ) -> "_RetryPlan":
+        """
+        Turn a confirmed-dead order into a retry plan.
+
+        `status=CANCELLED` plus a broker-confirmed `filled_qty` represents
+        "terminally cancelled after a partial fill" exactly, so no OrderStatus
+        member needed to be added -- PARTIALLY_FILLED would lose the fact
+        that the order is now dead, which is the safety-relevant half.
+        """
+        remaining = max(order_qty - filled, 0.0)
+        if remaining <= 0.0:
+            return _RetryPlan(filled_qty=filled, order_qty=order_qty,
+                              reason="nothing_remaining")
+
+        if requested_qty > 0 and order_qty > requested_qty:
+            # Sanity reference only: the broker should never report a larger
+            # quantity than was requested. Refuse rather than retry against
+            # a number we cannot explain.
+            self._log_execution_incident(
+                record.symbol,
+                f"broker reported qty={order_qty} for an order requested at "
+                f"{requested_qty}; refusing to retry against an "
+                f"unexplained quantity (status={status})",
+                alert=True)
+            return _RetryPlan(filled_qty=filled, order_qty=order_qty,
+                              reason="qty_exceeds_request")
+
+        return _RetryPlan(allowed=True, qty=remaining, filled_qty=filled,
+                          order_qty=order_qty, reason="remaining")
+
+    def _clamp_sell_retry_qty(self, symbol: str,
+                              remaining: float) -> Optional[float]:
+        """
+        Bound a SELL retry by the current long position (R2-B3a).
+
+        A SELL is exposure-REDUCING, which is why it keeps its retry. But an
+        oversold retry crosses through zero into a SHORT, and this strategy
+        has no short state at all: `regime_strategies.Direction` is LONG or
+        FLAT, nothing produces or manages a negative position, and
+        PositionTracker mirrors broker positions so it would ingest one as
+        real. That makes an oversell strictly worse than a BUY overfill --
+        an oversized long is a state the system understands.
+
+        Returns the clamped quantity, or None to refuse the retry. Refusing
+        is correct whenever the position cannot be established: not selling
+        risks holding exposure, while selling blind risks manufacturing a
+        position class the strategy cannot reason about.
+
+        Read-only. `close_position` and `close_all_positions` are untouched
+        and remain position-based, so neither can oversell.
+        """
+        try:
+            position = self._client.get_position(symbol)
+        except Exception as exc:
+            self._log_execution_incident(
+                symbol,
+                f"current position could not be established before a SELL "
+                f"retry ({type(exc).__name__}: {exc}); refusing rather than "
+                f"risk selling through zero into a short",
+                alert=True)
+            return None
+
+        if position is None:
+            self._log_execution_incident(
+                symbol,
+                "no open position before a SELL retry, so the remainder "
+                "would create a short; refused",
+                alert=True)
+            return None
+
+        held = self._safe_qty(getattr(position, "qty", None))
+        if held is None or held <= 0.0:
+            self._log_execution_incident(
+                symbol,
+                f"position quantity {getattr(position, 'qty', None)!r} is "
+                f"not a usable long before a SELL retry; refused",
+                alert=True)
+            return None
+
+        return min(remaining, held)
 
     def _log_stale_refusal(self, action: str, symbol: str, kind: str,
                            exc: Exception) -> None:
@@ -489,17 +863,74 @@ class OrderExecutor:
             return self._finalize_fill(record, alpaca_id, success=True,
                                        message="limit order filled")
 
-        # Not filled — cancel the limit order
-        try:
-            self._client._trading.cancel_order_by_id(alpaca_id)
-        except Exception:
-            pass  # May already be cancelled / expired
-        record.status = OrderStatus.CANCELLED
+        # Not filled within the timeout. Reconcile against the broker before
+        # considering a retry (R2-B3a).
+        #
+        # The pre-B3a code cancelled, swallowed any exception, asserted
+        # CANCELLED locally, and retried the ORIGINAL quantity -- which
+        # double-filled on a partial fill, on a late fill, and whenever the
+        # cancel raised. Reconciliation is now the only source of truth for
+        # both "can this order still fill?" and "how much is still owed?".
+        plan = self._reconcile_for_retry(alpaca_id, record, shares)
+        self._order_log[trade_id] = record
+
+        if plan.already_filled:
+            # Includes the late-fill race: the order filled after the last
+            # poll, so no retry is owed and the real fill is recorded.
+            return self._finalize_fill(
+                record, alpaca_id, success=True,
+                message=f"limit order filled ({plan.reason})")
+
+        if not plan.allowed:
+            # Reconciliation refused. It has already logged CRITICAL and, for
+            # the states where exposure may differ from intent, alerted.
+            if plan.filled_qty > 0.0:
+                self._log_execution_incident(
+                    signal.symbol,
+                    f"partial fill of {plan.filled_qty} of {plan.order_qty} "
+                    f"left unfinished: no safe retry was possible "
+                    f"({plan.reason})",
+                    alert=True)
+            return FillResult(
+                trade_id=trade_id,
+                order_record=record,
+                success=False,
+                message=(f"limit order not filled within timeout; no retry "
+                         f"submitted ({plan.reason})"),
+            )
+
+        retry_qty = plan.qty
+
+        # SELL retries are bounded by the current long position so a
+        # reduction can never cross through zero into a short.
+        if alpaca_side == alpaca_OrderSide.SELL:
+            clamped = self._clamp_sell_retry_qty(signal.symbol, retry_qty)
+            if clamped is None or clamped <= 0.0:
+                return FillResult(
+                    trade_id=trade_id,
+                    order_record=record,
+                    success=False,
+                    message=("limit order not filled within timeout; SELL "
+                             "retry refused (position not safely "
+                             "established)"),
+                )
+            retry_qty = clamped
 
         if self._retry_as_market:
-            return self._submit_market_retry(signal, record, shares, alpaca_side, trade_id)
+            # Still an UNPRICED market order. R2-B3a fixed quantity and
+            # order-state correctness only; bounding the BUY retry price
+            # against a freshly validated quote is R2-B3b and is NOT done
+            # here. A BUY retry therefore remains exposed to unbounded
+            # slippage -- see the class docstring.
+            return self._submit_market_retry(
+                signal, record, retry_qty, alpaca_side, trade_id)
 
-        self._order_log[trade_id] = record
+        if plan.filled_qty > 0.0:
+            logger.warning(
+                "%s: limit order partially filled %s of %s and market retry "
+                "is disabled by config; remainder %s abandoned.",
+                signal.symbol, plan.filled_qty, plan.order_qty, retry_qty,
+            )
         return FillResult(
             trade_id=trade_id,
             order_record=record,
@@ -1077,13 +1508,22 @@ class OrderExecutor:
         alpaca_id: str,
         success: bool,
         message: str,
+        prior_filled: float = 0.0,
     ) -> FillResult:
         """
         Fetch the final fill details from the broker and update the record.
+
+        `prior_filled` (R2-B3a) carries a partial fill from an EARLIER order
+        on the same logical trade. One OrderRecord deliberately represents
+        both the initial order and its retry -- they share a trade_id "so the
+        caller sees a single logical trade" -- so without this the retry's
+        own filled_qty would OVERWRITE the original's partial and the record
+        would under-report total exposure: 4 filled on the limit plus 6 on
+        the retry would be logged as 6.
         """
         try:
             order = self._client._trading.get_order_by_id(alpaca_id)
-            record.filled_qty = float(order.filled_qty or 0)
+            record.filled_qty = float(order.filled_qty or 0) + prior_filled
             record.filled_avg_price = float(order.filled_avg_price or 0)
             record.filled_at = datetime.utcnow()
         except Exception:
@@ -1131,6 +1571,25 @@ class OrderExecutor:
         """
         self._refuse_if_dry_run("_submit_market_retry", signal.symbol)
 
+        # ONE-RETRY CAP (R2-B3a). Structurally there is one call site --
+        # submit_order's timeout path -- and nothing here recurses, so a
+        # logical trade can produce at most two broker submissions. This
+        # guard makes the invariant explicit rather than emergent: once a
+        # record has been converted to a market retry, it can never be
+        # retried again.
+        if original_record.order_type == "market":
+            self._log_execution_incident(
+                signal.symbol,
+                f"a second retry was attempted for trade {trade_id}; refused "
+                f"— one initial order plus at most one retry",
+                alert=True)
+            return FillResult(
+                trade_id=trade_id,
+                order_record=original_record,
+                success=False,
+                message="retry refused: one retry per trade already used",
+            )
+
         # Freshness backstop (R2-A3), re-evaluated AT RETRY TIME. This is the
         # load-bearing case: submit_order polled for up to
         # order_timeout_seconds before delegating here, so a decision that
@@ -1143,6 +1602,11 @@ class OrderExecutor:
                 getattr(signal, "market_data_asof", None),
                 getattr(signal, "regime_asof", None),
             )
+
+        # Whatever the ORIGINAL order already filled. Carried into the
+        # retry's finalization so the record reports total exposure for this
+        # logical trade rather than only the retry's share.
+        prior_filled = float(getattr(original_record, "filled_qty", 0.0) or 0.0)
 
         order_req = MarketOrderRequest(
             symbol=signal.symbol,
@@ -1184,6 +1648,7 @@ class OrderExecutor:
             return self._finalize_fill(
                 original_record, market_alpaca_id, success=True,
                 message="filled via market retry",
+                prior_filled=prior_filled,
             )
 
         original_record.status = final_status

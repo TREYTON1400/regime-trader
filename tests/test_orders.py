@@ -404,10 +404,21 @@ class TestSubmitOrder:
         submitted_order.qty = "25"; submitted_order.filled_qty = "0"; submitted_order.filled_avg_price = "0"
         s = MagicMock(); s.value = "pending_new"; submitted_order.status = s
         mock_client._trading.submit_order.return_value = submitted_order
-        # Always return pending
+        # R2-B3a reads qty/filled_qty during reconciliation, so the mock has
+        # to describe a real order. An unset MagicMock attribute is
+        # float()-able and reads as 1.0, which would silently look like a
+        # complete fill.
         pending = MagicMock()
         ps = MagicMock(); ps.value = "pending_new"; pending.status = ps
-        mock_client._trading.get_order_by_id.return_value = pending
+        pending.qty = "25"; pending.filled_qty = "0"
+        # ...and after the cancel request the broker confirms it is dead, so
+        # this exercises the ordinary confirmed-cancel retry path.
+        cancelled = MagicMock()
+        cs = MagicMock(); cs.value = "canceled"; cancelled.status = cs
+        cancelled.qty = "25"; cancelled.filled_qty = "0"
+        cancelled.filled_avg_price = "0"
+        mock_client._trading.get_order_by_id.side_effect = (
+            [pending, cancelled] + [cancelled] * 20)
         # Make timeout instant by patching sleep and poll
         executor._timeout = 0   # instant timeout
         # market retry also returns filled
@@ -429,9 +440,17 @@ class TestSubmitOrder:
         submitted.id = "id-1"; submitted.qty = "25"; submitted.filled_qty = "0"; submitted.filled_avg_price = "0"
         s = MagicMock(); s.value = "pending_new"; submitted.status = s
         mock_client._trading.submit_order.return_value = submitted
+        # Open at timeout, then CONFIRMED cancelled by the re-read, so the
+        # refusal here comes from retry_as_market=False and not from an
+        # unconfirmed cancellation (R2-B3a reads these fields now).
         pending = MagicMock()
         ps = MagicMock(); ps.value = "pending_new"; pending.status = ps
-        mock_client._trading.get_order_by_id.return_value = pending
+        pending.qty = "25"; pending.filled_qty = "0"
+        cancelled = MagicMock()
+        cs = MagicMock(); cs.value = "canceled"; cancelled.status = cs
+        cancelled.qty = "25"; cancelled.filled_qty = "0"
+        mock_client._trading.get_order_by_id.side_effect = (
+            [pending, cancelled] + [cancelled] * 20)
         result = executor.submit_order(sig, dec)
         assert result.success is False
         # market order NOT submitted a second time

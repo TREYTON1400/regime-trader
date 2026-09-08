@@ -27,7 +27,9 @@ from core.orchestrator import Orchestrator
 # from the source so the list cannot silently fall behind the code again.
 MUTATING_METHODS = [
     "submit_order", "submit_bracket_order", "submit_market_order",
-    "submit_limit_order", "_submit_market_retry", "modify_stop",
+    "submit_limit_order", "_submit_market_retry",
+    # R2-B3a: post-timeout reconciliation requests a cancellation.
+    "_reconcile_for_retry", "modify_stop",
     "cancel_order", "cancel_all_orders", "cancel_all", "cancel_order_by_id",
     "close_position", "close_all_positions", "execute_rebalance",
 ]

@@ -57,6 +57,9 @@ MUTATION_BOUNDARIES = (
     "submit_market_order",
     "submit_limit_order",
     "_submit_market_retry",
+    # R2-B3a: requests a cancellation during post-timeout reconciliation, so
+    # it is a mutation boundary and carries the gate.
+    "_reconcile_for_retry",
     "modify_stop",
     "cancel_order",
     "cancel_order_by_id",
@@ -227,6 +230,8 @@ def _invoke(executor, name):
     if name == "_submit_market_retry":
         from alpaca.trading.enums import OrderSide as _AlpacaSide
         return fn(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+    if name == "_reconcile_for_retry":
+        return fn("order-id-1", _record(), 10.0)
     if name == "submit_market_order":
         return fn("SPY", 10.0, OrderSide.BUY)
     if name == "submit_limit_order":
@@ -842,7 +847,7 @@ class TestSurfaceIsComplete:
     def test_detector_is_not_vacuous(self):
         """A positive control: the detector must actually find boundaries."""
         derived = self._boundaries_from_source()
-        assert len(derived) == 12, f"detector found {len(derived)} boundaries"
+        assert len(derived) == 13, f"detector found {len(derived)} boundaries"
         assert "_submit_market_retry" in derived, (
             "detector missed the private retry path — the exact gap a "
             "name-based rule would leave"

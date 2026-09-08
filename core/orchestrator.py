@@ -343,6 +343,11 @@ class Orchestrator:
             logger=self._trade_logger,
         )
 
+        # Constructed BEFORE the executor so it can be injected there.
+        # AlertManager takes only config and has no dependency on any
+        # subsystem, so the earlier position is free.
+        self.alert_manager = AlertManager(self.config)
+
         self.order_executor = OrderExecutor(
             self.client,
             self.risk_manager,
@@ -352,9 +357,13 @@ class Orchestrator:
             # call site below remain the primary mechanism; this makes the
             # executor itself refuse a mutation if one of them is ever missed.
             dry_run=self._dry_run,
+            # Execution-state incidents only (R2-B3a): an unconfirmed
+            # cancellation, an impossible broker quantity, or an abandoned
+            # partial-fill remainder, where the broker position may no longer
+            # match intent. Not used for ordinary rejections.
+            alert_manager=self.alert_manager,
         )
 
-        self.alert_manager = AlertManager(self.config)
         self.dashboard = TerminalDashboard(self.config)
 
         # 5. Load or train HMM

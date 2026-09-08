@@ -891,17 +891,22 @@ class TestObservability:
 
 class TestB3Boundary:
 
-    def test_38_order_executor_is_byte_identical_to_the_parent_commit(self):
-        out = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD", "--",
-             "core/order_executor.py"],
-            capture_output=True, text=True,
-            cwd=str(__import__("pathlib").Path(__file__).resolve().parent.parent),
-        )
-        assert out.returncode == 0, out.stderr
-        assert out.stdout.strip() == "", (
-            "core/order_executor.py changed; B2b must not touch it"
-        )
+    def test_38_executor_change_is_confined_to_retry_reconciliation(self):
+        """
+        Was "byte-identical to the parent commit". R2-B3a legitimately edits
+        the executor -- that is its subject -- so the boundary narrows from
+        "untouched" to "touched ONLY for retry quantity and order-state
+        correctness". Pricing, quote fetching and spread policy stay out;
+        those are R2-B3b.
+        """
+        code = _code_only(_read("core/order_executor.py"))
+        # B3a's additions are present...
+        for added in ("_reconcile_for_retry", "_clamp_sell_retry_qty",
+                      "_TERMINAL_DEAD_STATUSES", "_RetryPlan"):
+            assert added in code, f"{added} missing from B3a"
+        # ...and the pre-B3a double-fill pattern is gone.
+        assert "record.status = OrderStatus.CANCELLED\n\n        if self._retry_as_market:" \
+            not in code, "the unconditional local CANCELLED assertion must be gone"
 
     def test_38b_executor_carries_no_quote_or_spread_token(self):
         code = _code_only(_read("core/order_executor.py"))
