@@ -596,22 +596,29 @@ class TestCryptoAge:
         ).age.total_seconds() == pytest.approx(age)
 
     def test_36_exactly_at_bound_accepted(self):
-        v = assert_quote_usable(_q(symbol="BTC/USD", age_seconds=60.0),
+        v = assert_quote_usable(_q(symbol="BTC/USD", age_seconds=300.0),
                                 now=NOW, is_crypto=True)
-        assert v.age == timedelta(seconds=60)
-        assert v.max_age == timedelta(seconds=60)
+        assert v.age == timedelta(seconds=300)
+        assert v.max_age == timedelta(seconds=300)
 
     def test_37_one_microsecond_past_bound_rejected(self):
         with pytest.raises(StaleQuoteError):
             assert_quote_usable(
                 _q(symbol="BTC/USD",
-                   asof=pd.Timestamp(NOW) - pd.Timedelta(seconds=60,
+                   asof=pd.Timestamp(NOW) - pd.Timedelta(seconds=300,
                                                          microseconds=1)),
                 now=NOW, is_crypto=True)
 
-    def test_38_five_minutes_rejected(self):
+    @pytest.mark.parametrize("age", [301, 600, 3600])
+    def test_38_beyond_the_outage_backstop_rejected(self, age):
+        """
+        R2-B1.1 raised this bound 60 -> 300, so the old assertion (300s
+        rejected) is now false BY DESIGN -- 300s is exactly at the bound and
+        test 36 accepts it. What must remain true is that the backstop is
+        still a backstop: an age no working feed produces is still refused.
+        """
         with pytest.raises(StaleQuoteError):
-            assert_quote_usable(_q(symbol="BTC/USD", age_seconds=300),
+            assert_quote_usable(_q(symbol="BTC/USD", age_seconds=age),
                                 now=NOW, is_crypto=True)
 
     def test_39_no_26_hour_bar_rule(self):
@@ -626,8 +633,192 @@ class TestCryptoAge:
 
     def test_39b_bar_and_quote_bounds_are_unrelated(self):
         assert CRYPTO_BAR_MAX_AGE_HOURS == 26
-        assert CRYPTO_QUOTE_MAX_AGE_SECONDS == 60.0
+        assert CRYPTO_QUOTE_MAX_AGE_SECONDS == 300.0
         assert CRYPTO_QUOTE_MAX_AGE_SECONDS < CRYPTO_BAR_MAX_AGE_HOURS * 3600
+
+
+# ===========================================================================
+# 39c-39j  R2-B1.1 CRYPTO FRESHNESS SEMANTIC CORRECTION
+#
+# The 60s crypto bound was justified by a premise that live observation on
+# 2026-09-08 falsified: that 60s "matches the one-minute crypto bar cadence,
+# so the quote is never older than the bar that triggered the cycle." Worst
+# LEGITIMATE observed ages were BTC ~45s, ETH ~105s, SOL ~169s, and 60s
+# falsely refused 12/45 ETH and 16/45 SOL samples on data with no outage, no
+# fetch failure, no backwards timestamp, no crossed book and no malformed
+# quote anywhere in 180 samples.
+#
+# These tests pin the corrected bound AND the corrected MEANING, because the
+# number alone is not the fix: a future reader who restores the "not older
+# than the decision bar" reading would be entitled to tighten it straight
+# back to 60.
+# ===========================================================================
+
+class TestCryptoOutageBackstopCalibration:
+
+    @pytest.mark.parametrize("age,pair", [
+        (45.0, "BTC/USD"),    # worst BTC observation
+        (105.0, "ETH/USD"),   # worst ETH observation
+        (169.0, "SOL/USD"),   # worst SOL observation -- the binding case
+    ])
+    def test_39c_measured_worst_legitimate_ages_now_pass(self, age, pair):
+        """
+        Every worst-case age actually observed on a HEALTHY feed must pass.
+        169s is the binding one: a real SOL book stayed byte-identical for
+        ~100s and the widest gap between two distinct quotes was ~170s.
+        """
+        v = assert_quote_usable(
+            _q(symbol=pair, bid=100.0, ask=100.1, age_seconds=age),
+            now=NOW, is_crypto=True)
+        assert v.age == timedelta(seconds=age)
+        assert v.max_age == timedelta(seconds=300)
+
+    def test_39d_a_169_second_quote_would_have_been_refused_at_60(self):
+        """
+        Reachability control for 39c: proves the SOL case was genuinely
+        refused before, so 39c is not passing vacuously.
+        """
+        quiet = _q(symbol="SOL/USD", bid=103.400, ask=103.477,
+                   age_seconds=169.0)
+        with pytest.raises(StaleQuoteError):
+            assert_quote_usable(quiet, now=NOW, is_crypto=True,
+                                crypto_max_age_seconds=60.0)
+        assert assert_quote_usable(quiet, now=NOW, is_crypto=True).age \
+            == timedelta(seconds=169)
+
+    @pytest.mark.parametrize("age", [300.001, 301, 900, 7200])
+    def test_39e_past_the_backstop_still_refuses(self, age):
+        """Raising the bound must not have disabled it."""
+        with pytest.raises(StaleQuoteError, match="STALE QUOTE"):
+            assert_quote_usable(_q(symbol="SOL/USD", age_seconds=age),
+                                now=NOW, is_crypto=True)
+
+    def test_39f_equity_bound_untouched_at_15(self):
+        """B1.1 corrected crypto ONLY. Equity is a different claim measured
+        at max ~0.68s, so its 15s bound is unchanged in both directions."""
+        assert EQUITY_QUOTE_MAX_AGE_SECONDS == 15.0
+        assert assert_quote_usable(_q(age_seconds=15.0), now=NOW,
+                                   is_crypto=False).max_age \
+            == timedelta(seconds=15)
+        with pytest.raises(StaleQuoteError):
+            assert_quote_usable(_q(age_seconds=15.001), now=NOW,
+                                is_crypto=False)
+        # The crypto correction must not have leaked across the branch: an
+        # age comfortably fine for crypto is still stale as equity.
+        with pytest.raises(StaleQuoteError):
+            assert_quote_usable(_q(age_seconds=169.0), now=NOW,
+                                is_crypto=False)
+
+    def test_39g_config_and_module_default_parity(self):
+        """
+        The two must move together. A config saying 300 while the module
+        default says 60 would mean any caller that omits the config silently
+        enforces the falsified bound.
+        """
+        cfg = yaml.safe_load(_read("config/settings.yaml"))
+        assert cfg["risk"]["crypto_quote_max_age_seconds"] == 300
+        assert cfg["risk"]["equity_quote_max_age_seconds"] == 15
+        assert CRYPTO_QUOTE_MAX_AGE_SECONDS == 300.0
+        assert EQUITY_QUOTE_MAX_AGE_SECONDS == 15.0
+        assert quote_age_bounds_from_config(cfg) \
+            == quote_age_bounds_from_config({}) \
+            == (15.0, 300.0)
+        # 300 is still a positive finite number of seconds, so it satisfies
+        # the same contract the validator enforces on any supplied bound.
+        assert validate_quote_max_age_seconds(
+            cfg["risk"]["crypto_quote_max_age_seconds"], key="k") == 300.0
+
+    def test_39h_the_two_bounds_carry_different_documented_claims(self):
+        """
+        The number is not the whole correction. Equity age is an
+        EXECUTION-RECENCY bound; crypto age is only a COARSE OUTAGE /
+        GROSS-STALENESS BACKSTOP. Pinning the prose is what stops the
+        falsified "never older than the decision bar" premise -- and the 60s
+        that followed from it -- being reinstated.
+        """
+        import core.data_freshness as df
+
+        doc = df.__doc__
+        low = doc.lower()
+        assert "execution-recency" in low
+        assert "backstop" in low
+        assert "quiescence" in low
+        # The central limitation must be stated, not merely implied.
+        assert "cannot distinguish a quiet crypto book from a dead feed" in low
+        # ...and the corroborating-signal requirement that follows from it.
+        assert "corroborating signal" in low
+
+        src = _read("core/data_freshness.py")
+        head = src.split("CRYPTO_QUOTE_MAX_AGE_SECONDS = ")[0]
+        assert "NOT an execution-recency bound" in head, (
+            "the crypto constant must disclaim recency at its definition"
+        )
+
+        # The old premise DOES still appear in the module -- quoted, in order
+        # to record that it was refuted. A naive absence assertion would
+        # therefore fail for the wrong reason (the same trap the source
+        # helpers at the top of this file exist to avoid). So assert the
+        # refutation instead: wherever the premise is stated, it must be
+        # marked as false rather than left standing.
+        premise = "one-minute crypto bar cadence"
+        if premise in src:
+            assert "falsified" in head.lower(), (
+                "the bar-cadence premise may be quoted only as something the "
+                "measurement disproved"
+            )
+        assert "never older than the bar that triggered the cycle" not in \
+            src.split(premise)[0], (
+                "the premise must not be restated as current justification "
+                "before the passage that refutes it"
+            )
+
+    def test_39i_provisional_status_is_documented_not_quietly_settled(self):
+        """300 is an outage bound sized off a SHORT sample. Overnight and
+        weekend quiescence were not measured, so nothing may present it as
+        final."""
+        src = _read("core/data_freshness.py")
+        block = src.split("CRYPTO_QUOTE_MAX_AGE_SECONDS = ")[0][-3000:]
+        assert "PROVISIONAL" in block
+        low = block.lower()
+        assert "169" in block, "the binding observation must be recorded"
+        assert "overnight" in low and "weekend" in low, (
+            "the unmeasured window must be named, not left to inference"
+        )
+
+        raw = _read("config/settings.yaml")
+        cblock = raw.split("crypto_quote_max_age_seconds")[0][-3000:]
+        assert "PROVISIONAL" in cblock
+        assert "not empirically calibrated" in cblock.lower()
+
+    def test_39j_structural_validation_was_not_weakened(self):
+        """
+        A raised age bound must buy nothing structurally. Every step 1-12
+        refusal still fires for crypto at an age the new bound accepts, and
+        the pinned order (structure before age) is unchanged.
+        """
+        for kwargs in ({"bid": 0.0}, {"ask": 0.0}, {"ask": -1.0},
+                       {"bid": float("nan")}, {"ask": float("inf")},
+                       {"bid": 101.0, "ask": 100.0},   # crossed
+                       {"asof": None}, {"asof": pd.NaT}, {"symbol": ""}):
+            base = {"symbol": "SOL/USD", "bid": 100.0, "ask": 100.1,
+                    "age_seconds": 169.0}
+            base.update(kwargs)
+            with pytest.raises(InvalidQuoteError):
+                assert_quote_usable(_q(**base), now=NOW, is_crypto=True)
+
+        # Future skew is still refused, and still by the shared tolerance.
+        ahead = pd.Timestamp(NOW) + FUTURE_SKEW_TOLERANCE + pd.Timedelta(
+            seconds=1)
+        with pytest.raises(InvalidQuoteError):
+            assert_quote_usable(_q(symbol="SOL/USD", asof=ahead), now=NOW,
+                                is_crypto=True)
+
+        # Structure still precedes age: a quote that is BOTH crossed and
+        # past the new bound reports the structural failure, not staleness.
+        with pytest.raises(InvalidQuoteError, match="CROSSED"):
+            assert_quote_usable(
+                _q(symbol="SOL/USD", bid=101.0, ask=100.0, age_seconds=999),
+                now=NOW, is_crypto=True)
 
 
 # ===========================================================================
@@ -697,12 +888,15 @@ class TestConfig:
         assert cfg["risk"]["equity_quote_max_age_seconds"] == 15
         assert EQUITY_QUOTE_MAX_AGE_SECONDS == 15.0
 
-    def test_43_crypto_key_and_default_are_60(self, cfg):
-        assert cfg["risk"]["crypto_quote_max_age_seconds"] == 60
-        assert CRYPTO_QUOTE_MAX_AGE_SECONDS == 60.0
+    def test_43_crypto_key_and_default_are_300(self, cfg):
+        """R2-B1.1: 60 -> 300. Config and module default must move together
+        or `quote_age_bounds_from_config({})` silently disagrees with
+        settings.yaml."""
+        assert cfg["risk"]["crypto_quote_max_age_seconds"] == 300
+        assert CRYPTO_QUOTE_MAX_AGE_SECONDS == 300.0
 
     def test_43b_config_values_are_what_the_validator_accepts(self, cfg):
-        assert quote_age_bounds_from_config(cfg) == (15.0, 60.0)
+        assert quote_age_bounds_from_config(cfg) == (15.0, 300.0)
         assert quote_age_bounds_from_config({}) == (
             EQUITY_QUOTE_MAX_AGE_SECONDS, CRYPTO_QUOTE_MAX_AGE_SECONDS)
 
@@ -1185,7 +1379,7 @@ class TestPositiveControls:
         assert assert_quote_usable(_q(asof=inside), now=NOW,
                                    is_crypto=False).age < timedelta(0)
 
-    @pytest.mark.parametrize("is_crypto,bound", [(False, 15.0), (True, 60.0)])
+    @pytest.mark.parametrize("is_crypto,bound", [(False, 15.0), (True, 300.0)])
     def test_exactly_at_age_bound_accepted(self, is_crypto, bound):
         v = assert_quote_usable(
             _q(symbol="BTC/USD" if is_crypto else "SPY", age_seconds=bound),

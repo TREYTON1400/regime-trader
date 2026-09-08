@@ -522,3 +522,52 @@ All values below are defaults from `config/settings.yaml`. Override by editing t
 | `system.retrain_day` | `Monday` | Day of week to check for background retrain |
 | `system.bar_timeframe` | `1Day` | Decision-bar size for the live loop. Must be a supported value (`1Day` / `1Hour` / `1Min` and case aliases); anything else raises rather than falling back to daily |
 | `system.max_bars_without_data` | `3` | Consecutive equity market-data freshness failures before the feed is declared degraded (escalation threshold, **not** where blocking begins) |
+| `risk.equity_quote_max_age_seconds` | `15` | Max age of an equity execution quote. An **execution-recency** bound. Provisional; not yet read by any production caller (R2-B1 defines the policy, R2-B2 activates it) |
+| `risk.crypto_quote_max_age_seconds` | `300` | Max age of a crypto execution quote. Only a **coarse feed-outage / gross-staleness backstop**, *not* a recency guarantee. Provisional; not yet read by any production caller |
+
+### Execution-quote age: two bounds, two different claims
+
+Bar freshness (R2-A1) is session-aware; quote freshness is plain elapsed time, `now - quote_asof`.
+But the two quote bounds do not assert the same thing, and conflating them is what made the
+original crypto value wrong.
+
+- **Equity — an execution-recency bound.** An equity book updates continuously during regular
+  hours, so a quote that has stopped advancing has genuinely stopped tracking the market. Age is
+  a direct proxy for how current the price is.
+- **Crypto — a coarse outage / gross-staleness backstop.** The provider timestamps the last time
+  the *book changed*, so on a quiet pair `now - quote_asof` measures **quiescence, not failure**.
+  A two-minute-old timestamp on a quiet pair is ordinary and the quote is still the current
+  market. This bound says only "no plausible working feed is this far behind."
+
+**Quote age alone cannot distinguish a quiet crypto book from a dead feed.** Both present as an
+old timestamp on a structurally perfect quote. Separating them requires a corroborating signal
+(comparison against recent trade prints, or a feed sequence/heartbeat counter) that does not
+exist in this repository yet.
+
+#### Live calibration, 2026-09-08
+
+Read-only observation against the paper account, roughly 11:29–11:39 ET, 45 samples per symbol.
+Worst **legitimate** observed quote age:
+
+| Symbol | Max observed age | Distinct quotes / 45 samples | Refused at the former 60 s crypto bound |
+|---|---|---|---|
+| SPY (IEX) | ~0.68 s | 45 | — (equity bound is 15 s) |
+| BTC/USD | ~45 s | 35 | 0 |
+| ETH/USD | ~105 s | 8 | 12 |
+| SOL/USD | ~169 s | 7 | 16 |
+
+Across all 180 samples there was no outage, no fetch failure, no backwards timestamp, no crossed
+book and no malformed quote. One SOL book stayed byte-identical — both prices and both sizes —
+for ~100 consecutive seconds, and the widest gap between two distinct SOL quotes was ~170 s.
+
+This falsified the original justification for 60 s ("matches the one-minute crypto bar cadence,
+so the quote is never older than the bar that triggered the cycle") and showed that 60 s refused
+healthy data on the thinner pairs. **R2-B1.1 raised the crypto bound to 300 s** — ~1.8× headroom
+over the ~169 s worst case — and rewrote it as an outage backstop rather than a recency claim.
+The equity bound was left at 15 s, which carries ~22× headroom over its measured worst case.
+
+**Both values remain provisional.** The sample is short: a single ~10-minute midday window.
+**Overnight and weekend crypto quiescence were not measured** and may well exceed 300 s, so the
+crypto bound is expected to move again. Equity was sampled on SPY only, on single-venue IEX
+(this account has no SIP entitlement — an explicit recent-SIP request is refused outright), and
+not at the open or the close, where equity spreads and update cadence both degrade.

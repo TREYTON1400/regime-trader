@@ -72,29 +72,59 @@ risk:
   max_sector_exposure: 0.30        # Max fraction of equity in any single sector
   min_position_dollars: 100        # Minimum order value in USD
   max_spread_pct: 0.005            # Max bid-ask spread as fraction of mid-price
-  # Execution-quote age bounds (R2-B1). A quote is an INSTANT, not a period,
-  # so its age is plain elapsed seconds -- `now - quote_asof` -- with no
-  # trading-session logic at all. That is deliberate and is the difference
-  # from equity_bar_max_age_days above: R2-A1 correctly keeps Friday's daily
-  # BAR valid all weekend, but Friday's PRICE must not authorise a Monday
-  # order. Asset class selects only the maximum duration, never a different
-  # kind of rule, and neither value has anything to do with
-  # crypto_bar_max_age_hours.
+  # Execution-quote age bounds (R2-B1, crypto corrected in R2-B1.1). A quote
+  # is an INSTANT, not a period, so its age is plain elapsed seconds --
+  # `now - quote_asof` -- with no trading-session logic at all. That is
+  # deliberate and is the difference from equity_bar_max_age_days above:
+  # R2-A1 correctly keeps Friday's daily BAR valid all weekend, but Friday's
+  # PRICE must not authorise a Monday order. Asset class selects only the
+  # maximum duration, never a different kind of rule, and neither value has
+  # anything to do with crypto_bar_max_age_hours.
   #
-  # BOTH VALUES ARE PROVISIONAL and are NOT empirically calibrated yet. They
-  # are the Step 36 design's starting bounds; the observed age distribution
-  # of real SPY and BTC/USD quotes has not been measured (that is the later
-  # read-only venue verification) and these are expected to move once it is.
+  # THE TWO BOUNDS ARE THE SAME MECHANISM BUT NOT THE SAME CLAIM:
+  #
+  #   equity -> an EXECUTION-RECENCY bound. An equity book updates
+  #             continuously in regular hours, so age really does measure how
+  #             current the price is.
+  #   crypto -> only a COARSE OUTAGE / GROSS-STALENESS BACKSTOP. The provider
+  #             timestamps the last time the BOOK CHANGED, so on a quiet pair
+  #             `now - quote_asof` measures QUIESCENCE, not failure. It does
+  #             NOT prove the price reflects activity within the last decision
+  #             bar. Quote age alone cannot tell a quiet crypto book from a
+  #             dead feed; that needs a corroborating signal which does not
+  #             exist in this repository yet.
+  #
+  # LIVE CALIBRATION, 2026-09-08 (paper account, read-only, ~11:29-11:39 ET,
+  # 45 samples per symbol). Worst LEGITIMATE observed quote age:
+  #
+  #   SPY (IEX)  ~0.68s     BTC/USD  ~45s     ETH/USD  ~105s     SOL/USD  ~169s
+  #
+  # The former crypto bound of 60s produced FALSE REFUSALS on healthy data:
+  # 12/45 ETH and 16/45 SOL samples refused as stale, with one SOL book
+  # byte-identical for ~100s and a widest inter-update gap of ~170s. No
+  # outage, fetch failure, backwards timestamp, crossed book or malformed
+  # quote occurred in any of the 180 samples. 60 -> 300 corrects that.
+  #
+  # BOTH VALUES REMAIN PROVISIONAL and are still not empirically calibrated
+  # to a final value. The sample is SHORT -- one ~10-minute midday window --
+  # and overnight and weekend crypto quiescence was NOT measured and may well
+  # exceed 300s. Equity was measured on SPY only, on single-venue IEX (this
+  # account has no SIP entitlement), and not at the open or the close.
   #
   # Contract: a positive finite number of seconds. Fractional seconds are
   # allowed, since a bound is a duration. Nothing is clamped or coerced.
   #
   # Not read by anything yet -- R2-B1 adds the policy, R2-B2 activates it.
-  equity_quote_max_age_seconds: 15   # PROVISIONAL. Shorter than
+  equity_quote_max_age_seconds: 15   # PROVISIONAL, ~22x headroom over the
+                                     # 0.68s worst observed. Shorter than
                                      # order_timeout_seconds (30) on purpose,
                                      # so a market retry must re-fetch.
-  crypto_quote_max_age_seconds: 60   # PROVISIONAL. Longer: single `us` feed,
-                                     # thinner pairs, 1-minute bar cadence.
+                                     # UNCHANGED by R2-B1.1.
+  crypto_quote_max_age_seconds: 300  # PROVISIONAL outage backstop, NOT a
+                                     # recency claim. ~1.8x headroom over the
+                                     # ~169s worst observed (SOL). Thinner
+                                     # margin than a backstop deserves;
+                                     # awaiting longer measurement.
   duplicate_window_seconds: 60     # Seconds within which a repeat signal is a duplicate
   overnight_gap_multiplier: 3.0    # ATR multiples used for overnight gap sizing
   overnight_gap_portfolio_pct: 0.02  # Max portfolio fraction risked per overnight gap

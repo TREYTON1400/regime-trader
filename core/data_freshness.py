@@ -54,6 +54,31 @@ Friday's DAILY BAR valid all weekend, and if a quote inherited that rule
 Friday's PRICE would authorise a Monday order. Asset class selects only the
 maximum duration, never a different kind of rule.
 
+What the two quote bounds MEAN, however, is not the same thing, and R2-B1.1
+corrects the record on this after live measurement on 2026-09-08:
+
+  * The EQUITY bound is an EXECUTION-RECENCY bound. A consolidated or
+    single-venue equity book updates continuously during regular hours, so
+    a quote that has stopped advancing has genuinely stopped tracking the
+    market. Age is therefore a direct proxy for price recency, and 15s is a
+    real statement about how current the price is.
+  * The CRYPTO bound is only a COARSE OUTAGE / GROSS-STALENESS BACKSTOP. The
+    provider reports the last time the BOOK CHANGED, so on a quiet pair
+    `now - quote_asof` measures QUIESCENCE, not failure. A book that nobody
+    has moved for two minutes yields a two-minute-old timestamp while still
+    being the current market. The crypto bound therefore says only "no
+    plausible feed is this far behind"; it does NOT certify that the price
+    reflects activity within the last decision bar, and the earlier claim
+    that it did was false.
+
+The consequence is a limit on what this module can prove for crypto: QUOTE
+AGE ALONE CANNOT DISTINGUISH A QUIET CRYPTO BOOK FROM A DEAD FEED. Both
+present as an old timestamp on a structurally perfect quote. Separating them
+needs a corroborating signal that age arithmetic cannot supply -- comparing
+the quote against recent trade prints, or a book-sequence/heartbeat counter
+from the feed itself. No such signal exists in the repository yet, and adding
+one is deliberately outside B1.1.
+
 Also still out of scope here: spread width. A crossed or absurd quote is
 refused structurally, but "is this spread too expensive to cross?" is a
 policy question answered by RiskManager as a RiskDecision (R2-B2), which is
@@ -174,13 +199,26 @@ class StaleQuoteError(RuntimeError):
     """
 
 
-#: Maximum age of an EQUITY execution quote, in seconds.
+#: Maximum age of an EQUITY execution quote, in seconds. An EXECUTION-RECENCY
+#: bound (see the module docstring), unlike its crypto counterpart below.
 #:
-#: PROVISIONAL. Chosen in the Step 36 design as a starting bound, NOT
-#: empirically calibrated: the observed age distribution of real SPY quotes
-#: has not been measured yet (that is the later read-only venue
-#: verification). It is set here so the policy exists and is testable, and it
-#: is expected to move once real ages are known.
+#: STILL PROVISIONAL, but no longer uncalibrated. Live observation on
+#: 2026-09-08 (paper account, read-only, ~11:29-11:39 ET, 45 SPY samples)
+#: measured the age distribution this bound was waiting on:
+#:
+#:     SPY   p50 0.09s   p90 0.28s   max ~0.68s   (45/45 distinct quotes)
+#:
+#: 15s therefore carries roughly 22x headroom over the worst observed age and
+#: was UNCHANGED by R2-B1.1, which corrected only the crypto bound. Two
+#: caveats keep it provisional: the window was calm midday, so the open and
+#: the close (materially wider and slower) are unmeasured, and SPY was the
+#: only equity sampled out of the ten in `broker.symbols`.
+#:
+#: The sampled feed was single-venue IEX, not a consolidated book -- the
+#: account has no SIP entitlement (an explicit recent-SIP request is refused
+#: outright). That does not weaken the age finding, since IEX updates
+#: continuously during regular hours, but it does mean the distribution above
+#: is one venue's, not the consolidated one's.
 #:
 #: The reasoning behind 15s rather than a round minute: during regular hours
 #: the NBBO updates continuously, so a 15-second-old quote is already
@@ -191,19 +229,49 @@ class StaleQuoteError(RuntimeError):
 #: limit-order poll.
 EQUITY_QUOTE_MAX_AGE_SECONDS = 15.0
 
-#: Maximum age of a CRYPTO execution quote, in seconds.
+#: Coarse feed-outage / gross-staleness backstop for a CRYPTO execution
+#: quote, in seconds.
 #:
-#: PROVISIONAL, on the same footing as the equity bound above and awaiting
-#: the same measurement.
+#: NOT an execution-recency bound, and deliberately not named as if it were.
+#: It does NOT establish that the quote reflects price activity within the
+#: last decision bar. See the "What the two quote bounds MEAN" section of the
+#: module docstring: for crypto, `now - quote_asof` can be measuring BOOK
+#: QUIESCENCE rather than feed failure, and quote age alone cannot tell those
+#: two apart.
 #:
-#: Longer than equity because Alpaca serves crypto from a single `us` feed
-#: with no venue consolidation, and the thinner pairs in
-#: `broker.crypto_symbols` update less densely than SPY. 60s also matches the
-#: one-minute crypto bar cadence, so the quote is never older than the bar
-#: that triggered the cycle. It has nothing to do with
-#: CRYPTO_BAR_MAX_AGE_HOURS: 26 hours bounds a daily BAR, and a 26-hour-old
-#: quote is not a price, it is history.
-CRYPTO_QUOTE_MAX_AGE_SECONDS = 60.0
+#: WHY IT WAS 60 AND WHY THAT WAS WRONG. The original bound asserted that 60s
+#: "matches the one-minute crypto bar cadence, so the quote is never older
+#: than the bar that triggered the cycle." Live observation on 2026-09-08
+#: (paper account, read-only, ~11:29-11:39 ET, 45 samples per pair) falsified
+#: that premise outright. Worst LEGITIMATE observed ages:
+#:
+#:     BTC/USD    ~45s   (35 distinct quotes / 45 samples)
+#:     ETH/USD   ~105s   ( 8 distinct quotes / 45 samples)
+#:     SOL/USD   ~169s   ( 7 distinct quotes / 45 samples)
+#:
+#: At 60s that produced FALSE REFUSALS on healthy data: 12/45 ETH samples and
+#: 16/45 SOL samples were refused as stale. One SOL book stayed BYTE-IDENTICAL
+#: -- both prices and both sizes -- for ~100 consecutive seconds, and the
+#: widest observed gap between two distinct SOL quotes was ~170s. Across all
+#: 180 samples there was no outage, no fetch failure, no backwards timestamp,
+#: no crossed book and no malformed quote. Nothing was broken; the pairs were
+#: simply quiet, and a bound calibrated to bar cadence cannot tell quiet from
+#: broken.
+#:
+#: WHY 300. It is an outage bound sized off the measured worst case, not a
+#: recency claim: ~1.8x headroom over the ~169s SOL observation, which keeps
+#: ordinary quiescence out of the refusal path while still refusing an age no
+#: plausible working feed produces.
+#:
+#: 300 IS PROVISIONAL and is NOT the empirically established final value. The
+#: sample behind it is SHORT -- a single ~10-minute midday window on one
+#: account. Overnight and weekend crypto quiescence was NOT measured and is
+#: plausibly longer, so this bound is expected to move again once a longer
+#: measurement exists. 1.8x is thinner headroom than a backstop deserves.
+#:
+#: Still has nothing to do with CRYPTO_BAR_MAX_AGE_HOURS: 26 hours bounds a
+#: daily BAR, and a 26-hour-old quote is not a price, it is history.
+CRYPTO_QUOTE_MAX_AGE_SECONDS = 300.0
 
 
 #: How far ahead of `now` a venue timestamp may sit before it is refused.
@@ -1076,6 +1144,16 @@ def assert_quote_usable(
     on Monday morning even though A1 still (correctly) accepts Friday's
     daily bar.
 
+    The two bounds are the same MECHANISM but not the same CLAIM, and a
+    caller acting on the verdict must not conflate them. Passing the equity
+    bound means the price is recent. Passing the crypto bound means only
+    that no gross staleness or feed outage was detected: a quiet crypto book
+    reports the instant it last CHANGED, so an old crypto `quote_asof` on a
+    structurally perfect quote is ordinary and expected. Quote age alone
+    cannot separate a quiet crypto book from a dead feed, and nothing below
+    attempts to -- that needs a corroborating signal this module does not
+    have. See the module docstring.
+
     Spread WIDTH is not examined. `max_spread_pct` is never read here.
 
     Args:
@@ -1090,8 +1168,9 @@ def assert_quote_usable(
                                  classification (`MarketData._is_crypto`).
         symbol:                  Optional override for diagnostics when the
                                  quote carries no symbol of its own.
-        equity_max_age_seconds:  Bound for equities.
-        crypto_max_age_seconds:  Bound for crypto.
+        equity_max_age_seconds:  Execution-recency bound for equities.
+        crypto_max_age_seconds:  Coarse outage / gross-staleness backstop
+                                 for crypto. NOT a recency guarantee.
         future_skew:             Repository-wide tolerance, shared with A1
                                  and A2. Not a second skew rule.
 
@@ -1164,6 +1243,14 @@ def assert_quote_usable(
         )
 
     # 13. age within the asset-class bound. Elapsed time only.
+    #
+    # Same arithmetic, two different claims. For equities this is a recency
+    # test. For crypto it is only an outage backstop: the provider timestamps
+    # the last BOOK CHANGE, so a quiet pair legitimately reports an old
+    # instant, and refusing on that alone would refuse healthy data (measured
+    # 2026-09-08: 12/45 ETH and 16/45 SOL samples falsely refused at the
+    # former 60s bound). Neither branch can distinguish quiescence from
+    # failure, and neither pretends to.
     if is_crypto:
         max_seconds = validate_quote_max_age_seconds(
             crypto_max_age_seconds, key="crypto_quote_max_age_seconds")
