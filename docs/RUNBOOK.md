@@ -574,11 +574,47 @@ weight, regime) even when no alert fires.
 
 ### What the gate does NOT guarantee
 
-**B2 guarantees quote and spread quality at RiskDecision time only. It says nothing about
-conditions at actual fill or retry time.**
+**B2 guarantees quote and spread quality at RiskDecision time only.** Execution-time protection is
+R2-B3 — see §14 below.
 
-Orders are still submitted as limit orders priced off `signal.entry_price` (the bar close, not the
-quote), poll for up to `order_timeout_seconds` (30 s), and then retry as an **unpriced market
-order**. The equity quote-age bound (15 s) is deliberately shorter than that timeout, so a quote
-validated at decision time can age out mid-flight. **Closing that gap — re-validating and bounding
-the retry — is R2-B3 and has not landed.**
+---
+
+## 14. Retry Behaviour (R2-B3)
+
+An initial limit order that does not fill within `order_timeout_seconds` (30 s) is **reconciled
+against the broker** before any retry, then retried at most **once**.
+
+### What you will see in the log
+
+| Log line | Meaning | Action |
+|---|---|---|
+| `Bounded BUY retry submitted: … limit=<ask>` | Normal. A fresh quote was validated and a bounded limit order went out at the validated ask | None |
+| `bounded BUY retry refused (quote_unavailable)` | No execution-time quote could be obtained | Check market-data connectivity. **The initial order was already cancelled; no exposure was added** |
+| `bounded BUY retry refused (quote_invalid)` | The retry quote was structurally impossible — zero/NaN price, crossed book, bad timestamp | Investigate the feed before resuming |
+| `bounded BUY retry refused (quote_stale)` | The retry quote was past its age bound (equity 15 s, crypto 300 s) | Feed is behind; check connectivity and clock skew |
+| `bounded BUY retry refused (spread_too_wide)` | The market was wider than the bound at retry time | Usually genuine. For equities remember the IEX caveat above |
+| `bounded BUY retry refused (spread_threshold_missing)` | No threshold applied — unconfigured crypto pair, or policy unavailable | Should be unreachable; add the missing `risk.crypto_max_spread_bps` entry |
+| `market retry refused: unpriced retries are SELL-only` | A BUY was routed to the unpriced path | **A code defect.** New exposure must never be unpriced — investigate |
+| `[EXECUTION INCIDENT] …` + `SYSTEM_ERROR` alert | Broker position may not match intent — unconfirmed cancellation, impossible quantities, or an abandoned partial remainder | **Compare the broker position against intent now** |
+
+### The rules
+
+- **BUY retries are always priced.** There is no market fallback: a BUY retry either goes out as a
+  limit order at a freshly validated ask, or it does not go out at all.
+- **SELL retries stay unpriced.** A reduction crosses at market, because failing to exit is worse
+  than accepting slippage. SELL fetches no quote and is subject to no spread gate — but its quantity
+  is clamped to the current long position so it can never sell through zero into a short.
+- **Retry price = the validated ask, exactly.** No rounding. Rounding to 2 decimals was measured to
+  push 34 of 165 crypto asks *below* the ask, which would make the limit unable to fill.
+- **A bounded retry is not a guaranteed fill.** It executes against the displayed size; a larger
+  remainder may rest and then time out. There is no second retry.
+- **At most one retry per trade**, so at most two broker submissions.
+- **The initial limit is still bar-derived**, not quote-derived. For several symbols it lands below
+  the live ask, so the retry path runs routinely rather than exceptionally.
+
+### Known gap: crypto minimum order size
+
+Alpaca enforces a per-pair minimum (BTC/USD ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD
+~9.594166e-03). A reconciled remainder can fall below one, and **this is not yet checked** — the
+broker will reject such a retry at submission. Quantity *correctness* is validated; quantity
+*admissibility* is not. If you see a broker rejection on a very small crypto remainder, this is why.

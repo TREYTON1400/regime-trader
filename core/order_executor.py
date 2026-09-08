@@ -25,11 +25,15 @@ from alpaca.trading.enums import OrderClass, TimeInForce
 
 from core.alpaca_client import AlpacaClient
 from core.data_freshness import (
+    InvalidQuoteError,
     StaleMarketDataError,
+    StaleQuoteError,
     StaleRegimeError,
     assert_market_data_asof_fresh,
+    assert_quote_usable,
     assert_regime_fresh,
 )
+from core.spread_policy import SpreadPolicyError
 
 
 logger = logging.getLogger(__name__)
@@ -212,7 +216,7 @@ class OrderExecutor:
     determines buy/sell order sizes, and submits them in a safe sequence
     (sells before buys to free up buying power).
 
-    RETRY SAFETY, and what is still open (R2-B3a):
+    RETRY SAFETY (R2-B3a + R2-B3b):
 
     After an initial limit order times out, `submit_order` reconciles against
     the broker before considering a retry. A retry may happen only when the
@@ -220,14 +224,29 @@ class OrderExecutor:
     positive, and (for SELL) it is clamped to the current long position. At
     most one retry per logical trade. See `_reconcile_for_retry`.
 
-    STILL OPEN -- OWNED BY R2-B3b: the BUY retry is still submitted as an
-    UNPRICED MarketOrderRequest. B3a fixed quantity and order-state
-    correctness; it deliberately did not touch pricing. So a BUY whose limit
-    times out can still cross the book at any price, and the decision-time
-    quote validated by R2-B2 has by then been superseded without a
-    replacement. B3b adds `_submit_bounded_retry`: one freshly fetched
-    execution-time quote, validated through R2-B1 and R2-B2, priced at the
-    validated ask. Until then this remains a known, documented exposure.
+    The retry is then dispatched by side, asymmetrically and on purpose:
+
+      * BUY / new exposure -> `_submit_bounded_retry`. One freshly fetched
+        execution-time quote, validated through R2-B1 (structure, freshness)
+        and R2-B2 (spread), priced as a LimitOrderRequest at the validated
+        ask VERBATIM. There is no market fallback: every failure refuses the
+        retry.
+      * SELL / reduction -> `_submit_market_retry`, still an unpriced market
+        order, because failing to exit is worse than slippage and the
+        strategy is long-only so a sell can never open a position. That
+        method now REFUSES a BUY side outright.
+
+    A bounded retry is not a guaranteed fill: a limit at the ask executes
+    against the displayed size, so a larger remainder may partly fill and
+    rest until this order times out -- and then stop, since a retry is never
+    retried.
+
+    STILL DEFERRED: crypto `min_order_size` is not validated. Alpaca reports
+    per-pair minimums (BTC/USD ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD
+    ~9.594166e-03) and a reconciled remainder can fall below one, which the
+    broker would reject at submission. Quantity ADMISSIBILITY is therefore
+    not fully validated here -- only quantity CORRECTNESS. See
+    `tests/test_retry_reconciliation.py::TestDeferredCryptoMinimumOrderSize`.
     """
 
     def __init__(
@@ -240,6 +259,7 @@ class OrderExecutor:
         dry_run: bool = False,
         now_fn: Optional[Callable[[], datetime]] = None,
         alert_manager=None,
+        quote_fetcher: Optional[Callable[[str], object]] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -280,6 +300,13 @@ class OrderExecutor:
         #: only when live exposure may differ from intent. None is safe --
         #: every use is guarded and the CRITICAL log is the durable record.
         self._alert_manager = alert_manager
+        #: Execution-time evidence source for the bounded BUY retry (R2-B3b).
+        #: Narrow contract -- symbol -> normalized Quote -- injected rather
+        #: than constructed: an executor that could build its own market-data
+        #: client would be an executor testable only with a network. Absent
+        #: fetcher FAILS CLOSED, refusing the BUY retry rather than falling
+        #: back to an unpriced market order.
+        self._quote_fetcher: Optional[Callable[[str], object]] = quote_fetcher
         self._now_fn: Callable[[], datetime] = (
             now_fn if now_fn is not None
             else (lambda: datetime.now(timezone.utc))
@@ -917,11 +944,16 @@ class OrderExecutor:
             retry_qty = clamped
 
         if self._retry_as_market:
-            # Still an UNPRICED market order. R2-B3a fixed quantity and
-            # order-state correctness only; bounding the BUY retry price
-            # against a freshly validated quote is R2-B3b and is NOT done
-            # here. A BUY retry therefore remains exposed to unbounded
-            # slippage -- see the class docstring.
+            # RETRY DISPATCH (R2-B3b). Explicit, and asymmetric on purpose.
+            #
+            # BUY / new exposure is NEVER submitted unpriced: it goes to
+            # _submit_bounded_retry, which fetches one fresh quote, validates
+            # it through R2-B1 and R2-B2, and prices a LimitOrderRequest at
+            # the validated ask. SELL keeps the unpriced market retry because
+            # it reduces exposure and failing to exit is worse than slippage.
+            if alpaca_side == alpaca_OrderSide.BUY:
+                return self._submit_bounded_retry(
+                    signal, record, retry_qty, trade_id)
             return self._submit_market_retry(
                 signal, record, retry_qty, alpaca_side, trade_id)
 
@@ -1556,6 +1588,256 @@ class OrderExecutor:
             message=message,
         )
 
+    def _submit_bounded_retry(
+        self,
+        signal,
+        original_record: OrderRecord,
+        shares: float,
+        trade_id: str,
+    ) -> FillResult:
+        """
+        Retry a timed-out BUY as a PRICE-BOUNDED limit order. BUY ONLY.
+
+        Closes the last unguarded path from decision to fill. Before R2-B3b a
+        BUY whose limit timed out was resubmitted as an unpriced
+        MarketOrderRequest: it crossed the book at whatever price it found,
+        and the decision-time quote R2-B2 had validated was by then
+        superseded with nothing in its place.
+
+        PINNED ORDER, and the order is a safety property:
+
+            1. dry-run refusal
+            2. one-retry cap
+            3. R2-A3 provenance, re-evaluated AT RETRY TIME
+            4. evidence source present?
+            5. fetch exactly ONE quote
+            6. R2-B1 structural + freshness validation
+            7. R2-B2 spread assessment, via RiskManager
+            8. derive the limit from that SAME verdict
+            9. submit ONE LimitOrderRequest
+           10. poll, then stop -- the retry is never retried
+
+        A3 runs BEFORE the fetch because a decision that has aged out must
+        not authorise new exposure regardless of how good the current quote
+        looks; spending a market-data call on it would be wasted work.
+
+        THE PRICE IS THE VALIDATED ASK, VERBATIM. No rounding, no tick
+        table, no asset-metadata lookup, no slippage buffer. The ask is the
+        venue's own published offer and has already passed structural,
+        freshness and spread validation. Crypto asset metadata reports a
+        1e-09 price increment, so a 3-decimal crypto ask is six orders of
+        magnitude inside a valid increment; observed equity quotes never
+        exceed 2 decimals. Re-quantizing a price the venue already published
+        cannot make it more valid -- and `round(ask, 2)` was MEASURED to move
+        34 of 165 observed crypto asks BELOW the ask (worst case SOL
+        103.534 -> 103.53, 0.39 bps short), which would leave the limit
+        unable to execute against the very offer that was validated.
+
+        WHY NO SLIPPAGE CONFIG. The quote passed the B2 spread gate, so
+        buying at the ask is bounded relative to mid by half the accepted
+        full spread -- at most 50 bps equity, 7.5 bps BTC/ETH, 12.5 bps SOL.
+        The spread policy already is the slippage bound.
+
+        WHAT THIS DOES NOT GUARANTEE. A limit at the ask is executable
+        against the DISPLAYED size. If `shares` exceeds it, part may fill and
+        the remainder rests until this order times out -- and then stops,
+        because a retry is never retried. That is acceptable and safe: an
+        unfilled remainder costs a fill, whereas an unpriced order costs an
+        unbounded price.
+
+        Every failure refuses the retry outright. There is no fallback to a
+        market order, to `signal.entry_price`, to the original limit, or to a
+        rounded ask.
+        """
+        self._refuse_if_dry_run("_submit_bounded_retry", signal.symbol)
+
+        # ONE-RETRY CAP (R2-B3a), same guard as the market path.
+        if original_record.order_type in ("market", "limit_retry"):
+            self._log_execution_incident(
+                signal.symbol,
+                f"a second retry was attempted for trade {trade_id}; refused "
+                f"— one initial order plus at most one retry",
+                alert=True)
+            return FillResult(
+                trade_id=trade_id, order_record=original_record,
+                success=False,
+                message="retry refused: one retry per trade already used")
+
+        # R2-A3 provenance, re-evaluated NOW rather than at signal-build
+        # time. submit_order polled for up to order_timeout_seconds, so a
+        # decision that was fresh at first submission can have aged out.
+        # Raises; the caller's contract is unchanged from the market path.
+        self._refuse_if_stale_for_new_exposure(
+            "_submit_bounded_retry", signal.symbol,
+            getattr(signal, "market_data_asof", None),
+            getattr(signal, "regime_asof", None),
+        )
+
+        def _refuse(detail: str, reason: str) -> FillResult:
+            self._log_execution_incident(signal.symbol, detail, alert=True)
+            original_record.error = f"bounded retry refused: {reason}"
+            return FillResult(
+                trade_id=trade_id, order_record=original_record,
+                success=False,
+                message=f"bounded BUY retry refused ({reason})")
+
+        # 4. Evidence source. Absent fetcher fails CLOSED -- it must never
+        #    silently fall back to an unpriced order.
+        if self._quote_fetcher is None:
+            return _refuse(
+                "no quote source is wired into OrderExecutor, so no bounded "
+                "BUY retry price could be established",
+                "quote_unavailable")
+
+        # Gate thresholds come from the RiskManager that already resolved
+        # and validated them. Two copies of a safety bound is how they drift.
+        risk_manager = self._risk_manager
+        equity_max_age = crypto_max_age = None
+        if risk_manager is not None and hasattr(risk_manager,
+                                                "quote_age_bounds"):
+            try:
+                equity_max_age, crypto_max_age = \
+                    risk_manager.quote_age_bounds()
+            except Exception as exc:
+                logger.warning("quote_age_bounds() failed: %s", exc)
+        if equity_max_age is None or crypto_max_age is None:
+            return _refuse(
+                "execution-quote age bounds are unavailable from the risk "
+                "manager, so a retry quote cannot be judged",
+                "spread_threshold_missing")
+        if not hasattr(risk_manager, "check_spread"):
+            return _refuse(
+                "no spread policy is reachable, so a retry quote cannot be "
+                "judged", "spread_threshold_missing")
+
+        # Asset class from the repository's one classifier.
+        from core.market_data import MarketData
+        is_crypto = MarketData._is_crypto(signal.symbol)
+
+        # 5. Fetch exactly ONE quote.
+        try:
+            quote = self._quote_fetcher(signal.symbol)
+        except Exception as exc:
+            return _refuse(
+                f"execution-time quote fetch failed: "
+                f"{type(exc).__name__}: {exc}", "quote_unavailable")
+        if quote is None:
+            return _refuse("no execution-time quote available",
+                           "quote_unavailable")
+
+        # 6. R2-B1 structural + freshness validation on that one quote.
+        try:
+            verdict = assert_quote_usable(
+                quote,
+                now=self._now_fn(),
+                is_crypto=is_crypto,
+                symbol=signal.symbol,
+                equity_max_age_seconds=equity_max_age,
+                crypto_max_age_seconds=crypto_max_age,
+            )
+        except StaleQuoteError as exc:
+            return _refuse(f"execution-time quote is stale: {exc}",
+                           "quote_stale")
+        except InvalidQuoteError as exc:
+            return _refuse(f"execution-time quote is invalid: {exc}",
+                           "quote_invalid")
+        except Exception as exc:
+            return _refuse(
+                f"execution-time quote could not be judged: "
+                f"{type(exc).__name__}: {exc}", "quote_invalid")
+
+        # 7. R2-B2 spread policy against that SAME verdict. RiskManager
+        #    remains the single spread-policy authority.
+        try:
+            assessment = risk_manager.check_spread(verdict)
+        except SpreadPolicyError as exc:
+            return _refuse(f"no spread threshold applies: {exc}",
+                           "spread_threshold_missing")
+        except Exception as exc:
+            return _refuse(
+                f"spread policy could not be evaluated: "
+                f"{type(exc).__name__}: {exc}", "spread_threshold_missing")
+        if not assessment.acceptable:
+            return _refuse(
+                f"execution-time spread {assessment.spread_bps:.2f} bps "
+                f"exceeds the {assessment.max_bps:g} bps bound for "
+                f"{'crypto' if is_crypto else 'equity'}",
+                "spread_too_wide")
+
+        # 8. The price: the validated ask, verbatim.
+        limit_price = verdict.ask
+
+        # Defence in depth. Guaranteed by QuoteVerdict (steps 5-9 of
+        # assert_quote_usable prove both prices finite and strictly
+        # positive), pinned here so a future change to either side cannot
+        # let an unusable price reach the broker.
+        if (not isinstance(limit_price, (int, float))
+                or isinstance(limit_price, bool)
+                or not math.isfinite(limit_price)
+                or limit_price <= 0.0):
+            return _refuse(
+                f"derived retry limit {limit_price!r} is not a positive "
+                f"finite number", "quote_invalid")
+
+        prior_filled = float(getattr(original_record, "filled_qty", 0.0) or 0.0)
+
+        order_req = LimitOrderRequest(
+            symbol=signal.symbol,
+            qty=shares,
+            side=alpaca_OrderSide.BUY,
+            time_in_force=TimeInForce.DAY,
+            limit_price=limit_price,
+        )
+
+        try:
+            order = self._client._with_retry(
+                self._client._trading.submit_order,
+                order_data=order_req,
+            )
+        except Exception as exc:
+            original_record.status = OrderStatus.FAILED
+            original_record.error = f"bounded retry failed: {exc}"
+            self._order_log[trade_id] = original_record
+            if self._logger:
+                try:
+                    self._logger.log_error(
+                        f"bounded retry failed for {signal.symbol}: {exc}")
+                except Exception:
+                    pass
+            return FillResult(
+                trade_id=trade_id, order_record=original_record,
+                success=False, message=str(exc))
+
+        retry_id = str(order.id)
+        original_record.alpaca_order_id = retry_id
+        #: Distinct from "limit" so the one-retry cap can tell an initial
+        #: limit order from a bounded retry, and from "market" so the order
+        #: log records which retry path was taken.
+        original_record.order_type = "limit_retry"
+        original_record.limit_price = limit_price
+        original_record.status = OrderStatus.SUBMITTED
+        self._order_log[trade_id] = original_record
+
+        logger.info(
+            "Bounded BUY retry submitted: %s qty=%s limit=%s "
+            "(validated ask; quote_asof=%s, spread=%.2f bps)",
+            signal.symbol, shares, limit_price,
+            verdict.quote_asof.isoformat(), assessment.spread_bps,
+        )
+
+        final_status = self._poll_for_fill(retry_id, self._timeout)
+
+        if final_status == OrderStatus.FILLED:
+            return self._finalize_fill(
+                original_record, retry_id, success=True,
+                message="filled via bounded limit retry",
+                prior_filled=prior_filled)
+
+        original_record.status = final_status
+        return FillResult(
+            trade_id=trade_id, order_record=original_record, success=False,
+            message="bounded limit retry not filled within timeout")
+
     def _submit_market_retry(
         self,
         signal,
@@ -1565,11 +1847,41 @@ class OrderExecutor:
         trade_id: str,
     ) -> FillResult:
         """
-        Retry a failed limit order as a market order.
+        Retry a failed order as an UNPRICED market order. SELL ONLY.
 
         Reuses the same trade_id so the caller sees a single logical trade.
+
+        SELL-ONLY SINCE R2-B3b. A market order crosses the book at whatever
+        price it finds, which is acceptable for a REDUCTION -- failing to
+        exit is worse than slippage, and the strategy is long-only so a sell
+        can never open a position -- and unacceptable for new exposure. BUY
+        goes to `_submit_bounded_retry`. The assertion below is not
+        defensive tidiness: without it a future caller could route new
+        exposure through an unpriced order, which is exactly the hole B3b
+        closes.
+
+        Note there is no R2-A3 provenance check here any more. It moved to
+        `_submit_bounded_retry` with the BUY path, because A3 gates
+        exposure-INCREASING mutations and this method no longer performs
+        one. Leaving a BUY-only branch behind would have been dead safety
+        code that looked active.
         """
         self._refuse_if_dry_run("_submit_market_retry", signal.symbol)
+
+        if alpaca_side != alpaca_OrderSide.SELL:
+            self._log_execution_incident(
+                signal.symbol,
+                f"an unpriced market retry was attempted for side "
+                f"{alpaca_side} on trade {trade_id}; refused — new exposure "
+                f"must use the bounded retry",
+                alert=True)
+            return FillResult(
+                trade_id=trade_id,
+                order_record=original_record,
+                success=False,
+                message=("market retry refused: unpriced retries are "
+                         "SELL-only"),
+            )
 
         # ONE-RETRY CAP (R2-B3a). Structurally there is one call site --
         # submit_order's timeout path -- and nothing here recurses, so a
@@ -1588,19 +1900,6 @@ class OrderExecutor:
                 order_record=original_record,
                 success=False,
                 message="retry refused: one retry per trade already used",
-            )
-
-        # Freshness backstop (R2-A3), re-evaluated AT RETRY TIME. This is the
-        # load-bearing case: submit_order polled for up to
-        # order_timeout_seconds before delegating here, so a decision that
-        # was fresh at first submission can have aged out. Relying on the
-        # original check would leave exactly the delayed-signal hole this
-        # step exists to close. BUY side only.
-        if alpaca_side == alpaca_OrderSide.BUY:
-            self._refuse_if_stale_for_new_exposure(
-                "_submit_market_retry", signal.symbol,
-                getattr(signal, "market_data_asof", None),
-                getattr(signal, "regime_asof", None),
             )
 
         # Whatever the ORIGINAL order already filled. Carried into the

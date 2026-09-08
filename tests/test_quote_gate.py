@@ -600,15 +600,24 @@ class TestExecutionPaths:
         assert "buys = []" in code
 
     def test_30c_a3_backstop_is_still_buy_only(self):
+        """
+        R2-B3b moved the retry-time A3 check from `_submit_market_retry`
+        (now SELL-only) to `_submit_bounded_retry` (BUY only). A3 still gates
+        exactly the exposure-INCREASING boundaries.
+        """
         from core.order_executor import OrderExecutor
-        for method in (OrderExecutor.submit_order,
-                       OrderExecutor._submit_market_retry):
-            code = _code_only(method)
-            assert "_refuse_if_stale_for_new_exposure" in code
-            assert ('== "buy"' in code
-                    or "alpaca_OrderSide.BUY" in code), (
-                "the A3 backstop must remain BUY-only"
-            )
+        entry = _code_only(OrderExecutor.submit_order)
+        assert "_refuse_if_stale_for_new_exposure" in entry
+        assert '== "buy"' in entry
+
+        bounded = _code_only(OrderExecutor._submit_bounded_retry)
+        assert "_refuse_if_stale_for_new_exposure" in bounded
+
+        market = _code_only(OrderExecutor._submit_market_retry)
+        assert "_refuse_if_stale_for_new_exposure" not in market, (
+            "the SELL-only retry must not carry a dead BUY-only branch"
+        )
+        assert "alpaca_OrderSide.SELL" in market
 
 
 # ===========================================================================
@@ -908,12 +917,19 @@ class TestB3Boundary:
         assert "record.status = OrderStatus.CANCELLED\n\n        if self._retry_as_market:" \
             not in code, "the unconditional local CANCELLED assertion must be gone"
 
-    def test_38b_executor_carries_no_quote_or_spread_token(self):
+    def test_38b_executor_validates_only_at_retry_time(self):
+        """
+        Was "carries no quote or spread token". R2-B3b gives the executor
+        execution-time validation, which is its whole purpose. What must stay
+        absent is any way for it to build its own evidence or policy.
+        """
         code = _code_only(_read("core/order_executor.py"))
-        for token in ("get_latest_quote", "assert_quote_usable", "quote_asof",
-                      "QuoteVerdict", "spread", "assess_spread",
-                      "SpreadPolicy", "InvalidQuoteError", "StaleQuoteError"):
-            assert token not in code.lower(), f"{token} reached the executor"
+        assert "assert_quote_usable" in code
+        assert "check_spread(verdict)" in code
+        for token in ("get_latest_quote", "MarketData(", "SpreadPolicy(",
+                      "assess_spread", "spread_bounds_from_config",
+                      "get_asset", "get_all_assets"):
+            assert token not in code, f"{token} reached the executor"
 
     def test_39_limit_pricing_unchanged(self):
         from core.order_executor import OrderExecutor

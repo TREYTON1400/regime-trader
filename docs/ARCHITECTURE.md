@@ -838,9 +838,94 @@ durable evidence even though it raises no alert.
 
 ### What B2 does not guarantee
 
-**B2 guarantees quote and spread quality at `RiskDecision` time only. It makes no claim about
-conditions at fill or retry time.** `OrderExecutor` is untouched: limit prices still come from
-`signal.entry_price` (a bar close, not the quote), the poll timeout is still 30 s, and an unfilled
-limit still retries as an **unpriced market order**. The equity quote-age bound (15 s) is
-deliberately shorter than that timeout, so a validated quote can age out mid-flight. Closing that
-gap is **R2-B3**.
+**B2 guarantees quote and spread quality at `RiskDecision` time only.** It makes no claim about
+conditions 30 seconds later. **R2-B3 closes that gap at the execution boundary** — see *Retry
+Safety* below.
+
+---
+
+## Retry Safety
+
+When an initial limit order times out, the retry is reconciled (**R2-B3a**) and then dispatched by
+side (**R2-B3b**).
+
+### Reconciliation first (R2-B3a)
+
+```
+poll timeout
+  → re-read the broker order
+  → if still open: CANCEL first, then re-read to CONFIRM
+  → remaining = max(qty − filled_qty, 0)     ← broker values, never local
+  → SELL: clamp to the current long position
+```
+
+A retry happens only when the order is **confirmed dead**, the remaining quantity is
+broker-confirmed and positive, and (for SELL) it cannot cross through zero. A cancel *exception* is
+evidence rather than a verdict — Alpaca returns 422 for an already-filled order, which is the
+signal of a late fill — and a successful cancel API return is **not** proof the order cannot still
+fill. At most one retry per logical trade; total submissions ≤ 2.
+
+### Dispatch (R2-B3b)
+
+| Side | Retry | Price |
+|---|---|---|
+| **BUY** / new exposure | `_submit_bounded_retry` | `LimitOrderRequest` at the **validated ask, verbatim** |
+| **SELL** / reduction | `_submit_market_retry` | unpriced `MarketOrderRequest` |
+
+**A BUY retry has no market fallback.** Every failure refuses the retry outright — no market
+order, no `signal.entry_price`, no reuse of the original limit, no rounded ask.
+
+```
+BUY retry:
+  dry-run refusal
+  → R2-A3 provenance, re-evaluated NOW (before spending a quote fetch)
+  → fetch exactly ONE execution-time quote
+  → R2-B1 structural + freshness validation
+  → R2-B2 spread assessment, via RiskManager.check_spread
+  → limit_price = verdict.ask
+  → ONE LimitOrderRequest, then stop
+```
+
+`_submit_market_retry` **refuses a BUY side**, so a future caller cannot route new exposure through
+an unpriced order.
+
+### Why the price is the ask, unrounded
+
+The ask is the venue's own published offer and has already passed structural, freshness and spread
+validation. Quantizing it cannot make it more valid, and rounding is actively harmful:
+
+- Alpaca reports a **1e-09** `price_increment` for BTC/USD, ETH/USD and SOL/USD — a 3-decimal
+  crypto ask is six orders of magnitude inside a valid increment.
+- Equity `price_increment` is **`None`** in Alpaca's asset metadata, so there is no broker-supplied
+  tick to quantize to; observed equity quotes never exceeded 2 decimals across 290 samples.
+- Measured on 2026-09-08, `round(ask, 2)` moved **34 of 165** crypto asks **below** the ask — worst
+  case SOL/USD `103.534 → 103.53`, 0.39 bps short — leaving the limit unable to execute against the
+  offer that was just validated.
+
+**No slippage buffer, and none is needed.** The quote passed the B2 spread gate, so buying at the
+ask is bounded relative to mid by half the accepted full spread: ≤ 50 bps equity, ≤ 7.5 bps
+BTC/ETH, ≤ 12.5 bps SOL. The spread policy *is* the slippage bound.
+
+**Bounded is not guaranteed to fill.** A limit at the ask executes against the *displayed* size. A
+larger remainder may partly fill and rest until this order times out — and then stop, since a retry
+is never retried. An unfilled remainder costs a fill; an unpriced order costs an unbounded price.
+
+### Evidence acquisition
+
+`OrderExecutor` receives the same narrow `symbol → Quote` callable that `RiskManager` does, injected
+by the Orchestrator. It never constructs a `MarketData`, a data client, or a second spread policy,
+and never calls `get_asset`. Spread policy is consumed as *behaviour* via
+`RiskManager.check_spread(verdict)`, so there remains exactly one spread-policy authority. Quote-age
+bounds come from `RiskManager.quote_age_bounds()` rather than a second config ingestion.
+
+**An absent fetcher fails closed** — the BUY retry refuses rather than falling back to market.
+
+### Still out of scope
+
+- **The initial limit price** is still `_compute_limit_price(signal.entry_price, side)` — derived
+  from the bar close, not the B2 quote. Measured, this lands *below* the live ask for 4 of 10
+  configured symbols, so those orders routinely time out into the retry. Repricing it is **R2-B4**.
+- **Crypto `min_order_size` is not validated.** Alpaca reports per-pair minimums (BTC/USD
+  ~1.2593e-05, ETH/USD ~4.00272e-04, SOL/USD ~9.594166e-03) and a reconciled remainder can fall
+  below one, which the broker would reject at submission. Quantity *correctness* is validated;
+  quantity *admissibility* is not.

@@ -28,6 +28,8 @@ from core.orchestrator import Orchestrator
 MUTATING_METHODS = [
     "submit_order", "submit_bracket_order", "submit_market_order",
     "submit_limit_order", "_submit_market_retry",
+    # R2-B3b: the bounded BUY retry submits a limit order.
+    "_submit_bounded_retry",
     # R2-B3a: post-timeout reconciliation requests a cancellation.
     "_reconcile_for_retry", "modify_stop",
     "cancel_order", "cancel_all_orders", "cancel_all", "cancel_order_by_id",

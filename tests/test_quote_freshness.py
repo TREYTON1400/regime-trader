@@ -1252,9 +1252,20 @@ class TestBehaviorPreservation:
             "the Orchestrator must not validate quotes inline"
         )
 
-        for path in ("core/order_executor.py", "core/hmm_engine.py",
-                     "core/regime_strategies.py", "core/position_tracker.py",
-                     "core/backtester.py"):
+        # R2-B3b adds a SECOND validator caller: the executor's bounded BUY
+        # retry, which re-validates a fresh execution-time quote. That is the
+        # point of B3b -- decision-time validation cannot speak for
+        # conditions 30 seconds later. It still never names get_latest_quote
+        # (the Orchestrator injects it).
+        ex = _code_only(_read("core/order_executor.py"))
+        assert "assert_quote_usable" in ex
+        assert ex.count("assert_quote_usable(") == 1, (
+            "one execution-time call site only"
+        )
+        assert "get_latest_quote" not in ex, "evidence is injected"
+
+        for path in ("core/hmm_engine.py", "core/regime_strategies.py",
+                     "core/position_tracker.py", "core/backtester.py"):
             code = _code_only(_read(path))
             assert "get_latest_quote" not in code, path
             assert "assert_quote_usable" not in code, path
@@ -1328,12 +1339,26 @@ class TestBehaviorPreservation:
         assert decision.approved is False
         assert decision.reason == RejectionReason.QUOTE_INVALID
 
-    def test_65_order_executor_unchanged(self):
+    def test_65_order_executor_carries_only_retry_time_validation(self):
+        """
+        Was "executor unchanged". R2-B3b deliberately gives the executor
+        execution-time quote validation -- that IS B3b. What must still be
+        absent is anything that would let it build its own evidence source or
+        its own spread policy, plus the B3-boundary field quote_asof.
+        """
         code = _code_only(_read("core/order_executor.py"))
-        for token in ("get_latest_quote", "assert_quote_usable", "quote_asof",
-                      "InvalidQuoteError", "StaleQuoteError", "spread_pct",
-                      "QuoteVerdict"):
+        assert "assert_quote_usable" in code and "check_spread(verdict)" in code
+        for token in ("get_latest_quote", "spread_pct", "MarketData(",
+                      "SpreadPolicy(", "assess_spread",
+                      "spread_bounds_from_config"):
             assert token not in code, f"{token} reached the executor"
+        # `quote_asof` appears only as the retry quote's own provenance in a
+        # log line -- permitted, and NOT as a TradeSignal field.
+        assert "verdict.quote_asof" in code
+        assert "signal.quote_asof" not in code
+        from dataclasses import fields
+        from core.risk_manager import TradeSignal
+        assert "quote_asof" not in {f.name for f in fields(TradeSignal)}
 
     def test_66_order_rejected_hook_is_wired(self):
         """B2b wires the pre-existing hook, in the Orchestrator (which owns

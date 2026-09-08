@@ -96,14 +96,46 @@ def _broker_client():
     return client
 
 
-def _executor(client=None, *, now=NOW, dry_run=False, logger=None):
+def _b3b_risk_manager():
+    """
+    Real RiskManager, for the two things R2-B3b's bounded retry needs from
+    it: the resolved quote-age bounds and the B2 spread policy. A MagicMock
+    would return truthy nonsense from check_spread and make a spread refusal
+    unobservable.
+    """
+    from core.risk_manager import RiskManager
+    return RiskManager({
+        "broker": {"crypto_symbols": ["BTC/USD"]},
+        "risk": {"equity_max_spread_bps": 100,
+                 "crypto_max_spread_bps": {"BTC/USD": 15},
+                 "equity_quote_max_age_seconds": 15,
+                 "crypto_quote_max_age_seconds": 300},
+    })
+
+
+def _b3b_quote(symbol="SPY", bid=99.95, ask=100.05, age_seconds=1.0,
+               now=None):
+    """Structurally valid, fresh, 10 bps execution-time quote."""
+    from core.market_data import Quote
+    base = now if now is not None else NOW
+    mid = (ask + bid) / 2.0
+    return Quote(symbol=symbol, bid=bid, ask=ask, mid=mid, spread=ask - bid,
+                 spread_pct=(ask - bid) / mid,
+                 quote_asof=pd.Timestamp(base) - pd.Timedelta(
+                     seconds=age_seconds))
+
+
+def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
+              quote_fetcher=None, risk_manager=None):
     return OrderExecutor(
         client if client is not None else _broker_client(),
-        MagicMock(name="RiskManager"),
+        risk_manager if risk_manager is not None else _b3b_risk_manager(),
         config=BROKER_CONFIG,
         logger=logger if logger is not None else MagicMock(name="TradeLogger"),
         dry_run=dry_run,
         now_fn=lambda: now,
+        quote_fetcher=(quote_fetcher if quote_fetcher is not None
+                       else (lambda sym: _b3b_quote(sym, now=now))),
     )
 
 
@@ -165,8 +197,11 @@ def _mutations(client):
 
 
 #: Entry boundaries — the five that can INCREASE exposure.
+#: R2-B3b: `_submit_market_retry` is SELL-only now, so it can no longer
+#: increase exposure. `_submit_bounded_retry` took over that role and
+#: inherits the A3 retry-time provenance check with it.
 ENTRY_METHODS = ("submit_order", "submit_bracket_order", "submit_market_order",
-                 "submit_limit_order", "_submit_market_retry")
+                 "submit_limit_order", "_submit_bounded_retry")
 
 
 def _invoke_entry(ex, name, signal):
@@ -174,8 +209,8 @@ def _invoke_entry(ex, name, signal):
     from alpaca.trading.enums import OrderSide as AlpacaSide
     if name in ("submit_order", "submit_bracket_order"):
         return getattr(ex, name)(signal, _decision())
-    if name == "_submit_market_retry":
-        return ex._submit_market_retry(signal, _record(), 10.0, AlpacaSide.BUY, "t1")
+    if name == "_submit_bounded_retry":
+        return ex._submit_bounded_retry(signal, _record(), 10.0, "t1")
     if name == "submit_market_order":
         return ex.submit_market_order(
             signal.symbol, 10.0, OrderSide.BUY,
@@ -640,8 +675,9 @@ class TestDelayedSignalAndRetry:
         aged_out = datetime(2026, 9, 14, 20, 30, tzinfo=UTC)
         ex = _executor(client, now=aged_out)
         with pytest.raises(StaleMarketDataError):
-            ex._submit_market_retry(_trade_signal(market_data_asof=FRESH_EQUITY),
-                                    _record(), 10.0, AlpacaSide.BUY, "t1")
+            ex._submit_bounded_retry(
+                _trade_signal(market_data_asof=FRESH_EQUITY),
+                _record(), 10.0, "t1")
         assert _mutations(client) == []
 
     def test_25_aged_out_retry_causes_zero_broker_mutations(self):
@@ -649,8 +685,7 @@ class TestDelayedSignalAndRetry:
         client = _broker_client()
         ex = _executor(client, now=datetime(2026, 9, 20, 20, 30, tzinfo=UTC))
         try:
-            ex._submit_market_retry(_trade_signal(), _record(), 10.0,
-                                    AlpacaSide.BUY, "t1")
+            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1")
         except (StaleMarketDataError, StaleRegimeError):
             pass
         assert client._trading.submit_order.call_count == 0
@@ -659,8 +694,7 @@ class TestDelayedSignalAndRetry:
         from alpaca.trading.enums import OrderSide as AlpacaSide
         client = _broker_client()
         ex = _executor(client, now=NOW)
-        ex._submit_market_retry(_trade_signal(), _record(), 10.0,
-                                AlpacaSide.BUY, "t1")
+        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1")
         assert client._trading.submit_order.called
 
     def test_24b_retry_recheck_is_not_cached_from_the_first_submit(self):
@@ -715,26 +749,37 @@ class TestDelayedSignalAndRetry:
         )
 
     def test_24c_retry_reevaluates_the_clock_each_call(self):
-        """Two direct retry calls on one executor: fresh, then aged out."""
-        from alpaca.trading.enums import OrderSide as AlpacaSide
-        client = _broker_client()
-        seq = iter([NOW, datetime(2026, 9, 20, 20, 30, tzinfo=UTC)])
-        ex = _executor(client, now=NOW)
-        ex._now_fn = lambda: next(seq)
+        """
+        Two direct retry calls on one executor: fresh, then aged out.
 
-        ex._submit_market_retry(_trade_signal(), _record(), 10.0,
-                                AlpacaSide.BUY, "t1")
+        R2-B3b's bounded retry reads the clock TWICE per call -- once for the
+        A3 provenance check and once for the execution-time quote's freshness
+        -- so the schedule below is per-call rather than per-read. The
+        invariant is unchanged: the clock is consulted at retry time, not at
+        signal-build time.
+        """
+        client = _broker_client()
+        aged_out = datetime(2026, 9, 20, 20, 30, tzinfo=UTC)
+        clock = {"call": 0}
+
+        def _now():
+            clock["call"] += 1
+            return NOW if clock["call"] <= 2 else aged_out
+
+        ex = _executor(client, now=NOW)
+        ex._now_fn = _now
+
+        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1")
         assert client._trading.submit_order.call_count == 1
 
         with pytest.raises(StaleMarketDataError):
-            ex._submit_market_retry(_trade_signal(), _record(), 10.0,
-                                    AlpacaSide.BUY, "t2")
+            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t2")
         assert client._trading.submit_order.call_count == 1, (
             "the second, aged-out retry reached the broker"
         )
 
     def test_retry_gate_is_independent_of_its_caller(self):
-        src = inspect.getsource(OrderExecutor._submit_market_retry)
+        src = inspect.getsource(OrderExecutor._submit_bounded_retry)
         assert "_refuse_if_stale_for_new_exposure" in src
 
     def test_clock_is_injected_not_read_inline(self):
@@ -797,9 +842,13 @@ class TestEntryMethodsProtected:
             return False
         submitters = {f.name for f in k.body
                       if isinstance(f, ast.FunctionDef) and submits(f)}
-        expected = set(ENTRY_METHODS) | {"execute_rebalance", "close_position"}
+        # R2-B3b: `_submit_market_retry` still submits, but SELL-only, so
+        # it is a risk-REDUCING submitter and carries no A3 check -- the same
+        # category as close_position.
+        reducing = {"close_position", "_submit_market_retry"}
+        expected = set(ENTRY_METHODS) | {"execute_rebalance"} | reducing
         assert submitters <= expected, sorted(submitters - expected)
-        for name in submitters - {"close_position"}:
+        for name in submitters - reducing:
             assert "_refuse_if_stale_for_new_exposure" in inspect.getsource(
                 getattr(OrderExecutor, name)), name
 
@@ -1025,9 +1074,12 @@ class TestDryRunInteraction:
         gated = {f.name for f in k.body if isinstance(f, ast.FunctionDef)
                  and "_refuse_if_dry_run" in ast.dump(f)
                  and f.name != "_refuse_if_dry_run"}
-        assert len(gated) == 13, sorted(gated)
+        assert len(gated) == 14, sorted(gated)
         assert "_reconcile_for_retry" in gated, (
             "R2-B3a's reconciliation cancels orders and must be gated"
+        )
+        assert "_submit_bounded_retry" in gated, (
+            "R2-B3b's bounded BUY retry submits an order and must be gated"
         )
 
 

@@ -57,6 +57,8 @@ MUTATION_BOUNDARIES = (
     "submit_market_order",
     "submit_limit_order",
     "_submit_market_retry",
+    # R2-B3b: the bounded BUY retry submits a limit order.
+    "_submit_bounded_retry",
     # R2-B3a: requests a cancellation during post-timeout reconciliation, so
     # it is a mutation boundary and carries the gate.
     "_reconcile_for_retry",
@@ -232,6 +234,8 @@ def _invoke(executor, name):
         return fn(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
     if name == "_reconcile_for_retry":
         return fn("order-id-1", _record(), 10.0)
+    if name == "_submit_bounded_retry":
+        return fn(_signal(), _record(), 10.0, "t1")
     if name == "submit_market_order":
         return fn("SPY", 10.0, OrderSide.BUY)
     if name == "submit_limit_order":
@@ -443,7 +447,10 @@ class TestRetryPathCannotBypass:
         client = _broker_client()
         ex = _executor(dry_run=False, client=client)
         from alpaca.trading.enums import OrderSide as _AlpacaSide
-        ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+        # R2-B3b made `_submit_market_retry` SELL-only, so the live-mode
+        # probe uses SELL; the BUY equivalent is `_submit_bounded_retry`.
+        ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.SELL,
+                                "t1")
         assert client._trading.submit_order.called
 
 
@@ -847,7 +854,7 @@ class TestSurfaceIsComplete:
     def test_detector_is_not_vacuous(self):
         """A positive control: the detector must actually find boundaries."""
         derived = self._boundaries_from_source()
-        assert len(derived) == 13, f"detector found {len(derived)} boundaries"
+        assert len(derived) == 14, f"detector found {len(derived)} boundaries"
         assert "_submit_market_retry" in derived, (
             "detector missed the private retry path — the exact gap a "
             "name-based rule would leave"

@@ -1,0 +1,967 @@
+"""
+tests/test_bounded_retry.py -- R2-B3b bounded BUY retry.
+
+Offline only. Every broker interaction goes through an in-process fake and
+every quote is fabricated; the autouse guard hard-fails any socket, and
+`time.sleep` is collapsed.
+
+WHAT B3b CLOSES. After R2-B3a, a timed-out BUY was retried with the CORRECT
+quantity but still as an UNPRICED MarketOrderRequest -- it crossed the book
+at whatever price it found, and the decision-time quote R2-B2 had validated
+was by then superseded with nothing in its place. B3b replaces that with:
+
+    reconciled remaining quantity
+      -> ONE fresh execution-time quote
+      -> R2-B1 structural + freshness validation
+      -> R2-B2 spread assessment (via RiskManager)
+      -> LimitOrderRequest at the validated ask, VERBATIM
+
+SELL is untouched: still an unpriced market retry, because it reduces
+exposure and failing to exit is worse than slippage.
+
+THE PRICE RULE, and why this file pins it so hard. `retry_limit = ask` with
+no rounding is not laziness. The precision audit measured that
+`round(ask, 2)` moves 34 of 165 observed crypto asks BELOW the ask -- worst
+case SOL 103.534 -> 103.53, 0.39 bps short -- which would leave the limit
+unable to execute against the very offer that was just validated. Alpaca
+reports a 1e-09 crypto price increment and equity quotes were never observed
+beyond 2 decimals, so the venue's own ask is already a valid price. The
+regression cases below are real asks observed on 2026-09-08.
+
+STILL DEFERRED: crypto `min_order_size`. See
+TestDeferredCryptoMinimumOrderSize -- it asserts the gap EXISTS, so it
+cannot be mistaken for enforcement.
+"""
+
+import inspect
+import re
+import socket
+import time
+import uuid
+from dataclasses import fields
+from datetime import datetime, timezone
+
+import pandas as pd
+import pytest
+from alpaca.trading.enums import OrderSide as AlpacaSide
+from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
+
+from core.data_freshness import StaleMarketDataError
+from core.market_data import Quote
+from core.order_executor import (
+    DryRunMutationError,
+    OrderExecutor,
+    OrderRecord,
+    OrderStatus,
+)
+from core.risk_manager import (
+    CircuitBreakerStatus,
+    RejectionReason,
+    RiskDecision,
+    RiskManager,
+    TradeSignal,
+)
+
+
+# ---------------------------------------------------------------------------
+# Offline guard
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    def _refuse(*_a, **_k):
+        raise AssertionError("network access attempted in an offline test")
+    monkeypatch.setattr(socket.socket, "connect", _refuse, raising=True)
+    monkeypatch.setattr(socket.socket, "connect_ex", _refuse, raising=True)
+    monkeypatch.setattr(time, "sleep", lambda *_a, **_k: None)
+    yield
+
+
+# ---------------------------------------------------------------------------
+# Fixed instants and fakes
+# ---------------------------------------------------------------------------
+
+NOW = datetime(2026, 9, 14, 17, 30, 0, tzinfo=timezone.utc)
+#: Last COMPLETED NYSE session before NOW -- A3 refuses an in-progress one.
+FRIDAY = pd.Timestamp("2026-09-11 20:00:00+00:00")
+#: Crypto provenance is judged by a 26-HOUR age bound rather than NYSE
+#: sessions, so Friday's equity close is stale for a crypto signal. A3 would
+#: refuse it before the retry ever reached a quote.
+CRYPTO_BAR = pd.Timestamp(NOW) - pd.Timedelta(hours=1)
+
+POLICY_CONFIG = {
+    "broker": {"crypto_symbols": ["BTC/USD", "ETH/USD", "SOL/USD"]},
+    "risk": {
+        "equity_max_spread_bps": 100,
+        "crypto_max_spread_bps": {"BTC/USD": 15, "ETH/USD": 15,
+                                  "SOL/USD": 25},
+        "equity_quote_max_age_seconds": 15,
+        "crypto_quote_max_age_seconds": 300,
+    },
+}
+
+EXEC_CONFIG = {"broker": {"order_timeout_seconds": 0, "retry_as_market": True,
+                          "limit_order_offset_pct": 0.001}}
+
+
+_UNSET = object()
+
+
+def quote(symbol="SPY", bid=99.95, ask=100.05, age_seconds=1.0,
+          asof=_UNSET):
+    """
+    A structurally valid, fresh, 10 bps execution-time Quote.
+
+    `asof` uses a sentinel rather than None so a test can express ABSENT
+    provenance (`asof=None`) distinctly from "use the default age".
+    """
+    if asof is _UNSET:
+        asof = pd.Timestamp(NOW) - pd.Timedelta(seconds=age_seconds)
+    try:
+        mid = (ask + bid) / 2.0
+        spread = ask - bid
+    except TypeError:
+        mid = spread = float("nan")
+    return Quote(symbol=symbol, bid=bid, ask=ask, mid=mid, spread=spread,
+                 spread_pct=float("nan"), quote_asof=asof)
+
+
+class Fetcher:
+    """Counting execution-time quote fetcher."""
+
+    def __init__(self, q=None, raises=None, returns_none=False):
+        self.calls = []
+        self._q = q
+        self._raises = raises
+        self._none = returns_none
+
+    def __call__(self, symbol):
+        self.calls.append(symbol)
+        if self._raises is not None:
+            raise self._raises
+        if self._none:
+            return None
+        if callable(self._q):
+            return self._q(symbol)
+        return self._q if self._q is not None else quote(symbol)
+
+    @property
+    def count(self):
+        return len(self.calls)
+
+
+class FakeOrder:
+    def __init__(self, oid, status, qty, filled_qty, avg=100.0):
+        self.id = oid
+        self.status = status
+        self.qty = qty
+        self.filled_qty = filled_qty
+        self.filled_avg_price = avg
+
+
+class FakeTrading:
+    """`reads` scripts the ORIGINAL order's successive states; last repeats."""
+
+    def __init__(self, reads=(("new", "10", "0"), ("canceled", "10", "0")),
+                 *, submit_raises_on=None, retry_status="new"):
+        self.reads = list(reads)
+        self.submit_raises_on = submit_raises_on
+        self.retry_status = retry_status
+        self.submitted = []
+        self.cancels = []
+        self.n = 0
+        self._retry = None
+
+    def submit_order(self, order_data=None):
+        self.submitted.append(order_data)
+        k = len(self.submitted)
+        if self.submit_raises_on == k:
+            raise RuntimeError("broker rejected the order")
+        oid = f"o{k}-{uuid.uuid4().hex[:4]}"
+        if k > 1:
+            q = float(getattr(order_data, "qty", 0) or 0)
+            self._retry = FakeOrder(
+                oid, self.retry_status, q,
+                q if self.retry_status == "filled" else 0.0)
+        return FakeOrder(oid, "new", getattr(order_data, "qty", 0), 0.0)
+
+    def get_order_by_id(self, oid):
+        if self._retry is not None and oid == self._retry.id:
+            return self._retry
+        self.n += 1
+        st = self.reads[min(self.n - 1, len(self.reads) - 1)]
+        return FakeOrder(oid, st[0], st[1], st[2])
+
+    def cancel_order_by_id(self, oid):
+        self.cancels.append(oid)
+
+
+class FakePosition:
+    def __init__(self, qty):
+        self.qty = qty
+
+
+class FakeClient:
+    def __init__(self, trading, position=None):
+        self._trading = trading
+        self._api_key = "PKTESTONLY"
+        self._secret_key = "not-real"
+        self._position = position
+        self.position_calls = 0
+
+    def _with_retry(self, fn, *a, **k):
+        return fn(*a, **k)
+
+    def _rate_limit(self):
+        pass
+
+    def get_position(self, symbol):
+        self.position_calls += 1
+        return self._position
+
+
+class FakeAlerts:
+    def __init__(self):
+        self.calls = []
+
+    def system_error(self, error, context="", traceback_str=""):
+        self.calls.append(str(error))
+
+
+_MISSING = object()
+
+
+def executor(trading=None, *, fetcher=_MISSING, risk_manager=_MISSING,
+             position=None, dry_run=False, alerts=None,
+             retry_as_market=True, now=NOW):
+    trading = trading if trading is not None else FakeTrading()
+    client = FakeClient(trading, position=position)
+    if fetcher is _MISSING:
+        fetcher = Fetcher()
+    if risk_manager is _MISSING:
+        risk_manager = RiskManager(POLICY_CONFIG)
+    cfg = {"broker": dict(EXEC_CONFIG["broker"],
+                          retry_as_market=retry_as_market)}
+    ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
+                       now_fn=lambda: now,
+                       alert_manager=alerts if alerts is not None
+                       else FakeAlerts(),
+                       quote_fetcher=fetcher)
+    return ex, trading, client, fetcher
+
+
+def signal(side="buy", symbol="SPY", entry=100.0):
+    # market_data_asof follows the symbol's asset class; regime_asof is
+    # ALWAYS an equity daily observation, even for crypto, because the
+    # regime comes from the equity HMM.
+    return TradeSignal(
+        symbol=symbol, side=side, entry_price=entry,
+        stop_loss=entry * 0.9 if side == "buy" else entry * 1.1,
+        proposed_weight=0.1,
+        market_data_asof=(CRYPTO_BAR if "/" in symbol else FRIDAY),
+        regime_asof=FRIDAY, regime_name="low_vol")
+
+
+def decision(qty=10.0):
+    return RiskDecision(approved=True, reason=RejectionReason.APPROVED,
+                        adjusted_size=qty,
+                        cb_status=CircuitBreakerStatus.CLEAR)
+
+
+def run(**kw):
+    side = kw.pop("side", "buy")
+    symbol = kw.pop("symbol", "SPY")
+    entry = kw.pop("entry", 100.0)
+    qty = kw.pop("qty", 10.0)
+    ex, t, c, f = executor(**kw)
+    result = ex.submit_order(signal(side=side, symbol=symbol, entry=entry),
+                             decision(qty))
+    return result, t, c, f
+
+
+def retries(t):
+    return t.submitted[1:]
+
+
+_TQ = '"""'
+
+
+def _code_only(src):
+    src = (src if isinstance(src, str) else inspect.getsource(src))
+    src = re.sub(_TQ + ".*?" + _TQ, "", src, flags=re.S)
+    src = re.sub("'''.*?'''", "", src, flags=re.S)
+    return "\n".join(
+        l for l in src.splitlines() if not l.strip().startswith("#"))
+
+
+def _read(path):
+    import pathlib
+    return (pathlib.Path(__file__).resolve().parent.parent / path).read_text()
+
+
+def _record(order_type="limit"):
+    return OrderRecord(
+        trade_id="t1", symbol="SPY", side="buy", order_type=order_type,
+        qty=10.0, limit_price=100.1, stop_loss=90.0, take_profit=None,
+        submitted_at=NOW, filled_at=None, filled_qty=0.0,
+        filled_avg_price=0.0, status=OrderStatus.SUBMITTED,
+        alpaca_order_id="o1", regime_at_entry="low_vol",
+        confidence_at_entry=0.9, risk_decision_id="rd1")
+
+
+# ===========================================================================
+# A. ORDER TYPE  (1-4)
+# ===========================================================================
+
+class TestOrderType:
+
+    def test_01_buy_retry_submits_a_limit_order(self):
+        _, t, _, _ = run()
+        assert len(retries(t)) == 1
+        assert isinstance(retries(t)[0], LimitOrderRequest)
+        assert retries(t)[0].limit_price is not None
+
+    def test_02_buy_retry_never_submits_a_market_order(self):
+        """The whole point of B3b. Checked across every retry-reachable
+        outcome, not just the happy path."""
+        for reads in (
+            [("new", "10", "0"), ("canceled", "10", "0")],
+            [("partially_filled", "10", "4"), ("canceled", "10", "4")],
+            [("new", "10", "0"), ("expired", "10", "0")],
+        ):
+            _, t, _, _ = run(trading=FakeTrading(reads))
+            for req in retries(t):
+                assert not isinstance(req, MarketOrderRequest), reads
+
+    def test_03_market_retry_refuses_a_buy_side(self):
+        """A future caller must not be able to route new exposure through an
+        unpriced order."""
+        ex, t, _, _ = executor()
+        res = ex._submit_market_retry(signal(), _record(), 10.0,
+                                      AlpacaSide.BUY, "t1")
+        assert res.success is False
+        assert "SELL-only" in res.message
+        assert t.submitted == [], "no order reached the broker"
+
+    def test_04_sell_retry_still_submits_a_market_order(self):
+        _, t, _, _ = run(side="sell", position=FakePosition("10"))
+        assert len(retries(t)) == 1
+        assert isinstance(retries(t)[0], MarketOrderRequest)
+        assert getattr(retries(t)[0], "limit_price", None) is None
+
+
+# ===========================================================================
+# B. QUOTE FETCH  (5-8)
+# ===========================================================================
+
+class TestQuoteFetch:
+
+    def test_05_bounded_retry_fetches_exactly_one_quote(self):
+        _, t, _, f = run()
+        assert f.count == 1
+        assert f.calls == ["SPY"]
+
+    def test_06_sell_retry_fetches_zero_quotes(self):
+        _, t, _, f = run(side="sell", position=FakePosition("10"))
+        assert f.count == 0, "a reduction must not touch the quote feed"
+        assert len(retries(t)) == 1
+
+    def test_07_fetch_happens_only_after_reconciliation_succeeds(self):
+        """
+        Ordering: quantity and cancellation are settled BEFORE a market-data
+        call is spent. A doomed retry must never fetch.
+        """
+        bounded = _code_only(OrderExecutor.submit_order)
+        assert bounded.index("_reconcile_for_retry") < \
+            bounded.index("_submit_bounded_retry")
+
+    @pytest.mark.parametrize("reads,label", [
+        ([("filled", "10", "10")], "already filled"),
+        ([("new", "10", "0")] * 3, "cancel unconfirmed"),
+        ([("partially_filled", "10", "10"), ("filled", "10", "10")],
+         "late full fill"),
+    ])
+    def test_08_no_quote_fetch_when_no_retry_is_owed(self, reads, label):
+        _, t, _, f = run(trading=FakeTrading(reads))
+        assert retries(t) == [], label
+        assert f.count == 0, f"{label} must not spend a quote fetch"
+
+
+# ===========================================================================
+# C. VALIDATION  (9-18)
+# ===========================================================================
+
+class TestValidation:
+
+    def test_09_valid_fresh_narrow_quote_permits_the_retry(self):
+        result, t, _, _ = run()
+        assert len(retries(t)) == 1
+        assert float(retries(t)[0].limit_price) == 100.05
+
+    @pytest.mark.parametrize("kw,label", [
+        (dict(fetcher=Fetcher(raises=RuntimeError("feed down"))), "raises"),
+        (dict(fetcher=Fetcher(raises=ConnectionError("socket"))), "conn"),
+        (dict(fetcher=Fetcher(returns_none=True)), "None"),
+        (dict(fetcher=None), "no fetcher injected"),
+    ])
+    def test_10_11_unavailable_quote_refuses(self, kw, label):
+        result, t, _, _ = run(**kw)
+        assert retries(t) == [], label
+        assert "quote_unavailable" in result.message
+
+    @pytest.mark.parametrize("bid,ask,label", [
+        (0.0, 100.05, "zero bid"),
+        (99.95, 0.0, "zero ask"),
+        (float("nan"), 100.05, "nan"),
+        (99.95, float("inf"), "inf"),
+        (-1.0, 100.05, "negative"),
+    ])
+    def test_12_invalid_quote_refuses(self, bid, ask, label):
+        result, t, _, _ = run(fetcher=Fetcher(quote(bid=bid, ask=ask)))
+        assert retries(t) == [], label
+        assert "quote_invalid" in result.message
+
+    def test_13_crossed_quote_refuses(self):
+        result, t, _, _ = run(fetcher=Fetcher(quote(bid=101.0, ask=100.0)))
+        assert retries(t) == []
+        assert "quote_invalid" in result.message
+
+    @pytest.mark.parametrize("asof", [
+        None, pd.NaT,
+        pd.Timestamp("2026-09-14 17:29:59"),                 # naive
+        pd.Timestamp(NOW) + pd.Timedelta(minutes=10),        # future
+    ])
+    def test_13b_bad_provenance_refuses(self, asof):
+        result, t, _, _ = run(fetcher=Fetcher(quote(asof=asof)))
+        assert retries(t) == []
+        assert "quote_invalid" in result.message
+
+    def test_14_stale_quote_refuses(self):
+        result, t, _, _ = run(fetcher=Fetcher(quote(age_seconds=30.0)))
+        assert retries(t) == []
+        assert "quote_stale" in result.message
+
+    def test_15_wide_quote_refuses(self):
+        result, t, _, _ = run(fetcher=Fetcher(quote(bid=90.0, ask=110.0)))
+        assert retries(t) == []
+        assert "spread_too_wide" in result.message
+
+    def test_16_missing_threshold_refuses(self):
+        result, t, _, _ = run(risk_manager=RiskManager({"risk": {}}))
+        assert retries(t) == []
+        assert "spread_threshold_missing" in result.message
+
+    def test_16b_absent_risk_manager_refuses(self):
+        result, t, _, _ = run(risk_manager=None)
+        assert retries(t) == []
+        assert "spread_threshold_missing" in result.message
+
+    def test_17_crossed_and_wide_reports_the_structural_failure(self):
+        """Structure before width -- a crossed book has a NEGATIVE spread and
+        `negative <= bound` is True."""
+        result, t, _, _ = run(fetcher=Fetcher(quote(bid=110.0, ask=90.0)))
+        assert retries(t) == []
+        assert "quote_invalid" in result.message
+        assert "spread_too_wide" not in result.message
+
+    def test_18_stale_and_wide_reports_the_stale_failure(self):
+        result, t, _, _ = run(
+            fetcher=Fetcher(quote(bid=90.0, ask=110.0, age_seconds=30.0)))
+        assert retries(t) == []
+        assert "quote_stale" in result.message
+
+    def test_18b_every_refusal_logs_a_critical_incident(self):
+        for kw in (dict(fetcher=Fetcher(returns_none=True)),
+                   dict(fetcher=Fetcher(quote(bid=0.0, ask=0.0))),
+                   dict(fetcher=Fetcher(quote(age_seconds=30.0))),
+                   dict(fetcher=Fetcher(quote(bid=90.0, ask=110.0)))):
+            alerts = FakeAlerts()
+            run(alerts=alerts, **kw)
+            assert alerts.calls, kw
+
+
+# ===========================================================================
+# D. PRICE  (19-30)
+#
+# The regression cases are REAL asks observed on 2026-09-08.
+# ===========================================================================
+
+class TestPrice:
+
+    def test_19_retry_limit_equals_the_validated_ask_exactly(self):
+        _, t, _, _ = run(fetcher=Fetcher(quote(bid=99.95, ask=100.05)))
+        assert float(retries(t)[0].limit_price) == 100.05
+
+    @pytest.mark.parametrize("symbol,bid,ask,label", [
+        ("SOL/USD", 103.400, 103.477, "SOL 3dp (rounds UP under round(,2))"),
+        ("SOL/USD", 103.500, 103.534, "SOL 3dp (rounds DOWN under round(,2))"),
+        ("BTC/USD", 78440.000, 78458.668, "BTC 3dp"),
+        ("ETH/USD", 2482.900, 2483.185, "ETH 3dp (rounds DOWN)"),
+        ("SPY", 767.86, 767.89, "equity 2dp"),
+        ("META", 617.40, 618.56, "equity 2dp wide-ish"),
+        ("MSFT", 493.00, 493.18, "equity mixed dp"),
+        ("TSLA", 366.90, 367.00, "equity 0dp ask"),
+    ])
+    def test_20_24_exact_ask_preserved(self, symbol, bid, ask, label):
+        mid = (bid + ask) / 2.0
+        _, t, _, _ = run(symbol=symbol, entry=mid,
+                         fetcher=Fetcher(quote(symbol=symbol, bid=bid,
+                                               ask=ask)))
+        assert len(retries(t)) == 1, label
+        got = float(retries(t)[0].limit_price)
+        assert got == ask, f"{label}: {got} != {ask}"
+        assert got >= ask, "a BUY limit must never land below the ask"
+
+    def test_21b_the_measured_regression_would_have_broken_this(self):
+        """
+        Explicit statement of the precision finding: `round(ask, 2)` moves
+        these BELOW the ask, which would make the limit unable to execute
+        against the offer that was just validated.
+        """
+        for ask in (103.534, 2483.185, 78481.242):
+            assert round(ask, 2) < ask, f"{ask} is a genuine down-rounder"
+        _, t, _, _ = run(symbol="SOL/USD", entry=103.5,
+                         fetcher=Fetcher(quote(symbol="SOL/USD", bid=103.50,
+                                               ask=103.534)))
+        assert float(retries(t)[0].limit_price) == 103.534
+        assert float(retries(t)[0].limit_price) != 103.53
+
+    def test_25_26_no_quantization_in_the_retry_path(self):
+        """
+        No rounding of the PRICE. The method does contain a `%.2f`, but it
+        formats the spread for a log line -- so this asserts on the price
+        derivation itself rather than on the whole method, which would flag
+        that log and pass for the wrong reason.
+        """
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert "limit_price = verdict.ask" in code
+        for forbidden in ("round(", "floor", "ceil", "quantize", "Decimal"):
+            assert forbidden not in code, (
+                f"{forbidden} in the bounded retry"
+            )
+        # Between derivation and submission the price is only validated and
+        # passed through -- never recomputed. (It is also recorded on the
+        # order record, which is storage, not derivation.)
+        between = code.split("limit_price = verdict.ask", 1)[1]
+        between = between.split("LimitOrderRequest(", 1)[0]
+        for forbidden in ("limit_price *", "limit_price +", "limit_price -",
+                          "limit_price /", "limit_price = round",
+                          "limit_price = verdict"):
+            assert forbidden not in between, (
+                f"the derived price is modified ({forbidden})"
+            )
+        # ...and the request receives that exact local.
+        assert "limit_price=limit_price" in code
+
+    def test_27_no_price_increment_metadata_dependency(self):
+        code = _code_only(_read("core/order_executor.py"))
+        for forbidden in ("price_increment", "min_trade_increment",
+                          "tick_size", "get_asset", "get_all_assets",
+                          "GetAssetsRequest"):
+            assert forbidden not in code, f"{forbidden} in the executor"
+
+    def test_28_no_retry_slippage_buffer(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        for forbidden in ("slippage", "_offset_pct", "* (1.0 +", "* (1 +"):
+            assert forbidden not in code, f"{forbidden} in the retry price"
+        # ...and behaviourally: the limit is the ask, not ask*(1+x).
+        _, t, _, _ = run(fetcher=Fetcher(quote(bid=99.95, ask=100.05)))
+        assert float(retries(t)[0].limit_price) == 100.05
+
+    def test_29_retry_price_does_not_use_signal_entry_price(self):
+        """entry_price is 100.0 and the ask is 250.5 -- the limit must follow
+        the QUOTE."""
+        _, t, _, _ = run(entry=100.0,
+                         fetcher=Fetcher(quote(bid=249.5, ask=250.5)))
+        assert float(retries(t)[0].limit_price) == 250.5
+
+    def test_30_retry_price_does_not_reuse_the_original_limit(self):
+        _, t, _, _ = run(entry=100.0,
+                         fetcher=Fetcher(quote(bid=249.5, ask=250.5)))
+        initial = float(t.submitted[0].limit_price)
+        assert initial == 100.1, "initial limit is still bar-derived"
+        assert float(retries(t)[0].limit_price) != initial
+
+    def test_30b_derived_price_is_defensively_validated(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert "math.isfinite(limit_price)" in code
+        assert "limit_price <= 0.0" in code
+
+
+# ===========================================================================
+# E. POLICY  (31-36)
+# ===========================================================================
+
+class TestPolicy:
+
+    def test_31_equity_uses_15s_and_100bps(self):
+        # 15.0s exactly -> accepted; 15.001 -> stale.
+        _, t, _, _ = run(fetcher=Fetcher(quote(age_seconds=15.0)))
+        assert len(retries(t)) == 1
+        r, t2, _, _ = run(fetcher=Fetcher(quote(age_seconds=15.001)))
+        assert retries(t2) == [] and "quote_stale" in r.message
+        # exactly 100 bps -> accepted; one step over -> refused.
+        _, t3, _, _ = run(fetcher=Fetcher(quote(bid=99.5, ask=100.5)))
+        assert len(retries(t3)) == 1
+        import math as _m
+        r4, t4, _, _ = run(fetcher=Fetcher(
+            quote(bid=99.5, ask=_m.nextafter(100.5, _m.inf))))
+        assert retries(t4) == [] and "spread_too_wide" in r4.message
+
+    @pytest.mark.parametrize("pair,bound_bid,bound_ask", [
+        ("BTC/USD", 999.25, 1000.75),     # exactly 15 bps
+        ("ETH/USD", 999.25, 1000.75),     # exactly 15 bps
+        ("SOL/USD", 99.875, 100.125),     # exactly 25 bps
+    ])
+    def test_32_34_crypto_uses_300s_and_its_own_bps(self, pair, bound_bid,
+                                                    bound_ask):
+        mid = (bound_bid + bound_ask) / 2.0
+        # exactly at the bound -> accepted
+        _, t, _, _ = run(symbol=pair, entry=mid,
+                         fetcher=Fetcher(quote(symbol=pair, bid=bound_bid,
+                                               ask=bound_ask)))
+        assert len(retries(t)) == 1
+        # one representable step over -> refused
+        import math as _m
+        r, t2, _, _ = run(symbol=pair, entry=mid, fetcher=Fetcher(
+            quote(symbol=pair, bid=bound_bid,
+                  ask=_m.nextafter(bound_ask, _m.inf))))
+        assert retries(t2) == [] and "spread_too_wide" in r.message
+        # 30s is stale as equity but fresh as crypto (300s bound)
+        _, t3, _, _ = run(symbol=pair, entry=mid, fetcher=Fetcher(
+            quote(symbol=pair, bid=bound_bid, ask=bound_ask,
+                  age_seconds=30.0)))
+        assert len(retries(t3)) == 1
+
+    def test_34b_per_symbol_distinction_is_real_at_retry_time(self):
+        """One identical 20 bps book: inside SOL's 25, outside BTC's 15."""
+        bid, ask = 499.5, 500.5
+        _, sol, _, _ = run(symbol="SOL/USD", entry=500.0,
+                           fetcher=Fetcher(quote("SOL/USD", bid, ask)))
+        r, btc, _, _ = run(symbol="BTC/USD", entry=500.0,
+                           fetcher=Fetcher(quote("BTC/USD", bid, ask)))
+        assert len(retries(sol)) == 1
+        assert retries(btc) == [] and "spread_too_wide" in r.message
+
+    def test_35_unknown_crypto_pair_refuses(self):
+        cfg = {"broker": {"crypto_symbols": ["BTC/USD"]},
+               "risk": {"equity_max_spread_bps": 100,
+                        "crypto_max_spread_bps": {"BTC/USD": 15},
+                        "equity_quote_max_age_seconds": 15,
+                        "crypto_quote_max_age_seconds": 300}}
+        result, t, _, _ = run(
+            symbol="DOGE/USD", entry=0.1,
+            risk_manager=RiskManager(cfg),
+            fetcher=Fetcher(quote("DOGE/USD", 0.1000, 0.1001)))
+        assert retries(t) == []
+        assert "spread_threshold_missing" in result.message
+
+    def test_36_one_quote_drives_freshness_spread_and_price(self):
+        """
+        A fetcher that would return a DIFFERENT quote on a second call. One
+        fetch means the wide first quote decides -- a second fetch could
+        launder it.
+        """
+        seq = [quote(bid=90.0, ask=110.0),          # wide
+               quote(bid=99.95, ask=100.05)]        # narrow
+        f = Fetcher(q=lambda _s: seq.pop(0))
+        result, t, _, _ = run(fetcher=f)
+        assert f.count == 1
+        assert retries(t) == [] and "spread_too_wide" in result.message
+        assert seq, "the second quote must never have been requested"
+
+    def test_36b_the_priced_ask_is_from_the_validated_verdict(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert "verdict = assert_quote_usable(" in code
+        assert "assessment = risk_manager.check_spread(verdict)" in code
+        assert "limit_price = verdict.ask" in code
+
+    def test_36c_policy_is_reused_not_duplicated(self):
+        rm = RiskManager(POLICY_CONFIG)
+        calls = {"n": 0}
+        real = rm.check_spread
+
+        def counting(verdict):
+            calls["n"] += 1
+            return real(verdict)
+
+        rm.check_spread = counting
+        ex, t, _, _ = executor(risk_manager=rm)
+        ex.submit_order(signal(), decision(10.0))
+        assert calls["n"] == 1, "the retry consults RiskManager exactly once"
+
+
+# ===========================================================================
+# F. RETRY CAP / B3a PRESERVATION  (37-45)
+# ===========================================================================
+
+class TestRetryCapAndB3a:
+
+    def test_37_total_submissions_never_exceed_two(self):
+        for reads in ([("new", "10", "0"), ("canceled", "10", "0")],
+                      [("partially_filled", "10", "4"), ("canceled", "10", "4")],
+                      [("new", "10", "0"), ("new", "10", "0")],
+                      [("filled", "10", "10")]):
+            _, t, _, _ = run(trading=FakeTrading(reads))
+            assert len(t.submitted) <= 2, reads
+
+    def test_38_bounded_retry_never_retries(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert "self._submit_bounded_retry(" not in code
+        assert "self._submit_market_retry(" not in code
+        assert "self._reconcile_for_retry(" not in code
+
+    def test_38b_one_retry_cap_is_guarded(self):
+        ex, t, _, _ = executor()
+        res = ex.submit_order(signal(), decision(10.0))
+        rec = res.order_record
+        assert rec.order_type == "limit_retry"
+        again = ex._submit_bounded_retry(signal(), rec, 10.0, rec.trade_id)
+        assert again.success is False
+        assert "one retry per trade already used" in again.message
+        assert len(t.submitted) == 2
+
+    def test_39_partial_initial_fill_retries_only_the_remainder(self):
+        _, t, _, _ = run(trading=FakeTrading(
+            [("partially_filled", "10", "4"), ("canceled", "10", "4")]))
+        assert float(retries(t)[0].qty) == 6.0
+
+    def test_40_late_full_fill_produces_no_bounded_retry(self):
+        result, t, _, f = run(trading=FakeTrading(
+            [("partially_filled", "10", "4"), ("filled", "10", "10")]))
+        assert retries(t) == [] and f.count == 0
+        assert result.order_record.filled_qty == 10.0
+
+    def test_41_unconfirmed_cancellation_produces_no_bounded_retry(self):
+        result, t, _, f = run(trading=FakeTrading(
+            [("new", "10", "0"), ("pending_cancel", "10", "0")]))
+        assert retries(t) == [] and f.count == 0
+        assert "cancel_unconfirmed_open" in result.message
+
+    def test_42_sell_clamp_remains_intact(self):
+        _, t, _, f = run(side="sell", position=FakePosition("5"),
+                         trading=FakeTrading(
+                             [("partially_filled", "10", "4"),
+                              ("canceled", "10", "4")]))
+        assert float(retries(t)[0].qty) == 5.0
+        assert f.count == 0
+
+    def test_43_record_filled_qty_correct_across_a_bounded_retry_fill(self,
+                                                                      monkeypatch):
+        """4 on the limit plus 6 on the bounded retry must report 10."""
+        t = FakeTrading([("partially_filled", "10", "4"),
+                         ("canceled", "10", "4")], retry_status="filled")
+        ex, t, _, _ = executor(t)
+        calls = {"n": 0}
+
+        def _poll(oid, timeout):
+            calls["n"] += 1
+            return (OrderStatus.PENDING if calls["n"] == 1
+                    else OrderStatus.FILLED)
+
+        monkeypatch.setattr(ex, "_poll_for_fill", _poll)
+        res = ex.submit_order(signal(), decision(10.0))
+        assert float(retries(t)[0].qty) == 6.0
+        assert res.order_record.filled_qty == 10.0
+
+    def test_44_bounded_retry_timeout_stops(self):
+        result, t, _, _ = run()
+        assert len(t.submitted) == 2
+        assert result.success is False
+        assert "bounded limit retry not filled" in result.message
+
+    def test_45_bounded_retry_broker_rejection_stops(self):
+        result, t, _, _ = run(trading=FakeTrading(submit_raises_on=2))
+        assert len(t.submitted) == 2
+        assert result.success is False
+        assert result.order_record.status is OrderStatus.FAILED
+
+
+# ===========================================================================
+# G. PRESERVATION  (46-54)
+# ===========================================================================
+
+class TestPreservation:
+
+    def test_46_b2_decision_gate_unchanged(self):
+        import subprocess, pathlib
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        for path in ("core/spread_policy.py", "core/data_freshness.py"):
+            out = subprocess.run(
+                ["git", "diff", "--name-only", "HEAD", "--", path],
+                capture_output=True, text=True, cwd=root)
+            assert out.stdout.strip() == "", f"{path} changed in B3b"
+        gate = _code_only(RiskManager._quote_and_spread_gate)
+        assert "assert_quote_usable" in gate and "check_spread" in gate
+
+    def test_47_a3_still_applies_to_the_buy_retry(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert "_refuse_if_stale_for_new_exposure" in code
+        # ...and behaviourally, before any fetch.
+        f = Fetcher()
+        ex, t, _, _ = executor(fetcher=f)
+        stale = signal()
+        stale.market_data_asof = pd.Timestamp("2020-01-02 21:00:00+00:00")
+        with pytest.raises(StaleMarketDataError):
+            ex.submit_order(stale, decision(10.0))
+        assert t.submitted == [] and f.count == 0
+
+    def test_47b_a3_precedes_the_quote_fetch(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert code.index("_refuse_if_stale_for_new_exposure") < \
+            code.index("self._quote_fetcher(")
+
+    def test_48_initial_limit_formula_unchanged(self):
+        code = _code_only(OrderExecutor._compute_limit_price)
+        assert "current_price * (1.0 + self._offset_pct)" in code
+        assert "current_price * (1.0 - self._offset_pct)" in code
+        for token in ("bid", "ask", "mid", "quote"):
+            assert token not in code
+        _, t, _, _ = run()
+        assert float(t.submitted[0].limit_price) == 100.1
+
+    def test_49_trade_signal_quote_asof_remains_absent(self):
+        names = {f.name for f in fields(TradeSignal)}
+        assert "quote_asof" not in names
+        code = _code_only(_read("core/order_executor.py"))
+        assert "signal.quote_asof" not in code
+        # The retry quote's own provenance is logged, which is permitted.
+        assert "verdict.quote_asof" in code
+
+    def test_50_52_exit_paths_unchanged(self):
+        code = _code_only(_read("core/order_executor.py"))
+        for name in ("def close_position", "def close_all_positions",
+                     "def modify_stop"):
+            assert name in code
+        for meth in (OrderExecutor.close_position,
+                     OrderExecutor.close_all_positions,
+                     OrderExecutor.modify_stop):
+            src = _code_only(meth)
+            assert "_submit_bounded_retry" not in src
+            assert "assert_quote_usable" not in src
+            assert "check_spread" not in src
+
+    def test_53_evidence_is_injected_never_constructed(self):
+        code = _code_only(_read("core/order_executor.py"))
+        assert "_quote_fetcher" in code
+        for forbidden in ("MarketData(", "AlpacaClient(", "TradingClient",
+                          "HistoricalDataClient", "get_latest_quote",
+                          "get_stock_latest_quote", "get_crypto_latest_quote",
+                          "SpreadPolicy(", "spread_bounds_from_config",
+                          "assess_spread"):
+            assert forbidden not in code, f"{forbidden} in the executor"
+        orc = _code_only(_read("core/orchestrator.py"))
+        assert orc.count("quote_fetcher=self.market_data.get_latest_quote") == 2
+
+    def test_54_dry_run_refuses_before_any_broker_contact(self):
+        ex, t, _, f = executor(dry_run=True)
+        with pytest.raises(DryRunMutationError):
+            ex._submit_bounded_retry(signal(), _record(), 10.0, "t1")
+        assert t.submitted == [] and t.cancels == [] and f.count == 0
+
+    def test_54b_dry_run_precedes_the_quote_fetch_in_source(self):
+        code = _code_only(OrderExecutor._submit_bounded_retry)
+        assert code.index("_refuse_if_dry_run") < \
+            code.index("self._quote_fetcher(")
+
+
+# ===========================================================================
+# DEFERRED GAP -- crypto minimum order size
+#
+# NOT enforced. These tests assert the gap EXISTS so it cannot be mistaken
+# for completed validation, and so removing the gap forces this file to be
+# revisited deliberately.
+# ===========================================================================
+
+class TestDeferredCryptoMinimumOrderSize:
+    """
+    Alpaca reports a per-pair `min_order_size` (measured 2026-09-08):
+
+        BTC/USD  ~1.2593e-05
+        ETH/USD  ~4.00272e-04
+        SOL/USD  ~9.594166e-03
+
+    R2-B3a's reconciliation can produce a positive remainder BELOW one of
+    these, and neither B3a nor B3b checks it -- the broker would reject the
+    retry at submission. So quantity CORRECTNESS is validated; quantity
+    ADMISSIBILITY is not.
+
+    NEXT STEP: an R2-B3c that resolves `min_order_size` per pair (read-only
+    `TradingClient.get_asset`, injected as a resolver, never constructed in
+    the executor) and refuses -- or reports -- a sub-minimum remainder rather
+    than submitting it. It belongs with quantity, so it is closer to B3a than
+    to B3b.
+    """
+
+    #: Measured, for whoever implements the check.
+    MEASURED_MINIMUMS = {"BTC/USD": 1.2593e-05, "ETH/USD": 4.00272e-04,
+                         "SOL/USD": 9.594166e-03}
+
+    def test_minimum_order_size_is_not_yet_enforced(self):
+        """
+        Deliberate NEGATIVE test. A sub-minimum SOL remainder is still
+        submitted, because nothing checks it. When B3c lands this must flip
+        to assert a refusal.
+        """
+        remainder = 0.005          # below SOL's ~0.0096 minimum
+        assert remainder < self.MEASURED_MINIMUMS["SOL/USD"]
+        t = FakeTrading([("partially_filled", "0.105", "0.1"),
+                         ("canceled", "0.105", "0.1")])
+        _, t, _, _ = run(symbol="SOL/USD", entry=100.0, qty=0.105,
+                         trading=t,
+                         fetcher=Fetcher(quote("SOL/USD", 99.95, 100.05)))
+        assert len(retries(t)) == 1
+        assert float(retries(t)[0].qty) == pytest.approx(0.005)
+        # THE GAP: this quantity is below the venue minimum and is submitted
+        # anyway. Not a bug introduced by B3b -- an unclosed gap it inherits.
+
+    def test_no_minimum_order_size_check_exists_anywhere(self):
+        """Guards against a half-done implementation that looks complete."""
+        for path in ("core/order_executor.py", "core/risk_manager.py",
+                     "core/spread_policy.py"):
+            code = _code_only(_read(path))
+            for token in ("min_order_size", "min_trade_increment",
+                          "minimum_order"):
+                assert token not in code, (
+                    f"{token} appears in {path}: if minimum-order-size "
+                    f"validation has landed, flip "
+                    f"test_minimum_order_size_is_not_yet_enforced"
+                )
+
+    def test_the_gap_is_documented_where_an_operator_will_see_it(self):
+        assert "min_order_size" in _read("core/order_executor.py"), (
+            "the deferred gap must be recorded in the executor docstring"
+        )
+
+
+# ===========================================================================
+# POSITIVE CONTROLS
+# ===========================================================================
+
+class TestPositiveControls:
+
+    def test_a_clean_fill_needs_no_retry_and_no_quote(self):
+        result, t, _, f = run(trading=FakeTrading([("filled", "10", "10")]))
+        assert result.success is True
+        assert retries(t) == [] and f.count == 0 and t.cancels == []
+
+    def test_the_bounded_retry_is_genuinely_reachable(self):
+        _, t, _, f = run()
+        assert len(retries(t)) == 1 and f.count == 1
+
+    def test_real_observed_books_all_permit_a_retry(self):
+        """Live measurements from 2026-09-08 -- every one is legitimate
+        market data and must not be refused."""
+        cases = [
+            ("SPY", 767.86, 767.89), ("QQQ", 720.28, 720.32),
+            ("NVDA", 226.53, 226.55), ("AAPL", 316.12, 316.16),
+            ("BTC/USD", 78436.694, 78449.100),
+            ("ETH/USD", 2481.172, 2482.000),
+            ("SOL/USD", 103.400, 103.477),
+        ]
+        for sym, bid, ask in cases:
+            mid = (bid + ask) / 2.0
+            _, t, _, _ = run(symbol=sym, entry=mid,
+                             fetcher=Fetcher(quote(sym, bid, ask)))
+            assert len(retries(t)) == 1, f"{sym} refused"
+            assert float(retries(t)[0].limit_price) == ask

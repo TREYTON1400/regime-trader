@@ -184,6 +184,74 @@ class FakeAlerts:
         self.calls.append((str(error), context))
 
 
+class FakeRiskManager:
+    """
+    Supplies exactly what the bounded BUY retry needs from RiskManager
+    (R2-B3b): the resolved quote-age bounds and the B2 spread policy. Backed
+    by the REAL RiskManager so no policy is duplicated in the fake.
+    """
+
+    def __init__(self):
+        from core.risk_manager import RiskManager
+        self._rm = RiskManager({
+            "broker": {"crypto_symbols": ["BTC/USD", "ETH/USD", "SOL/USD"]},
+            "risk": {"equity_max_spread_bps": 100,
+                     "crypto_max_spread_bps": {"BTC/USD": 15, "ETH/USD": 15,
+                                               "SOL/USD": 25},
+                     "equity_quote_max_age_seconds": 15,
+                     "crypto_quote_max_age_seconds": 300},
+        })
+        self.spread_calls = 0
+
+    def quote_age_bounds(self):
+        return self._rm.quote_age_bounds()
+
+    def check_spread(self, verdict):
+        self.spread_calls += 1
+        return self._rm.check_spread(verdict)
+
+
+class QuoteFetcher:
+    """Counting execution-time quote fetcher for the bounded BUY retry."""
+
+    def __init__(self, quote=None, raises=None, returns_none=False):
+        self.calls = []
+        self._quote = quote
+        self._raises = raises
+        self._none = returns_none
+
+    def __call__(self, symbol):
+        self.calls.append(symbol)
+        if self._raises is not None:
+            raise self._raises
+        if self._none:
+            return None
+        if callable(self._quote):
+            return self._quote(symbol)
+        return self._quote if self._quote is not None else make_quote(symbol)
+
+    @property
+    def count(self):
+        return len(self.calls)
+
+
+def make_quote(symbol="SPY", bid=99.95, ask=100.05, age_seconds=1.0):
+    """
+    A structurally valid, fresh, NARROW execution-time Quote.
+
+    10 bps on a $100 mid -- inside every configured bound (equity 100,
+    BTC/ETH 15, SOL 25) so the default never sits near a boundary. An
+    earlier default of 99.0/100.0 was 100.5 bps and tripped the equity
+    bound, silently turning every B3a retry test into a spread refusal.
+    """
+    from core.market_data import Quote
+    mid = (ask + bid) / 2.0
+    return Quote(symbol=symbol, bid=bid, ask=ask, mid=mid, spread=ask - bid,
+                 spread_pct=(ask - bid) / mid if mid > 0 else float("nan"),
+                 quote_asof=pd.Timestamp(NOW) - pd.Timedelta(
+                     seconds=age_seconds))
+
+
 #: order_timeout_seconds=0 makes `_poll_for_fill` return PENDING without
 #: performing a single read, so the scripted `reads` sequence below belongs
 #: entirely to reconciliation. With a non-zero timeout the poll loop consumes
@@ -193,16 +261,31 @@ CONFIG = {"broker": {"order_timeout_seconds": 0, "retry_as_market": True,
                      "limit_order_offset_pct": 0.001}}
 
 
+_SENTINEL = object()
+
+
 def executor(trading, *, position=None, position_raises=None,
-             retry_as_market=True, dry_run=False, alerts=None):
+             retry_as_market=True, dry_run=False, alerts=None,
+             fetcher=_SENTINEL, risk_manager=_SENTINEL):
+    """
+    R2-B3b: a BUY retry now needs an execution-time quote fetcher and the
+    RiskManager that owns the B1/B2 bounds. Both default to working fakes so
+    B3a's quantity/order-state tests still exercise a real retry.
+    """
     client = FakeClient(trading, position=position,
                         position_raises=position_raises)
     cfg = {"broker": dict(CONFIG["broker"],
                           retry_as_market=retry_as_market)}
-    ex = OrderExecutor(client, None, config=cfg, dry_run=dry_run,
+    if fetcher is _SENTINEL:
+        fetcher = QuoteFetcher()
+    if risk_manager is _SENTINEL:
+        risk_manager = FakeRiskManager()
+    ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
                        now_fn=lambda: NOW,
                        alert_manager=alerts if alerts is not None
-                       else FakeAlerts())
+                       else FakeAlerts(),
+                       quote_fetcher=fetcher)
+    ex._test_fetcher = fetcher
     return ex, client
 
 
@@ -223,6 +306,13 @@ def run(trading, *, side="buy", qty=10.0, **kw):
     ex, client = executor(trading, **kw)
     result = ex.submit_order(signal(side=side), decision(qty))
     return result, trading, client
+
+
+def run_ex(trading, *, side="buy", qty=10.0, **kw):
+    """Like `run` but also returns the executor, for fetch-count assertions."""
+    ex, client = executor(trading, **kw)
+    result = ex.submit_order(signal(side=side), decision(qty))
+    return result, trading, client, ex
 
 
 def retries(trading):
@@ -563,20 +653,19 @@ class TestSellOvershoot:
 
 class TestRetrySubmission:
 
-    def test_18_buy_still_reaches_an_unpriced_market_order(self):
+    def test_18_buy_reaches_a_bounded_limit_retry(self):
         """
-        EXPLICIT B3b BOUNDARY. B3a fixed quantity and order state only. The
-        BUY retry is still unpriced, so it can still cross the book at any
-        price. This test exists so that remaining exposure is visible in the
-        suite rather than only in a docstring -- when B3b lands it must flip
-        to assert a bounded LimitOrderRequest.
+        FLIPPED BY R2-B3b. This previously asserted the BUY retry was still
+        an unpriced MarketOrderRequest -- it existed to keep that exposure
+        visible in the suite. B3b closes it: BUY now submits a
+        LimitOrderRequest priced at the validated ask.
         """
         t = FakeTrading(reads=[("new", "10", "0"), ("canceled", "10", "0")])
         _, t, _ = run(t, side="buy")
-        assert isinstance(retries(t)[0], MarketOrderRequest), (
-            "still unpriced -- R2-B3b owns bounding this"
-        )
-        assert not isinstance(retries(t)[0], LimitOrderRequest)
+        retry = retries(t)[0]
+        assert isinstance(retry, LimitOrderRequest)
+        assert not isinstance(retry, MarketOrderRequest)
+        assert float(retry.limit_price) == 100.05, "the validated ask"
 
     def test_19_sell_reaches_a_market_order_after_reconciliation(self):
         t = FakeTrading(reads=[("new", "10", "0"), ("canceled", "10", "0")])
@@ -613,11 +702,18 @@ class TestRetrySubmission:
         ex, _ = executor(t)
         result = ex.submit_order(signal(), decision(10.0))
         rec = result.order_record
-        assert rec.order_type == "market"
-        again = ex._submit_market_retry(signal(), rec, 10.0,
-                                        AlpacaSide.BUY, rec.trade_id)
+        assert rec.order_type == "limit_retry", (
+            "a BUY retry is now a bounded limit order"
+        )
+        # A direct second bounded retry is refused by the cap...
+        again = ex._submit_bounded_retry(signal(), rec, 10.0, rec.trade_id)
         assert again.success is False
         assert "one retry per trade already used" in again.message
+        # ...and the unpriced market path refuses a BUY outright.
+        market = ex._submit_market_retry(signal(), rec, 10.0,
+                                         AlpacaSide.BUY, rec.trade_id)
+        assert market.success is False
+        assert "SELL-only" in market.message
         assert len(t.submitted) == 2, "no third submission"
 
     def test_22_retry_timeout_stops(self):
@@ -695,19 +791,47 @@ def _dummy_record():
 class TestPreservation:
 
     def test_25_b2_decision_gate_unchanged(self):
-        for path in ("core/risk_manager.py", "core/spread_policy.py",
-                     "core/data_freshness.py"):
-            import subprocess, pathlib
+        """
+        R2-B3b adds ONE narrow read accessor to RiskManager
+        (`quote_age_bounds`) so the executor can reuse the bounds it already
+        resolved. No policy moved, and spread_policy/data_freshness stay
+        byte-identical.
+        """
+        import subprocess, pathlib
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        for path in ("core/spread_policy.py", "core/data_freshness.py"):
             out = subprocess.run(
                 ["git", "diff", "--name-only", "HEAD", "--", path],
-                capture_output=True, text=True,
-                cwd=str(pathlib.Path(__file__).resolve().parent.parent))
-            assert out.stdout.strip() == "", f"{path} changed in B3a"
+                capture_output=True, text=True, cwd=root)
+            assert out.stdout.strip() == "", f"{path} changed in B3b"
 
-    def test_26_a3_retry_time_provenance_check_unchanged(self):
-        code = _code_only(inspect.getsource(OrderExecutor._submit_market_retry))
-        assert "_refuse_if_stale_for_new_exposure" in code
-        assert "alpaca_OrderSide.BUY" in code, "still BUY-only"
+        from core.risk_manager import RiskManager
+        import inspect
+        # The decision-time gate itself is untouched...
+        gate = _code_only(inspect.getsource(
+            RiskManager._quote_and_spread_gate))
+        assert "assert_quote_usable" in gate and "check_spread" in gate
+        # ...and the addition exposes only the two age bounds.
+        acc = _code_only(inspect.getsource(RiskManager.quote_age_bounds))
+        assert "_equity_quote_max_age" in acc
+        assert "_spread_policy" not in acc, (
+            "the accessor must not expose the whole risk configuration"
+        )
+
+    def test_26_a3_retry_time_provenance_check_moved_with_the_buy_path(self):
+        """
+        A3 gates exposure-INCREASING mutations. B3b moved the BUY retry to
+        `_submit_bounded_retry`, so the check moved with it; leaving a
+        BUY-only branch in the now SELL-only market retry would have been
+        dead safety code that looked active.
+        """
+        bounded = _code_only(
+            inspect.getsource(OrderExecutor._submit_bounded_retry))
+        assert "_refuse_if_stale_for_new_exposure" in bounded
+        market = _code_only(
+            inspect.getsource(OrderExecutor._submit_market_retry))
+        assert "_refuse_if_stale_for_new_exposure" not in market
+        assert "alpaca_OrderSide.SELL" in market, "market retry is SELL-only"
 
     def test_26b_a3_backstop_still_fires_at_retry_time(self):
         """A stale decision must not reach the retry even now."""
@@ -730,14 +854,25 @@ class TestPreservation:
         _, t, _ = run(t)
         assert float(t.submitted[0].limit_price) == 100.1   # 100 * 1.001
 
-    def test_28_no_quote_fetch_added_to_the_executor(self):
+    def test_28_quote_evidence_is_injected_never_constructed(self):
+        """
+        B3b gives the executor an execution-time quote -- through an injected
+        callable. It must still never build a MarketData, a data client, or a
+        second spread policy, and must not name get_latest_quote (the
+        Orchestrator does that when injecting).
+        """
         code = _code_only(_read("core/order_executor.py"))
-        for token in ("get_latest_quote", "assert_quote_usable",
-                      "assess_spread", "SpreadPolicy", "quote_asof",
-                      "QuoteVerdict", "spread"):
-            assert token not in code.lower(), (
-                f"{token} reached the executor; that is R2-B3b"
-            )
+        assert "_quote_fetcher" in code
+        assert "assert_quote_usable" in code
+        for forbidden in ("MarketData(", "AlpacaClient(", "TradingClient",
+                          "HistoricalDataClient", "get_latest_quote",
+                          "get_stock_latest_quote", "get_crypto_latest_quote",
+                          "get_asset", "get_all_assets",
+                          "spread_bounds_from_config", "assess_spread",
+                          "SpreadPolicy("):
+            assert forbidden not in code, f"{forbidden} in the executor"
+        # Spread policy is reused as BEHAVIOUR, via RiskManager.
+        assert "check_spread(verdict)" in code
 
     def test_29_trade_signal_quote_asof_still_absent(self):
         names = {f.name for f in fields(TradeSignal)}
@@ -769,23 +904,35 @@ class TestPreservation:
 # B3b BOUNDARY -- STILL OPEN, DELIBERATELY VISIBLE
 # ===========================================================================
 
-class TestB3bBoundaryStillOpen:
+class TestB3bBoundaryClosed:
+    """
+    Was TestB3bBoundaryStillOpen. B3b closed it: the BUY retry is now priced.
+    These pin the closure so it cannot silently regress to an unpriced order.
+    """
 
-    def test_buy_retry_is_still_unpriced(self):
+    def test_buy_retry_is_priced(self):
         t = FakeTrading(reads=[("new", "10", "0"), ("canceled", "10", "0")])
         _, t, _ = run(t)
         retry = retries(t)[0]
-        assert isinstance(retry, MarketOrderRequest)
-        assert getattr(retry, "limit_price", None) is None
+        assert isinstance(retry, LimitOrderRequest)
+        assert retry.limit_price is not None
+        assert float(retry.limit_price) > 0
 
-    def test_the_open_exposure_is_documented(self):
+    def test_no_unpriced_buy_path_remains(self):
         src = _read("core/order_executor.py")
-        assert "STILL OPEN -- OWNED BY R2-B3b" in src
-        assert "UNPRICED MarketOrderRequest" in src
+        assert "STILL OPEN -- OWNED BY R2-B3b" not in src, (
+            "the boundary is closed; the stale marker must be gone"
+        )
+        market = _code_only(
+            inspect.getsource(OrderExecutor._submit_market_retry))
+        assert "alpaca_OrderSide.SELL" in market
 
     def test_equity_quote_bound_is_still_shorter_than_the_timeout(self):
-        """The B2/B3b seam: a decision-time quote can age out mid-flight, and
-        nothing yet replaces it before the retry."""
+        """
+        Still true, and now load-bearing in the other direction: the bounded
+        retry RE-FETCHES, so the 15s bound is what forces a fresh quote
+        rather than a reused stale one.
+        """
         import yaml
         cfg = yaml.safe_load(_read("config/settings.yaml"))
         assert (cfg["risk"]["equity_quote_max_age_seconds"]

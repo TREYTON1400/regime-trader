@@ -757,6 +757,28 @@ class RiskManager:
             policy=self._spread_policy,
         )
 
+    def quote_age_bounds(self) -> "tuple[Optional[float], Optional[float]]":
+        """
+        The resolved (equity, crypto) quote-age bounds, in seconds.
+
+        Added by R2-B3b so `OrderExecutor` can validate an execution-time
+        quote against the SAME bounds this RiskManager resolved at
+        construction, without reaching into private attributes and without
+        re-ingesting config independently -- two copies of a safety bound is
+        how they drift.
+
+        Deliberately narrow: it exposes these two numbers and nothing else of
+        the risk configuration. Spread policy is NOT exposed here, because
+        `check_spread` already provides it as behaviour rather than as data,
+        which keeps RiskManager the single spread-policy authority.
+
+        Returns:
+            (equity_max_age_seconds, crypto_max_age_seconds), or (None, None)
+            when the gate could not be configured -- in which case a caller
+            must refuse rather than substitute its own numbers.
+        """
+        return (self._equity_quote_max_age, self._crypto_quote_max_age)
+
     # ------------------------------------------------------------------
     # Execution-quote gate (R2-B2b)
     # ------------------------------------------------------------------

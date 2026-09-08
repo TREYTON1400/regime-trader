@@ -52,10 +52,14 @@ bad feed or a wide market must never trap the bot in exposure it is trying
 to shed. That is sound only because the strategy is long-only; the no-SHORT
 assumption is pinned in tests/test_quote_gate.py.
 
-`core/order_executor.py` remains untouched. B2 guarantees quote and spread
-quality at RiskDecision time only -- limit pricing, the 30s timeout and the
-unpriced market retry are unchanged, and execution-time retry protection
-belongs to R2-B3.
+`core/order_executor.py` is no longer untouched either. R2-B3a made the
+post-timeout retry reconcile against the broker before retrying (confirmed
+cancellation, broker-confirmed remaining quantity, SELL position clamp), and
+R2-B3b replaced the unpriced BUY market retry with a bounded limit order
+priced at a freshly validated ask. So execution-time protection has landed;
+what remains deferred is the INITIAL limit price, which is still derived from
+the bar close rather than the B2 quote (a separate R2-B4 decision), and
+crypto minimum-order-size validation.
 """
 
 import ast
@@ -795,10 +799,16 @@ class TestBehaviorPreservation:
         the retrieval layer.
         """
         orc = _code_only(_read("core/orchestrator.py"))
-        assert "quote_fetcher=self.market_data.get_latest_quote" in orc
-        assert orc.count("get_latest_quote") == 1, (
-            "one injection point; a second would mean a second fetch path"
+        # TWO injection points since R2-B3b, one per consumer: RiskManager
+        # validates the DECISION-time quote, OrderExecutor validates a FRESH
+        # EXECUTION-time quote before a bounded retry. Both receive the same
+        # narrow callable; neither builds its own.
+        assert orc.count("quote_fetcher=self.market_data.get_latest_quote") == 2
+        assert orc.count("get_latest_quote") == 2, (
+            "exactly two injection points; a third would mean a third fetch "
+            "path"
         )
+        # Neither consumer names it -- both hold an opaque callable.
         for path in ("core/risk_manager.py", "core/order_executor.py",
                      "core/hmm_engine.py", "core/regime_strategies.py",
                      "core/position_tracker.py", "core/backtester.py"):
@@ -950,14 +960,16 @@ class TestBehaviorPreservation:
             bad, port)
         assert (bad.bid, bad.ask) == (0.0, 0.0)
 
-    def test_42_order_executor_unchanged(self):
+    def test_42_order_executor_quote_use_is_retry_time_only(self):
+        """
+        B0 forbade every quote token in the executor; R2-B3b legitimately
+        adds execution-time validation for the bounded BUY retry. What stays
+        absent is quote RETRIEVAL and the B0 derived field `spread_pct`.
+        """
         code = _code_only(_read("core/order_executor.py"))
-        for token in ("get_latest_quote", "quote_asof", "Quote",
-                      "spread_pct", "StaleQuoteError", "InvalidQuoteError"):
-            assert token not in code, (
-                f"{token} reached the executor in B0; the quote backstop is "
-                f"R2-B3"
-            )
+        assert "assert_quote_usable" in code
+        for token in ("get_latest_quote", "spread_pct", "MarketData("):
+            assert token not in code, f"{token} reached the executor"
 
     def test_43_orchestrator_decision_methods_unchanged(self):
         from core.orchestrator import Orchestrator

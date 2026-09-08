@@ -530,13 +530,20 @@ class TestShippedConfig:
         assert sp.EQUITY_MAX_SPREAD_BPS == 100.0
 
         for path in ("core/data_freshness.py", "core/market_data.py",
-                     "core/order_executor.py", "core/alerts.py",
-                     "core/trading_calendar.py"):
+                     "core/alerts.py", "core/trading_calendar.py"):
             code = _code_only(_read(path))
             for token in ("equity_max_spread_bps", "crypto_max_spread_bps",
                           "EQUITY_MAX_SPREAD_BPS", "SpreadPolicy",
                           "assess_spread"):
                 assert token not in code, f"{token} leaked into {path}"
+        # R2-B3b: the executor consumes the policy as BEHAVIOUR, via
+        # RiskManager.check_spread -- it never defines or ingests a threshold.
+        ex = _code_only(_read("core/order_executor.py"))
+        assert "check_spread(verdict)" in ex
+        for token in ("equity_max_spread_bps", "crypto_max_spread_bps",
+                      "EQUITY_MAX_SPREAD_BPS", "assess_spread",
+                      "spread_bounds_from_config", "SpreadPolicy("):
+            assert token not in ex, f"{token} leaked into the executor"
 
         # settings.yaml carries exactly one equity and one crypto spread
         # policy, under bps-named keys.
@@ -797,13 +804,17 @@ class TestB2Activated:
         assert decision.approved is False
         assert decision.reason == RejectionReason.SPREAD_TOO_WIDE
 
-    def test_47_order_executor_untouched(self):
-        """B2a must not touch the executor at all. The quote/spread backstop
-        at the execution boundary is R2-B3."""
+    def test_47_executor_reuses_the_policy_and_never_redefines_it(self):
+        """
+        Was "executor untouched" (true of B2a). R2-B3b's bounded retry
+        consults the policy through RiskManager, so there is still exactly
+        one spread-policy authority.
+        """
         code = _code_only(_read("core/order_executor.py"))
-        for token in ("spread", "spreadpolicy", "assess_spread",
-                      "get_latest_quote", "quoteverdict"):
-            assert token not in code.lower(), f"{token} reached the executor"
+        assert "check_spread(verdict)" in code
+        for token in ("assess_spread", "SpreadPolicy(",
+                      "spread_bounds_from_config", "get_latest_quote"):
+            assert token not in code, f"{token} reached the executor"
 
 
 # ===========================================================================

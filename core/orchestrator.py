@@ -362,6 +362,13 @@ class Orchestrator:
             # partial-fill remainder, where the broker position may no longer
             # match intent. Not used for ordinary rejections.
             alert_manager=self.alert_manager,
+            # Execution-time evidence for the bounded BUY retry (R2-B3b).
+            # Same narrow contract RiskManager receives -- symbol -> Quote --
+            # so the executor can re-validate a FRESH quote when the initial
+            # limit times out, rather than crossing the book unpriced. The
+            # executor holds an opaque callable and never names
+            # get_latest_quote itself.
+            quote_fetcher=self.market_data.get_latest_quote,
         )
 
         self.dashboard = TerminalDashboard(self.config)
