@@ -1295,7 +1295,7 @@ class OrderExecutor:
             symbol=signal.symbol,
             qty=shares,
             side=alpaca_side,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(signal.symbol),
             limit_price=limit_price,
         )
 
@@ -1494,7 +1494,7 @@ class OrderExecutor:
             symbol=signal.symbol,
             qty=shares,
             side=alpaca_side,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(signal.symbol),
             limit_price=limit_price,
             order_class=OrderClass.BRACKET,
             take_profit=TakeProfitRequest(limit_price=take_profit),
@@ -1770,7 +1770,7 @@ class OrderExecutor:
             symbol=symbol,
             qty=qty,
             side=close_side,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(symbol),
         )
 
         try:
@@ -1972,6 +1972,42 @@ class OrderExecutor:
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _time_in_force_for(symbol: str) -> TimeInForce:
+        """Return the correct TimeInForce for the given symbol.
+
+        Crypto trading (Alpaca) accepts gtc and ioc only -- day is
+        rejected server-side. Verified against alpaca-py 0.43.4
+        enums.py:235. GTC is chosen over IOC to preserve the
+        cancel-then-reconcile design in _reconcile_for_retry: under
+        IOC an order is terminal within milliseconds, making
+        _poll_for_fill's timeout window decorative and B3b's bounded
+        retry the normal path rather than the exception.
+
+        GTC orphan risk: unlike DAY, a GTC crypto order does not
+        expire at session close, and crypto trades 24/7. If the
+        process dies between submission and reconciliation, a GTC
+        order can rest at the venue indefinitely. Startup does not
+        currently sweep working orders. This is a known open item.
+
+        Equity orders retain the previous day-order behaviour
+        unchanged.
+
+        This is the ONLY place an unbranched time-in-force literal may
+        appear; every OrderRequest construction routes through here, and
+        tests/test_time_in_force.py enforces that.
+        """
+        # Imported locally, matching every other _is_crypto call site in
+        # this module, so the execution layer keeps no module-level
+        # dependency on the retrieval layer.
+        from core.market_data import MarketData
+
+        return (
+            TimeInForce.GTC
+            if MarketData._is_crypto(symbol)
+            else TimeInForce.DAY
+        )
 
     def _compute_limit_price(self, current_price: float, side: str) -> float:
         """
@@ -2299,7 +2335,7 @@ class OrderExecutor:
             symbol=signal.symbol,
             qty=shares,
             side=alpaca_OrderSide.BUY,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(signal.symbol),
             limit_price=limit_price,
         )
 
@@ -2432,7 +2468,7 @@ class OrderExecutor:
             symbol=signal.symbol,
             qty=shares,
             side=alpaca_side,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(signal.symbol),
         )
 
         try:
@@ -2556,7 +2592,7 @@ class OrderExecutor:
             symbol=symbol,
             qty=qty,
             side=alpaca_side,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(symbol),
         )
         try:
             order = self._client._with_retry(
@@ -2621,7 +2657,7 @@ class OrderExecutor:
             symbol=symbol,
             qty=qty,
             side=alpaca_side,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self._time_in_force_for(symbol),
             limit_price=limit_price,
         )
         try:
@@ -2802,7 +2838,7 @@ class OrderExecutor:
                     symbol=sym,
                     notional=round(dollar_val, 2),
                     side=alpaca_side,
-                    time_in_force=TimeInForce.DAY,
+                    time_in_force=self._time_in_force_for(sym),
                 )
                 order = self._client._with_retry(
                     self._client._trading.submit_order,

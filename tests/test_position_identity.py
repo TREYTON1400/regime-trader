@@ -64,6 +64,7 @@ import socket
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Optional
 
 import numpy as np
@@ -1054,24 +1055,81 @@ class TestPreservation:
             code = _code_only(_read(path))
             assert "asset_id" not in code, path
 
-    def test_66c_close_position_and_bracket_untouched(self):
-        import subprocess
-        head = subprocess.run(
-            ["git", "show", "HEAD:core/order_executor.py"],
-            cwd=str(_repo_root()), capture_output=True, text=True,
-            check=True).stdout
+    def test_66c_b7_symbol_resolution_invariant(self):
+        """
+        Replaces `test_66c_close_position_and_bracket_untouched`, a scope
+        tripwire that AST-compared four order-path functions against
+        `git show HEAD:core/order_executor.py`.
 
-        def fn(src, name):
-            tree = ast.parse(src)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.FunctionDef) and node.name == name:
-                    return ast.unparse(node)
-            raise AssertionError(name)
+        That assertion could only ever detect an UNCOMMITTED edit: it
+        compared the working tree to HEAD, so it self-cleared the moment a
+        change was committed and could never catch a regression. It served
+        its purpose while B7 was in flight -- proving B7 did not touch the
+        order path -- and then became a permanent obstacle to any later
+        change to those functions. F1 (asset-class time-in-force) was the
+        first legitimate such change, and it tripped this test for a reason
+        that had nothing to do with symbol identity.
 
-        current = _read("core/order_executor.py")
-        for name in ("close_position", "submit_bracket_order",
-                     "_compute_limit_price", "submit_order"):
-            assert fn(head, name) == fn(current, name), name
+        What the tripwire was standing in for is pinned here as BEHAVIOUR
+        instead. The B7 invariant has two halves that point in OPPOSITE
+        directions:
+
+          * ORDERS carry the CANONICAL tradable pair -- `BTC/USD`. The
+            order endpoint rejects `BTCUSD`.
+          * POSITION LOOKUPS carry the BROKER held-asset id -- `BTCUSD`.
+            `/v2/positions/BTC/USD` 404s on the extra path segment.
+
+        `TestSellRetryClamp` covers the lookup half thoroughly. Nothing
+        covered the order half, which is what this pins: an order-submitting
+        path must NOT translate, and the module must translate in exactly
+        one place.
+        """
+        class _Trading:
+            def __init__(self):
+                self.submitted = []
+
+            def submit_order(self, order_data=None):
+                self.submitted.append(order_data)
+                return SimpleNamespace(id="o1", status="filled",
+                                       qty=getattr(order_data, "qty", 0),
+                                       filled_qty=getattr(order_data, "qty", 0),
+                                       filled_avg_price=100.0)
+
+            def get_order_by_id(self, oid):
+                return SimpleNamespace(id=oid, status="filled", qty="1",
+                                       filled_qty="1", filled_avg_price=100.0)
+
+        class _SubmittingClient(FakeClient):
+            def __init__(self, held):
+                super().__init__(position_map=held)
+                self._trading = _Trading()
+
+            def _with_retry(self, fn, *a, **k):
+                return fn(*a, **k)
+
+        held = SimpleNamespace(qty=2.0, side="long")
+        for canonical in CRYPTO:
+            client = _SubmittingClient({canonical: held})
+            ex = _executor(client)
+            ex.close_position(canonical, reason="test")
+
+            assert client._trading.submitted, f"{canonical}: nothing submitted"
+            req = client._trading.submitted[0]
+            assert req.symbol == canonical, (
+                f"an ORDER must carry the canonical tradable pair; got "
+                f"{req.symbol!r} for {canonical!r}")
+            assert "/" in req.symbol, (
+                "the slash form is what the order endpoint accepts")
+
+        # Exactly one translation point in the module: the position lookup
+        # inside _clamp_sell_retry_qty. An order path that started calling
+        # _broker_symbol would be sending a held-asset id to the order
+        # endpoint, which is the inverse of the B7 defect.
+        code = _code_only(_read("core/order_executor.py"))
+        assert code.count("_broker_symbol(") == 1, (
+            "broker-form translation must happen in exactly one place")
+        assert "_broker_symbol(symbol, self._symbol_map)" in _code_only(
+            OrderExecutor._clamp_sell_retry_qty)
 
     def test_67_no_live_network(self):
         with pytest.raises(AssertionError):
