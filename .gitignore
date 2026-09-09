@@ -16,5 +16,6 @@ data/
 *.pkl
 .venv/
 state_snapshot.json
+/state/
 regime_trader.pid
 /audit_report.md

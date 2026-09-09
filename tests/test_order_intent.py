@@ -52,6 +52,52 @@ def _repo_root() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parent.parent
 
 
+#: Modules that talk to the broker or drive order submission. None may reach
+#: the identity or journal layer, directly or transitively. `alpaca_client`
+#: is included despite its F17-3b account-identity accessor: supplying an
+#: account UUID does not make it a journal consumer.
+BROKER_FACING = (
+    "order_executor", "orchestrator", "alpaca_client",
+    "market_data", "risk_manager", "position_tracker",
+)
+
+
+def _core_import_graph() -> dict:
+    """
+    Direct `core.*` import edges for every module in `core/`, from the AST.
+
+    Parsed rather than grepped: a name inside a comment or docstring is not
+    an import, and a function-local import -- which this repository uses
+    deliberately -- still is.
+    """
+    graph = {}
+    for path in sorted((_repo_root() / "core").glob("*.py")):
+        deps = set()
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                parts = node.module.split(".")
+                if parts[0] == "core" and len(parts) > 1:
+                    deps.add(parts[1])
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if parts[0] == "core" and len(parts) > 1:
+                        deps.add(parts[1])
+        graph[path.stem] = deps
+    return graph
+
+
+def _reachable(graph: dict, start: str) -> set:
+    """Every core module reachable from *start*, transitively."""
+    seen, stack = set(), [start]
+    while stack:
+        for dep in graph.get(stack.pop(), ()):
+            if dep not in seen:
+                seen.add(dep)
+                stack.append(dep)
+    return seen
+
+
 # ---------------------------------------------------------------------------
 # Offline guards
 # ---------------------------------------------------------------------------
@@ -705,53 +751,72 @@ class TestNotWired:
     that, so wiring cannot arrive without a deliberate test change.
     """
 
-    #: Pure modules permitted to import the identity because they are
-    #: themselves unwired, and each pins its own no-wiring assertions.
+    #: Pure, unwired modules permitted to import the identity. Each pins its
+    #: own no-wiring assertions.
     #:
-    #: F17-3a's record model MUST import it: `new_prepared_record` calls
-    #: `encode_client_order_id` as the validation gate, which is the only
-    #: thing preventing a directly-constructed `OrderIntent` from reaching a
-    #: journal record. Adding it here was the "deliberate test change" this
-    #: class's docstring anticipates -- see
-    #: tests/test_mutation_journal_record.py::TestNotWired.
-    PURE_UNWIRED_IMPORTERS = {"mutation_journal_record.py"}
+    #: `mutation_journal_record` (F17-3a) MUST import it: `new_prepared_record`
+    #: calls `encode_client_order_id` as the validation gate, which is the
+    #: only thing preventing a directly-constructed `OrderIntent` from
+    #: reaching a journal record.
+    #:
+    #: `mutation_journal` (F17-3b) MUST import it for one constant --
+    #: `CLIENT_ORDER_ID_SCHEMA`, written into the journal header so a reader
+    #: can tell which identity schema a stored record belongs to.
+    PURE_UNWIRED_IMPORTERS = {"mutation_journal_record", "mutation_journal"}
 
-    def test_48_no_wired_production_module_imports_order_intent(self):
+    def test_48_no_wired_production_module_reaches_order_intent(self):
         """
-        The identity must not reach any module that submits orders.
+        The identity must not reach any module that submits orders --
+        DIRECTLY OR TRANSITIVELY.
 
-        Narrowed from "no production module at all" to name the exception
-        explicitly, which is stronger: the order-path modules below are now
-        asserted individually rather than relying on a repository-wide
-        emptiness that any future pure module would break.
+        Checked on the IMPORT GRAPH rather than by substring, which closes
+        the hole the earlier version had: a broker-facing module importing
+        `mutation_journal` would have acquired `order_intent` indirectly
+        while containing no occurrence of that name at all.
         """
-        core = _repo_root() / "core"
-        importers = {
-            path.name for path in sorted(core.glob("*.py"))
-            if path.name != "order_intent.py"
-            and "order_intent" in path.read_text()
-        }
-        unexpected = sorted(importers - self.PURE_UNWIRED_IMPORTERS)
-        assert unexpected == [], (
+        graph = _core_import_graph()
+
+        direct = {name for name, deps in graph.items()
+                  if "order_intent" in deps}
+        assert direct <= self.PURE_UNWIRED_IMPORTERS, (
             "order_intent is imported by unexpected production code: %s"
-            % unexpected)
+            % sorted(direct - self.PURE_UNWIRED_IMPORTERS))
 
-        # The modules that actually talk to the broker must be clean.
-        for wired in ("order_executor.py", "orchestrator.py",
-                      "alpaca_client.py", "market_data.py",
-                      "risk_manager.py", "position_tracker.py"):
-            src = (core / wired).read_text()
-            assert "order_intent" not in src, wired
+        for module in BROKER_FACING:
+            reach = _reachable(graph, module)
+            assert "order_intent" not in reach, (
+                "%s reaches order_intent via %s" % (module, sorted(reach)))
+
+    def test_48b_broker_facing_modules_reach_no_journal_layer(self):
+        """
+        The same graph, stated for the journal side: an execution module
+        must not acquire the record model or the writer either.
+        """
+        graph = _core_import_graph()
+        for module in BROKER_FACING:
+            reach = _reachable(graph, module)
+            for layer in ("mutation_journal", "mutation_journal_record"):
+                assert layer not in reach, (
+                    "%s reaches %s via %s" % (module, layer, sorted(reach)))
 
     def test_49_order_executor_still_sends_no_client_order_id(self):
         src = (_repo_root() / "core" / "order_executor.py").read_text()
         assert "client_order_id=" not in src
         assert "order_intent" not in src
 
-    def test_50_no_journal_or_reconciliation_module_exists(self):
+    def test_50_journal_writer_exists_reconciler_does_not(self):
+        """
+        The boundary this test guards moved with F17-3b.
+
+        The writer is now expected; replay and reconciliation are not, and
+        keeping them named separately is what stops "F17-3b landed" being
+        read as "the journal work is done".
+        """
         core = _repo_root() / "core"
-        assert not (core / "mutation_journal.py").exists()
-        assert not (core / "order_reconciler.py").exists()
+        assert (core / "mutation_journal.py").exists(), "F17-3b writer"
+        assert not (core / "mutation_journal_replay.py").exists(), "F17-3c"
+        assert not (core / "order_reconciler.py").exists(), "F17-5"
+        assert not (core / "symbol_lock.py").exists(), "F17-7"
 
     def test_51_f17_remains_open(self):
         """

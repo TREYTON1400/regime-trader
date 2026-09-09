@@ -592,6 +592,74 @@ class TestF17RemainsOpen:
         src = (_repo_root() / "core" / "order_executor.py").read_text()
         assert "client_order_id=" not in src
 
-    def test_29_no_mutation_journal_exists(self):
-        """F17-3 has not started."""
-        assert not (_repo_root() / "core" / "mutation_journal.py").exists()
+    def test_29_journal_exists_but_no_mutation_machinery_does(self):
+        """
+        F17-3b's durable writer now exists. F17's RESIDUAL does not move.
+
+        This test originally asserted `core/mutation_journal.py` was absent,
+        and it fired -- as designed -- the moment F17-3b created it. The
+        boundary it guards is not "the journal must not exist" but "the
+        mutation-safety machinery must not have arrived unnoticed", so it
+        now asserts the latter directly.
+
+        A durable place to RECORD an intent is not the same thing as a
+        mutation-safe submission boundary. Everything below is still
+        missing, and that is what keeps F17 open.
+        """
+        core = _repo_root() / "core"
+
+        # The writer may exist -- it is deliberately unwired.
+        assert (core / "mutation_journal.py").exists()
+
+        # ...but none of the mutation-safety machinery does.
+        assert not (core / "order_reconciler.py").exists(), "F17-5"
+        assert not (core / "mutation_journal_replay.py").exists(), "F17-3c"
+        assert not (core / "symbol_lock.py").exists(), "F17-7"
+
+        executor = (core / "order_executor.py").read_text()
+        assert "client_order_id=" not in executor
+        assert "mutation_journal" not in executor
+        assert "order_intent" not in executor
+
+        writer = (core / "mutation_journal.py").read_text()
+        for absent in ("submit_order", "get_order_by_client_id",
+                       "def reconcile", "def replay", "symbol_lock"):
+            assert absent not in writer, absent
+
+    def test_29b_journal_writer_is_not_on_the_order_path(self):
+        """
+        Proven on the import graph, not by substring: no broker-facing
+        module may reach the writer through any chain of imports.
+        """
+        import ast as _ast
+        core = _repo_root() / "core"
+        graph = {}
+        for path in sorted(core.glob("*.py")):
+            deps = set()
+            for node in _ast.walk(_ast.parse(path.read_text())):
+                if isinstance(node, _ast.ImportFrom) and node.module:
+                    parts = node.module.split(".")
+                    if parts[0] == "core" and len(parts) > 1:
+                        deps.add(parts[1])
+                elif isinstance(node, _ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if parts[0] == "core" and len(parts) > 1:
+                            deps.add(parts[1])
+            graph[path.stem] = deps
+
+        def reachable(start):
+            seen, stack = set(), [start]
+            while stack:
+                for dep in graph.get(stack.pop(), ()):
+                    if dep not in seen:
+                        seen.add(dep)
+                        stack.append(dep)
+            return seen
+
+        for module in ("order_executor", "orchestrator", "alpaca_client",
+                       "market_data", "risk_manager", "position_tracker"):
+            reach = reachable(module)
+            assert "mutation_journal" not in reach, (
+                "%s reaches the journal writer via %s"
+                % (module, sorted(reach)))

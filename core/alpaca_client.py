@@ -558,12 +558,58 @@ class AlpacaClient:
                 f"(trading_blocked={trading_blocked}, account_blocked={account_blocked})"
             )
 
+        # Audit F17-3b. Retain the account identity ALREADY IN HAND from the
+        # response above. `TradeAccount.id` is a required UUID
+        # (`alpaca.common.models.ModelWithID`), stable across restarts and
+        # distinct per account, so it is the natural namespace input for the
+        # mutation journal's environment binding. No second `get_account`
+        # call is introduced -- adding one would put an extra broker request
+        # on the startup path for a value this response already carries.
+        #
+        # THE RAW UUID IS NEVER LOGGED and never leaves this object except
+        # through `account_identity()`. The journal stores only a SHA-256
+        # fingerprint of it, never the value itself.
+        account_id = getattr(account, "id", None)
+        if account_id is None or not str(account_id):
+            self._status = ConnectionStatus.DISCONNECTED
+            raise RuntimeError(
+                "Refusing to start: the Alpaca account response carries no "
+                "usable account id, so no stable account identity can be "
+                "established (audit F17-3b). A journal bound to an "
+                "unidentified account could later be replayed against the "
+                "wrong one."
+            )
+        self._account_id = str(account_id)
+
         self._status = ConnectionStatus.CONNECTED
         self._logger.info(
             "Alpaca health check passed — equity=%.2f status=%s",
             float(account.equity),
             str(account.status),
         )
+
+    def account_identity(self) -> str:
+        """
+        The stable account identifier captured during the health check.
+
+        READ-ONLY, and NOT a credential: `TradeAccount.id` is an account
+        UUID, not an API key, secret, token or account number. It is
+        returned so the mutation journal can bind itself to one account
+        (audit F17-3b); the journal stores only a hash of it.
+
+        Returns:
+            str: canonical text of the account UUID.
+
+        Raises:
+            RuntimeError: the health check has not run, or established no id.
+        """
+        account_id = getattr(self, "_account_id", None)
+        if not account_id:
+            raise RuntimeError(
+                "account identity is unavailable: the health check has not "
+                "established one (audit F17-3b)."
+            )
+        return account_id
 
     @staticmethod
     def _http_status(exc: BaseException) -> Optional[int]:

@@ -85,6 +85,57 @@ def _repo_root() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parent.parent
 
 
+#: Modules that talk to the broker or drive order submission. None of them
+#: may reach the identity or journal layer, directly or through any chain of
+#: intermediate imports.
+#:
+#: `alpaca_client` is on this list even though F17-3b gave it an
+#: account-identity accessor: supplying an account UUID does not make it a
+#: journal consumer, and it must still be unable to import one.
+BROKER_FACING = (
+    "order_executor", "orchestrator", "alpaca_client",
+    "market_data", "risk_manager", "position_tracker",
+)
+
+
+def _core_import_graph(root: "pathlib.Path | None" = None) -> dict:
+    """
+    Direct `core.*` import edges for every module in `core/`, from the AST.
+
+    Parsed rather than grepped, so a mention inside a comment or a docstring
+    is not mistaken for an import, and a function-local import -- which this
+    repository uses deliberately, e.g. `order_executor` importing
+    `market_data` inside a method -- is still seen.
+    """
+    core = (root or _repo_root()) / "core"
+    graph = {}
+    for path in sorted(core.glob("*.py")):
+        deps = set()
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                parts = node.module.split(".")
+                if parts[0] == "core" and len(parts) > 1:
+                    deps.add(parts[1])
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if parts[0] == "core" and len(parts) > 1:
+                        deps.add(parts[1])
+        graph[path.stem] = deps
+    return graph
+
+
+def _reachable(graph: dict, start: str) -> set:
+    """Every core module reachable from *start*, transitively."""
+    seen, stack = set(), [start]
+    while stack:
+        for dep in graph.get(stack.pop(), ()):
+            if dep not in seen:
+                seen.add(dep)
+                stack.append(dep)
+    return seen
+
+
 def _intent(kind=IntentKind.ENTRY, ordinal=1, trade_id=TRADE_A):
     return new_intent(trade_id, kind, ordinal)
 
@@ -1483,14 +1534,44 @@ class TestSensitivityControls:
 
 class TestNotWired:
 
-    def test_107_no_production_module_imports_this(self):
-        core = _repo_root() / "core"
-        importers = [
-            p.name for p in sorted(core.glob("*.py"))
-            if p.name != "mutation_journal_record.py"
-            and "mutation_journal_record" in p.read_text()
-        ]
-        assert importers == [], importers
+    def test_107_only_the_writer_consumes_the_record_model(self):
+        """
+        THE BOUNDARY MOVED WITH F17-3b, DELIBERATELY.
+
+        Before F17-3b this asserted that NO production module imported the
+        record model. F17-3b's durable writer is the one intended consumer
+        -- it exists to turn these records into bytes -- so the assertion
+        now names it and gets stronger elsewhere: the check is on the
+        IMPORT GRAPH, so a broker-facing module cannot acquire the record
+        model indirectly through the writer either.
+        """
+        graph = _core_import_graph()
+        direct = {name for name, deps in graph.items()
+                  if "mutation_journal_record" in deps}
+        assert direct == {"mutation_journal"}, (
+            "only the F17-3b writer may consume the record model; got %s"
+            % sorted(direct))
+
+        for module in BROKER_FACING:
+            reach = _reachable(graph, module)
+            assert "mutation_journal_record" not in reach, (
+                "%s reaches the record model via %s" % (module, sorted(reach)))
+            assert "mutation_journal" not in reach, (
+                "%s reaches the journal writer via %s"
+                % (module, sorted(reach)))
+
+    def test_107b_writer_does_not_reach_the_order_path(self):
+        """
+        The reverse direction, which a one-way check would miss: the writer
+        must not import an execution module either, or the journal layer
+        would become a route INTO the order path.
+        """
+        graph = _core_import_graph()
+        reach = _reachable(graph, "mutation_journal")
+        for module in BROKER_FACING:
+            assert module not in reach, (
+                "the writer reaches %s via %s" % (module, sorted(reach)))
+        assert reach <= {"mutation_journal_record", "order_intent"}, sorted(reach)
 
     def test_108_order_executor_untouched(self):
         src = (_repo_root() / "core" / "order_executor.py").read_text()
@@ -1498,11 +1579,33 @@ class TestNotWired:
         assert "mutation_journal" not in src
         assert "order_intent" not in src
 
-    def test_109_no_writer_or_replay_module_exists(self):
+    def test_109_writer_exists_replay_and_reconciler_do_not(self):
+        """
+        The three F17-3/F17-5 boundaries, kept distinct rather than
+        collapsed into one "nothing exists yet".
+
+        F17-3b's writer now EXISTS by design. Replay (F17-3c) and
+        reconciliation (F17-5) do not, and this is what keeps their arrival
+        a deliberate act.
+        """
         core = _repo_root() / "core"
-        assert not (core / "mutation_journal.py").exists()
-        assert not (core / "mutation_journal_replay.py").exists()
-        assert not (core / "order_reconciler.py").exists()
+        assert (core / "mutation_journal.py").exists(), (
+            "the F17-3b writer should exist by now")
+        assert not (core / "mutation_journal_replay.py").exists(), "F17-3c"
+        assert not (core / "order_reconciler.py").exists(), "F17-5"
+        assert not (core / "symbol_lock.py").exists(), "F17-7"
+
+    def test_109b_writer_carries_no_replay_or_reconciliation(self):
+        """
+        Absence of a FILE is weak evidence on its own -- the capability
+        could simply have been written inside the writer. Assert the
+        capability is absent too.
+        """
+        src = (_repo_root() / "core" / "mutation_journal.py").read_text()
+        for forbidden in ("def replay", "def reconcile", "readlines",
+                          "def _read_last", "O_RDWR", "get_order_by_client_id",
+                          "submit_order", "symbol_lock"):
+            assert forbidden not in src, forbidden
 
     def test_110_no_journal_path_or_config_key(self):
         """
