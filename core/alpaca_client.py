@@ -118,6 +118,71 @@ RATE_LIMIT_MAX_WAIT_SECONDS: float = 300.0
 
 
 # ---------------------------------------------------------------------------
+# SDK-internal retry codes (audit F17-1)
+# ---------------------------------------------------------------------------
+
+# alpaca-py runs its OWN retry loop BENEATH this module. `RESTClient._request`
+# retries any response whose status is in `RESTClient._retry_codes` -- default
+# [429, 504] -- up to DEFAULT_RETRY_ATTEMPTS times, DEFAULT_RETRY_WAIT_SECONDS
+# apart, before `_with_retry` ever sees the failure.
+#
+# For a MUTATION that is the F17 failure-open path. A 504 is emitted by an
+# intermediary that has ALREADY forwarded the request upstream, so the SDK can
+# resubmit an order the venue may have applied -- duplicating a broker-side
+# effect without this application being involved at all.
+#
+# F17-1 removes 504 from that inner loop and KEEPS 429.
+#
+# WHY 429 IS RETAINED, AND WHAT THAT ASSUMES. Retaining 429 preserves the
+# CURRENT, inherited SDK behaviour; F17-1 deliberately changes one thing.
+# HTTP 429 conventionally represents rate limiting, and Alpaca documents 429
+# for rate limiting -- but the evidence gathered for F17 does NOT establish a
+# formal guarantee that a MUTATION returning 429 could never have been
+# applied. Alpaca publishes no such statement, and RFC 6585 defines 429 in
+# terms of request volume, not of whether the request took effect.
+#
+# So SDK-level 429 retry of a mutation is a KNOWN RESIDUAL resting on a
+# PROVISIONAL assumption, not a proven-safe path. It is not a regression --
+# `_with_retry` already retries 429 for mutations, which F15 left untouched
+# on purpose -- and it is not F17-1's job to close. **F17-5's mutation-safe
+# boundary must remove dependence on blind mutation retries regardless of
+# status**, which is the actual remedy.
+#
+# READ RESILIENCE, STATED ACCURATELY. Reads routed through `_with_retry`
+# retain application-level 5xx retry, 504 included, for up to
+# `reconnect_max_attempts` -- for those, the SDK's inner loop was redundant.
+# But SOME TRADING-CLIENT READS CALL THE SDK DIRECTLY and do lose the inner
+# 504 retry. The material examples are the startup health check
+# (`_health_check` -> `get_account`) and B3a's authoritative order re-read
+# (`OrderExecutor._read_order` -> `get_order_by_id`): a transient 504 that
+# the SDK previously absorbed now surfaces on the first attempt.
+#
+# BOTH OF THOSE FAIL CLOSED -- startup is refused, and B3a reports the order
+# unreadable and declines to retry. So this is a RESILIENCE TRADE, not an
+# exposure regression, and F17-1 accepts it: preventing hidden mutation
+# resubmission beneath the application boundary is the safety objective, and
+# it outranks absorbing a transient gateway timeout on a read. Those read
+# paths are deliberately NOT modified here.
+SDK_RETRY_CODES: list = [429]
+
+# The private alpaca-py attribute F17-1 constrains.
+#
+# PRIVATE ON PURPOSE, AND DELIBERATELY SO. `TradingClient.__init__` accepts NO
+# retry parameter and forwards none to `RESTClient.__init__` (verified against
+# alpaca-py 0.43.4), so there is no public path to this setting on a trading
+# client. The alternative -- constructing a `RESTClient` directly with the
+# public `retry_exception_codes` argument -- would require re-deriving the
+# paper/live base URL here, duplicating the single most safety-critical
+# decision in this module. A pinned private attribute with a loud guard is
+# the lesser risk.
+#
+# PINNED AGAINST alpaca-py 0.43.4. `_constrain_sdk_retry_codes` REFUSES
+# STARTUP if the attribute is absent, so an SDK upgrade that renames or
+# removes it cannot silently restore the 504 mutation-retry hazard.
+SDK_RETRY_CODES_ATTR: str = "_retry_codes"
+
+
+# ---------------------------------------------------------------------------
 # AlpacaClient
 # ---------------------------------------------------------------------------
 
@@ -205,6 +270,13 @@ class AlpacaClient:
             secret_key=self._secret_key,
             paper=paper,
         )
+
+        # Audit F17-1. Strip 504 from the SDK's own retry loop BEFORE this
+        # client is ever used: placed immediately after construction and
+        # before `_health_check`, so no request can precede it. Refuses
+        # startup rather than trading with the hazard in place.
+        self._constrain_sdk_retry_codes(self._trading)
+
         self._data = StockHistoricalDataClient(
             api_key=self._api_key,
             secret_key=self._secret_key,
@@ -225,6 +297,59 @@ class AlpacaClient:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _constrain_sdk_retry_codes(self, client: Any) -> None:
+        """
+        Remove HTTP 504 from alpaca-py's INTERNAL retry loop (audit F17-1).
+
+        Constrains *client* to `SDK_RETRY_CODES` and verifies the value read
+        back. Refuses startup rather than proceeding with the 504
+        mutation-retry hazard in place. See `SDK_RETRY_CODES_ATTR` for why a
+        private SDK attribute is the least-bad mechanism available.
+
+        WHAT THIS DOES NOT DO. It does not make application mutations
+        single-submit: `_with_retry` still retries ambiguous mutation
+        failures, nothing reconciles an ambiguous outcome, and no
+        `client_order_id` is sent. **Audit F17 remains OPEN.** This removes
+        exactly one hazard -- the one that was invisible to this
+        application because it lived below its retry boundary.
+
+        Args:
+            client: A constructed alpaca-py REST client.
+
+        Raises:
+            RuntimeError: the attribute is absent (the SDK retry contract
+                changed), or the constrained value did not read back.
+        """
+        if not hasattr(client, SDK_RETRY_CODES_ATTR):
+            raise RuntimeError(
+                "Refusing to start: alpaca-py no longer exposes "
+                f"{type(client).__name__}.{SDK_RETRY_CODES_ATTR}, so this "
+                "client's internal HTTP 504 retry cannot be constrained "
+                "(audit F17-1). An SDK-level 504 retry of an order "
+                "submission can duplicate a broker-side mutation, because a "
+                "504 means the request may already have reached the venue. "
+                "Re-establish the SDK retry contract before trading."
+            )
+
+        setattr(client, SDK_RETRY_CODES_ATTR, list(SDK_RETRY_CODES))
+        readback = getattr(client, SDK_RETRY_CODES_ATTR, None)
+
+        if list(readback or []) != list(SDK_RETRY_CODES):
+            raise RuntimeError(
+                "Refusing to start: SDK internal retry codes did not read "
+                f"back as {SDK_RETRY_CODES!r} (got {readback!r}), so HTTP "
+                "504 may still be retried inside alpaca-py, beneath this "
+                "application's retry boundary (audit F17-1)."
+            )
+
+        self._logger.warning(
+            "SDK internal retry codes constrained to %s (audit F17-1): "
+            "HTTP 504 is no longer retried beneath the application retry "
+            "boundary. F17 remains OPEN -- mutations are NOT yet "
+            "single-submit and ambiguous outcomes are not reconciled.",
+            list(SDK_RETRY_CODES),
+        )
 
     @classmethod
     def _parse_env_paper(cls) -> Optional[bool]:

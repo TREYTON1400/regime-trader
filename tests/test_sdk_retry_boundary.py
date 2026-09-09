@@ -1,0 +1,597 @@
+"""
+tests/test_sdk_retry_boundary.py -- audit F17-1, SDK-internal retry boundary.
+
+Offline and deterministic. Every broker response is an in-process fake, no
+test touches a network, `time.sleep` is replaced so nothing waits, and no
+test mutates a paper or live account.
+
+WHAT F17-1 CHANGES.
+
+alpaca-py runs its OWN retry loop beneath `AlpacaClient._with_retry`.
+`RESTClient._request` retries any response whose status is in
+`RESTClient._retry_codes` -- default `[429, 504]` -- before this
+application's retry boundary sees the failure at all. For a MUTATION that is
+the F17 failure-open path: a 504 is emitted by an intermediary that has
+ALREADY forwarded the request upstream, so the SDK can resubmit an order the
+venue may have applied.
+
+F17-1 constrains the constructed trading client to `[429]`.
+
+429 IS RETAINED, NOT PROVEN SAFE. Keeping 429 preserves current inherited
+SDK behaviour. HTTP 429 conventionally means rate limiting, and Alpaca
+documents 429 for rate limiting, but the evidence gathered for F17 does NOT
+establish that a MUTATION returning 429 could never have been applied. So
+SDK-level 429 mutation retry is a known residual on a provisional
+assumption -- unchanged from before F17-1, and F17-5's business to remove.
+
+WHAT F17-1 DOES NOT DO, AND THIS FILE ASSERTS THE LIMITS DELIBERATELY.
+Application mutations are still NOT single-submit: `_with_retry` still
+retries ambiguous mutation failures (5xx, 409, timeouts), nothing reconciles
+an ambiguous outcome, and no `client_order_id` is sent. **Audit F17 remains
+OPEN.** `TestF17RemainsOpen` pins that residual so it cannot quietly be
+mistaken for a fix, in the same spirit as F15's
+`TestF17ResidualRemainsVisible`.
+
+PRIVATE-ATTRIBUTE DEPENDENCY. `_retry_codes` is an alpaca-py private
+attribute, pinned against alpaca-py 0.43.4, because `TradingClient.__init__`
+accepts no retry parameter and forwards none to `RESTClient`. The production
+guard REFUSES STARTUP if the attribute disappears, so an SDK upgrade cannot
+silently restore the 504 hazard. `TestSDKContractTripwire` fails loudly if
+the SDK's own contract moves.
+"""
+
+import collections
+import logging
+import pathlib
+import socket
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from core.alpaca_client import (
+    SDK_RETRY_CODES,
+    SDK_RETRY_CODES_ATTR,
+    AlpacaClient,
+    ConnectionStatus,
+)
+
+PAPER_KEY = "PKTESTKEY0000000000"
+TEST_SECRET = "test-secret-value"
+
+
+def _repo_root() -> pathlib.Path:
+    """Repository root, independent of the working directory."""
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+# ---------------------------------------------------------------------------
+# Offline guard
+# ---------------------------------------------------------------------------
+
+# Bound at import time, before any fixture patches the type, so the positive
+# control can prove the attribute was actually replaced.
+_RAW_CONNECT = socket.socket.connect
+_RAW_CONNECT_EX = socket.socket.connect_ex
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    def _refuse(*_a, **_k):
+        raise AssertionError("network access attempted in an offline test")
+    monkeypatch.setattr(socket.socket, "connect", _refuse, raising=True)
+    monkeypatch.setattr(socket.socket, "connect_ex", _refuse, raising=True)
+    yield
+
+
+class TestOfflineGuardPositiveControl:
+    """The guard must be proven live, not assumed."""
+
+    def test_guard_refuses_a_real_connect(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(AssertionError, match="network access attempted"):
+                sock.connect(("127.0.0.1", 9))
+            with pytest.raises(AssertionError, match="network access attempted"):
+                sock.connect_ex(("127.0.0.1", 9))
+        finally:
+            sock.close()
+
+    def test_guard_is_installed_on_the_type(self):
+        assert socket.socket.connect is not _RAW_CONNECT
+        assert socket.socket.connect_ex is not _RAW_CONNECT_EX
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+def _fake_response(status, body='{"message":"fake"}'):
+    """A minimal `requests`-shaped response that raises for its status."""
+    from requests.exceptions import HTTPError
+
+    class _Resp:
+        def __init__(self):
+            self.status_code = status
+            self.text = body
+            self.headers = {}
+
+        def raise_for_status(self):
+            err = HTTPError("%s error" % status)
+            err.response = self
+            err.request = None
+            raise err
+
+        def json(self):
+            return {}
+
+    return _Resp()
+
+
+def _sdk_trading_client():
+    """
+    A REAL alpaca-py TradingClient built with fake credentials.
+
+    Construction performs no I/O -- it only stores keys and creates a
+    `requests.Session` -- so this stays offline while exercising the SDK's
+    genuine `_request` retry loop rather than a hand-rolled stand-in.
+    """
+    from alpaca.trading.client import TradingClient
+    return TradingClient(api_key=PAPER_KEY, secret_key=TEST_SECRET, paper=True)
+
+
+def _count_sdk_attempts(client, status, monkeypatch):
+    """
+    Drive the SDK's own `_request` loop against a fixed status.
+
+    Returns the number of HTTP attempts the SDK made. `time.sleep` inside
+    alpaca-py is neutralised so no test waits.
+    """
+    monkeypatch.setattr("alpaca.common.rest.time.sleep", lambda _s: None)
+
+    attempts = {"n": 0}
+
+    def _request(*_a, **_k):
+        attempts["n"] += 1
+        return _fake_response(status)
+
+    monkeypatch.setattr(client._session, "request", _request)
+
+    from alpaca.common.exceptions import APIError
+    with pytest.raises(APIError):
+        client.get("/account")
+    return attempts["n"]
+
+
+def _offline_client(monkeypatch, attempts=10, base_delay=1.0):
+    """
+    An AlpacaClient with only the attributes `_with_retry` touches.
+
+    Built with `__new__` so no credential is read, no SDK client is
+    constructed and no connection is attempted. Mirrors the instrument in
+    tests/test_retry_classification.py so the F15 regression checks here
+    measure the same thing that suite does.
+    """
+    c = AlpacaClient.__new__(AlpacaClient)
+    c._logger = logging.getLogger("test_sdk_retry_boundary")
+    c._reconnect_attempts = attempts
+    c._reconnect_base_delay = base_delay
+    c._status = ConnectionStatus.CONNECTED
+    c._request_times = collections.deque()
+    c._max_rpm = 10_000
+
+    sleeps: list = []
+    monkeypatch.setattr(
+        "core.alpaca_client.time.sleep", lambda s: sleeps.append(s))
+    return c, sleeps
+
+
+def api_error(body="{}", status=None):
+    """A real alpaca-py APIError carrying a controllable HTTP status."""
+    from alpaca.common.exceptions import APIError
+
+    class _Resp:
+        def __init__(self, code):
+            self.status_code = code
+            self.headers = {}
+
+    class _HTTPErr(Exception):
+        def __init__(self, code):
+            self.response = _Resp(code)
+            self.request = None
+
+    return APIError(body, _HTTPErr(status) if status is not None else None)
+
+
+def _build_alpaca_client(monkeypatch, trading_obj=None):
+    """Construct AlpacaClient offline, with SDK clients patched out."""
+    monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY)
+    monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+    monkeypatch.delenv("ALPACA_PAPER", raising=False)
+
+    with patch("core.alpaca_client.TradingClient") as MockTC, \
+         patch("core.alpaca_client.StockHistoricalDataClient"), \
+         patch("core.alpaca_client.CryptoHistoricalDataClient"):
+        if trading_obj is not None:
+            # A real object: it supplies its own get_account, so nothing here
+            # may reassign it (a bound method has no .return_value).
+            MockTC.return_value = trading_obj
+        else:
+            MockTC.return_value._retry_codes = [429, 504]
+            MockTC.return_value.get_account.return_value = MagicMock(
+                trading_blocked=False, account_blocked=False)
+        return AlpacaClient({"broker": {"paper_trading": True}})
+
+
+# ---------------------------------------------------------------------------
+# A / B / C -- the constrained value
+# ---------------------------------------------------------------------------
+
+class TestConstrainedRetryCodes:
+
+    def test_01_constructed_client_has_exactly_429(self, monkeypatch):
+        """A: the trading client's retry codes are exactly [429]."""
+        client = _build_alpaca_client(monkeypatch)
+        assert getattr(client._trading, SDK_RETRY_CODES_ATTR) == [429]
+
+    def test_02_504_is_absent(self, monkeypatch):
+        """B: 504 must not remain in the SDK's internal retry set."""
+        client = _build_alpaca_client(monkeypatch)
+        assert 504 not in getattr(client._trading, SDK_RETRY_CODES_ATTR)
+
+    def test_03_429_is_retained(self, monkeypatch):
+        """C: 429 retry is retained -- inherited behaviour, not proven safe."""
+        client = _build_alpaca_client(monkeypatch)
+        assert 429 in getattr(client._trading, SDK_RETRY_CODES_ATTR)
+
+    def test_04_module_constant_is_the_single_source(self):
+        """The constant, not a literal, defines the contract."""
+        assert SDK_RETRY_CODES == [429]
+        assert SDK_RETRY_CODES_ATTR == "_retry_codes"
+
+    def test_05_constraint_is_a_copy_not_the_shared_constant(self, monkeypatch):
+        """Mutating the client's list must not corrupt the module constant."""
+        client = _build_alpaca_client(monkeypatch)
+        getattr(client._trading, SDK_RETRY_CODES_ATTR).append(504)
+        assert SDK_RETRY_CODES == [429]
+
+    def test_06_applied_before_any_request(self, monkeypatch):
+        """
+        The guard must run before the FIRST broker request, or the very
+        first call could still carry the 504 hazard.
+
+        BEHAVIOURAL ASSERTION AT THE REQUEST BOUNDARY. The fake samples its
+        OWN retry codes at the moment the request is made, so the test
+        measures the state the request would actually have been sent under.
+        An earlier version compared event ordering with `order.index()`, but
+        the fake's `__init__` assignment to `_retry_codes` registered as a
+        "constrain" event at index 0, so the assertion held whether or not
+        the production guard ever ran. It passed with the guard removed --
+        i.e. it proved nothing. Sampling the value at the request boundary
+        cannot be satisfied that way.
+        """
+        observed: dict = {}
+
+        class _Trading:
+            def __init__(self):
+                # The SDK's own starting state, hazard included.
+                self._retry_codes = [429, 504]
+
+            def get_account(self):
+                # Sampled BEFORE returning: this is the state the first
+                # broker request would have been issued under.
+                observed["codes_at_first_request"] = list(self._retry_codes)
+                return MagicMock(trading_blocked=False, account_blocked=False)
+
+        _build_alpaca_client(monkeypatch, trading_obj=_Trading())
+
+        assert "codes_at_first_request" in observed, (
+            "the health check never issued a request, so this test proved "
+            "nothing about ordering")
+        assert observed["codes_at_first_request"] == [429], (
+            "the first broker request was issued while the SDK could still "
+            "retry a 504 internally (saw %r)"
+            % (observed.get("codes_at_first_request"),))
+        assert 504 not in observed["codes_at_first_request"]
+
+
+# ---------------------------------------------------------------------------
+# D -- the SDK contract this change is pinned to
+# ---------------------------------------------------------------------------
+
+class TestSDKContractTripwire:
+    """
+    If any of these fail, the SDK moved and F17-1 must be re-reviewed. They
+    are tripwires, not preferences.
+    """
+
+    def test_07_restclient_still_exposes_the_attribute(self):
+        """D: the private attribute F17-1 depends on still exists."""
+        client = _sdk_trading_client()
+        assert hasattr(client, SDK_RETRY_CODES_ATTR), (
+            "alpaca-py no longer exposes %s; F17-1's mechanism is invalid "
+            "and must be redesigned" % SDK_RETRY_CODES_ATTR)
+
+    def test_08_sdk_default_still_includes_504(self):
+        """
+        F17-1 exists because the SDK default retries 504. If a future SDK
+        drops it, this fails and the change may become unnecessary.
+        """
+        from alpaca.common.constants import DEFAULT_RETRY_EXCEPTION_CODES
+        assert 504 in DEFAULT_RETRY_EXCEPTION_CODES, (
+            "SDK default no longer retries 504; re-review whether F17-1 is "
+            "still required")
+        assert 429 in DEFAULT_RETRY_EXCEPTION_CODES
+
+    def test_09_trading_client_exposes_no_public_retry_parameter(self):
+        """
+        The justification for touching a private attribute: there is no
+        public one on TradingClient.
+        """
+        import inspect
+        from alpaca.trading.client import TradingClient
+        params = inspect.signature(TradingClient.__init__).parameters
+        assert not [p for p in params if "retry" in p], (
+            "TradingClient now exposes a public retry parameter; prefer it "
+            "over the private attribute")
+
+    def test_10_restclient_still_accepts_the_public_parameter(self):
+        """Documents the public parameter that exists one layer down."""
+        import inspect
+        from alpaca.common.rest import RESTClient
+        params = inspect.signature(RESTClient.__init__).parameters
+        assert "retry_exception_codes" in params
+
+
+# ---------------------------------------------------------------------------
+# E -- fail loudly, never silently
+# ---------------------------------------------------------------------------
+
+class TestFailsLoudly:
+
+    def test_11_missing_attribute_refuses_startup(self, monkeypatch):
+        """E: a renamed/removed SDK attribute must refuse startup."""
+        class _NoAttr:
+            """No _retry_codes, and not a MagicMock (hasattr is honest)."""
+            def get_account(self):
+                return MagicMock(trading_blocked=False, account_blocked=False)
+
+        with pytest.raises(RuntimeError, match="no longer exposes"):
+            _build_alpaca_client(monkeypatch, trading_obj=_NoAttr())
+
+    def test_12_refusal_names_the_hazard(self, monkeypatch):
+        """The message must say why, so an upgrade is not shrugged off."""
+        class _NoAttr:
+            def get_account(self):
+                return MagicMock(trading_blocked=False, account_blocked=False)
+
+        with pytest.raises(RuntimeError) as exc:
+            _build_alpaca_client(monkeypatch, trading_obj=_NoAttr())
+        text = str(exc.value)
+        assert "504" in text
+        assert "F17-1" in text
+        assert "duplicate" in text.lower()
+
+    def test_13_unwritable_attribute_refuses_startup(self, monkeypatch):
+        """
+        A client that silently ignores the write must not be accepted --
+        that is precisely the silent restoration of the hazard.
+        """
+        class _IgnoresWrites:
+            def __init__(self):
+                object.__setattr__(self, SDK_RETRY_CODES_ATTR, [429, 504])
+
+            def __setattr__(self, name, value):
+                if name == SDK_RETRY_CODES_ATTR:
+                    return          # swallow the constraint
+                object.__setattr__(self, name, value)
+
+            def get_account(self):
+                return MagicMock(trading_blocked=False, account_blocked=False)
+
+        with pytest.raises(RuntimeError, match="did not read back"):
+            _build_alpaca_client(monkeypatch, trading_obj=_IgnoresWrites())
+
+    def test_14_guard_is_callable_directly_and_refuses(self):
+        """The guard is a unit, testable without building a whole client."""
+        c = AlpacaClient.__new__(AlpacaClient)
+        c._logger = logging.getLogger("test_sdk_retry_boundary")
+
+        class _NoAttr:
+            pass
+
+        with pytest.raises(RuntimeError, match="no longer exposes"):
+            c._constrain_sdk_retry_codes(_NoAttr())
+
+    def test_15_guard_succeeds_on_a_conforming_client(self):
+        """And accepts a client that honours the write."""
+        c = AlpacaClient.__new__(AlpacaClient)
+        c._logger = logging.getLogger("test_sdk_retry_boundary")
+
+        class _Ok:
+            def __init__(self):
+                self._retry_codes = [429, 504]
+
+        obj = _Ok()
+        c._constrain_sdk_retry_codes(obj)
+        assert obj._retry_codes == [429]
+
+
+# ---------------------------------------------------------------------------
+# F / G -- behaviour of the SDK's real retry loop
+# ---------------------------------------------------------------------------
+
+class TestSDKLoopBehaviour:
+
+    def test_16_504_is_not_retried_when_constrained(self, monkeypatch):
+        """F: exactly one HTTP attempt for a 504 after F17-1."""
+        client = _sdk_trading_client()
+        client._retry_codes = list(SDK_RETRY_CODES)
+        assert _count_sdk_attempts(client, 504, monkeypatch) == 1
+
+    def test_17_positive_control_504_would_retry_unconstrained(
+            self, monkeypatch):
+        """
+        SENSITIVITY CONTROL. Without this, test_16 could pass simply because
+        the instrument never retries anything. With the SDK default in
+        place, a 504 must retry more than once.
+        """
+        client = _sdk_trading_client()
+        assert client._retry_codes == [429, 504]   # untouched default
+        assert _count_sdk_attempts(client, 504, monkeypatch) > 1
+
+    def test_18_429_still_retried_when_constrained(self, monkeypatch):
+        """G: the retained code keeps its SDK retry behaviour."""
+        client = _sdk_trading_client()
+        client._retry_codes = list(SDK_RETRY_CODES)
+        assert _count_sdk_attempts(client, 429, monkeypatch) > 1
+
+    def test_19_429_attempt_count_matches_sdk_defaults(self, monkeypatch):
+        """
+        Pins the retained behaviour exactly: DEFAULT_RETRY_ATTEMPTS retries
+        plus the final attempt that raises.
+        """
+        from alpaca.common.constants import DEFAULT_RETRY_ATTEMPTS
+        client = _sdk_trading_client()
+        client._retry_codes = list(SDK_RETRY_CODES)
+        assert _count_sdk_attempts(client, 429, monkeypatch) == \
+            DEFAULT_RETRY_ATTEMPTS + 1
+
+    def test_20_permanent_status_unaffected(self, monkeypatch):
+        """A 422 was never in the retry set; it stays a single attempt."""
+        client = _sdk_trading_client()
+        client._retry_codes = list(SDK_RETRY_CODES)
+        assert _count_sdk_attempts(client, 422, monkeypatch) == 1
+
+
+# ---------------------------------------------------------------------------
+# H / I -- nothing above the SDK boundary moved
+# ---------------------------------------------------------------------------
+
+class TestApplicationBoundaryUnchanged:
+
+    def test_21_read_5xx_still_retried_by_with_retry(self, monkeypatch):
+        """
+        H: `_with_retry` still retries a 500 for the full attempt budget.
+        F17-1 changed the SDK's inner loop only.
+        """
+        c, sleeps = _offline_client(monkeypatch, attempts=10)
+        calls = {"n": 0}
+
+        def _fn():
+            calls["n"] += 1
+            raise api_error('{"message":"boom"}', status=500)
+
+        with pytest.raises(Exception):
+            c._with_retry(_fn)
+        assert calls["n"] == 10
+        assert len(sleeps) == 9      # no dead sleep after the final attempt
+
+    def test_22_read_504_still_retried_by_with_retry(self, monkeypatch):
+        """
+        The application boundary still covers 504 for reads ROUTED THROUGH
+        `_with_retry`, which is most of them.
+
+        It does NOT cover direct SDK reads. `_health_check` -> `get_account`
+        and B3a's `OrderExecutor._read_order` -> `get_order_by_id` call the
+        SDK directly, so under F17-1 a transient 504 surfaces on the first
+        attempt instead of being absorbed. Both fail closed -- startup is
+        refused; B3a reports the order unreadable and declines to retry --
+        so it is a resilience trade, not an exposure regression. Those paths
+        are out of F17-1's scope and are deliberately unmodified.
+        """
+        c, sleeps = _offline_client(monkeypatch, attempts=10)
+        calls = {"n": 0}
+
+        def _fn():
+            calls["n"] += 1
+            raise api_error('{"message":"gateway timeout"}', status=504)
+
+        with pytest.raises(Exception):
+            c._with_retry(_fn)
+        assert calls["n"] == 10
+
+    def test_23_f15_permanent_still_fails_fast(self, monkeypatch):
+        """I: F15's permanent classification is untouched -- one call."""
+        c, sleeps = _offline_client(monkeypatch, attempts=10)
+        calls = {"n": 0}
+
+        def _fn():
+            calls["n"] += 1
+            raise api_error('{"message":"not found"}', status=404)
+
+        with pytest.raises(Exception):
+            c._with_retry(_fn)
+        assert calls["n"] == 1
+        assert sleeps == []
+
+    def test_24_f15_rate_limit_classification_untouched(self, monkeypatch):
+        """I: 429 still consumes attempts with the F15 fallback wait."""
+        from core.alpaca_client import RATE_LIMIT_FALLBACK_WAIT_SECONDS
+        c, sleeps = _offline_client(monkeypatch, attempts=3)
+        calls = {"n": 0}
+
+        def _fn():
+            calls["n"] += 1
+            raise api_error('{"message":"too many requests"}', status=429)
+
+        with pytest.raises(Exception):
+            c._with_retry(_fn)
+        assert calls["n"] == 3
+        assert sleeps == [RATE_LIMIT_FALLBACK_WAIT_SECONDS] * 2
+
+    def test_25_reconnect_attempt_count_still_from_config(self, monkeypatch):
+        """F17-1 must not have touched the application backoff budget."""
+        client = _build_alpaca_client(monkeypatch)
+        assert client._reconnect_attempts == 10
+
+    def test_26_market_data_clients_left_at_sdk_defaults(self, monkeypatch):
+        """
+        SCOPE. F17-1 constrains the TRADING client only. The market-data
+        clients are separate objects, carry no mutations, and are
+        deliberately untouched.
+        """
+        from alpaca.data.historical import StockHistoricalDataClient
+        data = StockHistoricalDataClient(
+            api_key=PAPER_KEY, secret_key=TEST_SECRET)
+        assert getattr(data, SDK_RETRY_CODES_ATTR) == [429, 504]
+
+
+# ---------------------------------------------------------------------------
+# F17 residual -- pinned so it cannot be mistaken for a fix
+# ---------------------------------------------------------------------------
+
+class TestF17RemainsOpen:
+    """
+    F17-1 removes ONE hazard. These assertions pin the UNFIXED remainder,
+    the same way F15's suite pinned what F15 did not do.
+    """
+
+    def test_27_mutations_are_still_not_single_submit(self, monkeypatch):
+        """
+        `_with_retry` still repeats an ambiguous MUTATION failure. This is
+        F17's open core and F17-1 does not address it.
+        """
+        c, _ = _offline_client(monkeypatch, attempts=10)
+        calls = {"n": 0}
+
+        def _submit_order(**_k):
+            calls["n"] += 1
+            raise api_error('{"message":"internal error"}', status=500)
+
+        with pytest.raises(Exception):
+            c._with_retry(_submit_order, order_data=object())
+        assert calls["n"] == 10, (
+            "if this ever becomes 1, F17's mutation boundary landed and this "
+            "test should move rather than be deleted")
+
+    def test_28_no_client_order_id_is_sent_anywhere(self):
+        """
+        F17-2 has not started: no submission path assigns a
+        `client_order_id`, so no ambiguous submission is correlatable yet.
+        """
+        src = (_repo_root() / "core" / "order_executor.py").read_text()
+        assert "client_order_id=" not in src
+
+    def test_29_no_mutation_journal_exists(self):
+        """F17-3 has not started."""
+        assert not (_repo_root() / "core" / "mutation_journal.py").exists()
