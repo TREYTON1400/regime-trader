@@ -1243,7 +1243,7 @@ signal symbol to the held-asset identifier via `symbol_policy.broker_symbol` bef
 neither `"404"` nor `"position does not exist"` — so `AlpacaClient.get_position` re-raised and
 `_with_retry` treated it as retryable: **ten attempts, ~1023 s = 17.05 minutes** of blocking, then a
 CRITICAL alert. The clamp failed *closed*, so no oversell was possible, but a **risk-reducing crypto
-SELL retry could never execute**. `_with_retry` itself is untouched.
+SELL retry could never execute**. `_with_retry` itself was untouched by B7; audit **F15** (`ea1a2a7`) later made permanent statuses — 404 included — fail fast, so that stall figure is historical.
 
 **What B7 fixes, precisely:**
 
@@ -1320,9 +1320,14 @@ pins that there is no fourth.
 - **`asset_id` plumbing.** `BrokerPosition` discards Alpaca's `Position.asset_id`, and
   `/v2/positions/{asset_uuid}` was verified to work and to avoid the slash-path problem entirely. It
   is the better long-term key, but `broker_symbol` needs no new plumbing and B7 stayed minimal.
-- **`_with_retry` 404 classification.** It retries *every* exception, so any genuine 404 on any
-  endpoint still costs ~1023 s = 17.05 minutes. B7 removed the crypto SELL stall by fixing the **symbol form**,
-  which was the actual defect; the retry classification remains a latent robustness issue.
+- **`_with_retry` 404 classification — CLOSED by F15 (`ea1a2a7`), not by B7.** B7 removed the crypto
+  SELL stall by fixing the **symbol form**, which was the actual defect, and left retry classification
+  deferred: at the time a genuine 404 on any endpoint cost ~1023 s = 17.05 minutes. F15 now fails
+  **400, 401, 403, 404 and 422** fast from the structured `APIError.status_code` — one call, no sleep.
+  Generic exhaustion for the classes that still retry is **511 s ≈ 8.52 minutes** of repo-level wait
+  (9 sleeps, no dead final sleep), excluding alpaca-py's own internal retry of 429 and 504. **Still
+  deferred, as audit F17:** whether repeating a *mutation* after an ambiguous 5xx or read timeout is
+  safe — those classes are deliberately unchanged.
 - **`AlpacaClient.get_position`'s `"404" in str(exc)` test**, which is why a bare `Not Found`
   re-raised instead of becoming `None`.
 - **SELL pricing** remains bar-derived.

@@ -1105,12 +1105,24 @@ class OrderExecutor:
         contains neither "404" nor "position does not exist", so
         `AlpacaClient.get_position` re-raised instead of returning None and
         `_with_retry` treated it as retryable: TEN attempts with exponential
-        backoff, ~511 s = 8.5 MINUTES of blocking, and then a CRITICAL alert
-        claiming the position could not be established. The clamp failed
-        CLOSED, so no oversell was possible -- but a risk-reducing crypto
-        SELL retry could never execute, and the trading cycle stalled.
-        Translating the identifier removes both. `_with_retry` itself is
-        untouched: its 404 classification remains a separate deferred issue.
+        backoff and then a CRITICAL alert claiming the position could not be
+        established. The clamp failed CLOSED, so no oversell was possible --
+        but a risk-reducing crypto SELL retry could never execute, and the
+        trading cycle stalled. Translating the identifier removes both.
+
+        RETRY COST, CORRECTED TWICE. This docstring previously put that stall
+        at ~511 s = 8.5 minutes. Under the pre-F15 loop it was actually
+        ~1023 s = 17.05 minutes: `delay = base * 2 ** attempt` over ten
+        attempts sleeps 1+2+4+...+512, and the tenth sleep ran even though
+        the loop exited straight afterwards to re-raise. Audit **F15**
+        (`ea1a2a7`) then changed the answer again -- a structured 404 now
+        fails fast, one call and no sleep -- so this path no longer stalls at
+        all. For the classes that still retry, repo-level exhaustion is
+        1+2+4+...+256 = **511 s = 8.52 minutes** over nine sleeps, excluding
+        alpaca-py's own internal retry of 429 and 504.
+
+        `_with_retry`'s treatment of AMBIGUOUS failures -- 5xx, read timeouts
+        -- is still deferred, as audit F17.
         """
         lookup_symbol = _broker_symbol(symbol, self._symbol_map)
         if lookup_symbol != symbol:

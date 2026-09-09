@@ -36,9 +36,19 @@ WHAT WAS BROKEN, all reproduced below:
     `SOL/USD` to `/v2/positions/{id}`, producing a bare 404 whose message
     contains neither "404" nor "position does not exist" -- so
     `AlpacaClient.get_position` re-raised and `_with_retry` treated it as
-    retryable: ten attempts, ~511 s = 8.5 MINUTES of blocking, then a
-    CRITICAL alert. The clamp failed CLOSED (no oversell), but a
-    risk-reducing crypto SELL retry could never execute.
+    retryable: ten attempts of exponential backoff, then a CRITICAL alert.
+    The clamp failed CLOSED (no oversell), but a risk-reducing crypto SELL
+    retry could never execute.
+
+    THE STALL FIGURE HERE WAS WRONG, AND IS NOW HISTORICAL. This docstring
+    said ~511 s = 8.5 minutes; under the pre-F15 loop the true cost was
+    ~1023 s = 17.05 minutes, because the tenth sleep of 512 s ran before the
+    loop exited to re-raise. Audit **F15** (`ea1a2a7`) then made a structured
+    404 fail fast -- one call, no sleep -- so this path does not stall at
+    all. Where retries still apply, repo-level exhaustion is 511 s = 8.52
+    minutes over nine sleeps, excluding alpaca-py's internal retry of 429
+    and 504. Retry classification for AMBIGUOUS failures remains open as
+    F17.
 
 WHAT B7 DOES NOT CLAIM. Steps 11 and 13 sum position VALUES and are
 key-independent: crypto exposure and gross leverage were ALWAYS counted.

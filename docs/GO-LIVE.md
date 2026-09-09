@@ -184,7 +184,7 @@ before sign-off.
 Current known findings, by their identifiers in `docs/AUDIT-2026-09-08.md`:
 
 - F14 (Medium) — crypto minimum cost-basis / notional enforcement
-- F15 (Medium) — `_with_retry` permanent-4xx classification
+- ~~F15 — `_with_retry` permanent-4xx classification~~ — **RESOLVED** `ea1a2a7`
 - F17 (Medium, provisional) — broker mutation retries lack idempotency protection
 - F12 (Medium) — backtest / live allocation equivalence
 - F13 (Medium, latent) — `close_position` crypto symbol form
