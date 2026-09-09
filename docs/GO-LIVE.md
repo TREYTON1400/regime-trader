@@ -181,14 +181,21 @@ No safety-critical finding may remain merely "TODO".
 This section must be updated from the current repository/audit state
 before sign-off.
 
-Current known examples include:
+Current known findings, by their identifiers in `docs/AUDIT-2026-09-08.md`:
 
-- F14 — crypto minimum-notional enforcement
-- F12 — backtest/live allocation equivalence
-- _with_retry permanent-4xx classification
-- _on_trade_update crypto order-symbol verification
+- F14 (Medium) — crypto minimum cost-basis / notional enforcement
+- F15 (Medium) — `_with_retry` permanent-4xx classification
+- F17 (Medium, provisional) — broker mutation retries lack idempotency protection
+- F12 (Medium) — backtest / live allocation equivalence
+- F13 (Medium, latent) — `close_position` crypto symbol form
+- F16 (Low, latent) — `get_order_history` returns open orders, not history
+- Unnumbered, deferred — `_on_trade_update` crypto order-symbol verification
+- Unnumbered, deferred — startup sweep for resting GTC crypto orders
 
-Additional findings discovered later must be added rather than omitted.
+Severities above are recorded from the audit, not set here. Which of these must
+be resolved rather than accepted is an operator decision and is not settled by
+this document. Additional findings discovered later must be added rather than
+omitted.
 
 ---
 

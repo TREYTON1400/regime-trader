@@ -111,11 +111,15 @@ performance thresholds, backtest/production equivalence, execution-safety
 finding disposition, test and repository requirements, and a dated operator
 sign-off block.
 
-That document is marked **DRAFT — NOT APPROVED FOR LIVE TRADING**, and its
-criteria have **not** been met. Two known findings block it outright: **F14**
-(the crypto BUY path cannot place its own minimum-sized order — Alpaca's $10
-notional floor is not enforced locally) and **F12** (the backtester validates a
-different allocation than the live strategy trades).
+That document is marked **DRAFT — NOT APPROVED FOR LIVE TRADING**, its criteria
+are themselves marked provisional and have not been ratified, and they have
+**not** been met. Two known findings bear directly on it: **F14** (the crypto BUY
+path cannot place an order at its own quantity minimum — Alpaca's $10 notional
+floor is not enforced locally; scoped to orders under ~$10 notional) and **F12**
+(the backtester validates a different allocation than the live strategy trades,
+so backtest results do not describe live behaviour). Which findings must be
+resolved before any live decision is an operator judgement, not a determination
+made by these documents.
 
 Satisfying the checklist still does not authorize anything. `docs/GO-LIVE.md`
 §15 requires a **separate, dated operator decision**, and §1 of that document

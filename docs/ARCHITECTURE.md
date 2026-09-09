@@ -1241,7 +1241,7 @@ consecutive sync.
 signal symbol to the held-asset identifier via `symbol_policy.broker_symbol` before
 `/v2/positions/{id}`. Before B7 it sent `SOL/USD`, producing a bare 404 whose message contains
 neither `"404"` nor `"position does not exist"` — so `AlpacaClient.get_position` re-raised and
-`_with_retry` treated it as retryable: **ten attempts, ~511 s = 8.5 minutes** of blocking, then a
+`_with_retry` treated it as retryable: **ten attempts, ~1023 s = 17.05 minutes** of blocking, then a
 CRITICAL alert. The clamp failed *closed*, so no oversell was possible, but a **risk-reducing crypto
 SELL retry could never execute**. `_with_retry` itself is untouched.
 
@@ -1321,7 +1321,7 @@ pins that there is no fourth.
   `/v2/positions/{asset_uuid}` was verified to work and to avoid the slash-path problem entirely. It
   is the better long-term key, but `broker_symbol` needs no new plumbing and B7 stayed minimal.
 - **`_with_retry` 404 classification.** It retries *every* exception, so any genuine 404 on any
-  endpoint still costs ~8.5 minutes. B7 removed the crypto SELL stall by fixing the **symbol form**,
+  endpoint still costs ~1023 s = 17.05 minutes. B7 removed the crypto SELL stall by fixing the **symbol form**,
   which was the actual defect; the retry classification remains a latent robustness issue.
 - **`AlpacaClient.get_position`'s `"404" in str(exc)` test**, which is why a bare `Not Found`
   re-raised instead of becoming `None`.
