@@ -136,11 +136,22 @@ Maps HMM regime states to one of three strategy tiers based on each state's expe
 | MidVolCautious | rank 0.33–0.67 | 95% if price > EMA50, else 60% | 1.0× | EMA50 − 0.5×ATR |
 | HighVolDefensive | rank ≥ 0.67 | 60% equity | 1.0× | EMA50 − 1.0×ATR (wider, avoids whipsaw) |
 
+**The table above is live behaviour, and it comes from hardcoded class constants — not from
+configuration.** `BaseStrategy` takes no config; the values are `_TOTAL_ALLOC` / `_LEVERAGE` /
+`_ALLOC_TREND_*` on the three tier classes (`core/regime_strategies.py:279-281, 315-317, 351-352`).
+
+⚠ **`settings.yaml` carries different numbers, and only the backtester reads them.**
+`strategy.low_vol_allocation: 0.85` and `strategy.high_vol_allocation: 0.40` are consumed solely by
+`WalkForwardBacktester._target_allocation` (`core/backtester.py:507-518`), so a backtest allocates
+**85% / 40%** where live allocates **95% / 60%**. `strategy.low_vol_leverage` has no reader at all.
+Editing any of these keys does not change what the bot trades. Open finding, recorded but not
+resolved here — see [Still out of scope](#still-out-of-scope).
+
 The system is always long. Shorting was tested in walk-forward backtests and consistently destroyed returns due to: market upward drift, V-shaped recoveries that outpace the HMM's 2-3 bar confirmation lag, and short-side losses during rebounds.
 
 **Uncertainty mode.** Triggered when any of the following are true: regime probability < `min_confidence`, `is_flickering == True`, or `is_confirmed == False`. Effect: all per-symbol position sizes are halved and leverage is forced to 1.0×. Signal reasoning strings include the uncertainty cause.
 
-**Rebalance guard.** Signals are marked `Direction.FLAT` if the current portfolio weight for that symbol is already within `rebalance_threshold` (default 10 percentage points) of the target. This prevents noise-driven churn from minor probability fluctuations each bar.
+**Rebalance guard.** Signals are marked `Direction.FLAT` if the current portfolio weight for that symbol is already within `rebalance_threshold` (3 percentage points as shipped; the code fallback is 10) of the target. This prevents noise-driven churn from minor probability fluctuations each bar.
 
 **Strategy mapping rebuild.** `update_regime_infos()` must be called after every HMM retrain so the vol-rank mapping reflects the new model's regime count and volatility ordering. The orchestrator calls this automatically.
 
@@ -156,7 +167,7 @@ A sequential 15-step gate that validates every proposed trade signal. Returns on
 2. **Circuit breaker halt** — refuse if CB status is any HALTED state
 3. **Stop-loss sanity** — for buys: `stop_loss < entry_price`; for sells: `stop_loss > entry_price`
 4. **Buying power** — proposed order value must not exceed `portfolio.buying_power`
-5. **Spread width** — `(ask - bid) / mid` must not exceed `max_spread_pct` (0.5%)
+5. **Execution-quote gate** (BUY / new exposure only) — fetch exactly one execution quote and run it through structure → provenance → age → width: `assert_quote_usable` proves the book is finite, positive and uncrossed and within its asset-class age bound (`equity_quote_max_age_seconds` / `crypto_quote_max_age_seconds`), then `spread_policy.assess_spread` measures width against `equity_max_spread_bps` / per-symbol `crypto_max_spread_bps`. SELL bypasses the gate entirely. See [Execution-Quote Gate](#execution-quote-gate)
 6. **Duplicate signal** — same symbol not seen within `duplicate_window_seconds` (60s)
 7. **Max daily trades** — `trades_today < max_daily_trades` (20)
 8. **Max concurrent positions** — new buy must not push open position count above `max_concurrent` (5)
@@ -214,10 +225,10 @@ A six-state severity machine integrated into `RiskManager`. Severity can only es
 |-------|---------|--------|
 | CLEAR | No breach | Normal operation, size multiplier = 1.0 |
 | REDUCED_DAILY | Daily drawdown ≥ `daily_dd_reduce` (2%) | Size multiplier = 0.5 |
-| HALTED_DAILY | Daily drawdown ≥ `daily_dd_halt` (3%) | No new trades, size multiplier = 0.0 |
+| HALTED_DAILY | Daily drawdown ≥ `daily_dd_halt` (2.5%) | No new trades, size multiplier = 0.0 |
 | REDUCED_WEEKLY | Weekly drawdown ≥ `weekly_dd_reduce` (5%) | Size multiplier = 0.5 |
-| HALTED_WEEKLY | Weekly drawdown ≥ `weekly_dd_halt` (7%) | No new trades, size multiplier = 0.0 |
-| HALTED_PEAK | Peak drawdown ≥ `max_dd_from_peak` (10%) | No new trades + writes `trading_halted.lock` |
+| HALTED_WEEKLY | Weekly drawdown ≥ `weekly_dd_halt` (6%) | No new trades, size multiplier = 0.0 |
+| HALTED_PEAK | Peak drawdown ≥ `max_dd_from_peak` (8%) | No new trades + writes `trading_halted.lock` |
 
 **Lock file.** `HALTED_PEAK` writes `trading_halted.lock` to disk. This file must be manually deleted before any future live session can start. The CB state machine does not delete it — human intervention is required.
 
@@ -534,15 +545,15 @@ All values below are defaults from `config/settings.yaml`. Override by editing t
 | `hmm.flicker_window` | `20` | Lookback bars for flicker rate calculation |
 | `hmm.flicker_threshold` | `4` | Max transitions in flicker_window; exceeded → uncertainty mode forced |
 | `hmm.min_confidence` | `0.55` | Posterior probability threshold to act; higher = more conservative |
-| `strategy.rebalance_threshold` | `0.10` | Min weight drift (10 pp) before rebalancing; lower = more churn |
+| `strategy.rebalance_threshold` | `0.03` | Min weight drift (3 pp) before rebalancing; lower = more churn. The *code* fallback when the key is absent is `0.10` — the shipped file is what applies |
 | `risk.max_risk_per_trade` | `0.01` | 1% of equity risked per trade; drives position sizing |
 | `risk.max_exposure` | `0.80` | 80% max deployment; 20% kept as buffer |
 | `risk.max_leverage` | `1.25` | Hard ceiling; 1.25× only allowed in low-vol regime with high confidence |
 | `risk.max_concurrent` | `5` | Max open positions; prevents over-diversification diluting returns |
 | `risk.daily_dd_reduce` | `0.02` | 2% daily loss → halve position sizes |
-| `risk.daily_dd_halt` | `0.03` | 3% daily loss → halt new trades until next day |
-| `risk.weekly_dd_halt` | `0.07` | 7% weekly loss → halt new trades until Monday |
-| `risk.max_dd_from_peak` | `0.10` | 10% from equity peak → HALTED_PEAK + lock file |
+| `risk.daily_dd_halt` | `0.025` | 2.5% daily loss → halt new trades until next day (code fallback is `0.03`) |
+| `risk.weekly_dd_halt` | `0.06` | 6% weekly loss → halt new trades until Monday (code fallback is `0.07`) |
+| `risk.max_dd_from_peak` | `0.08` | 8% from equity peak → HALTED_PEAK + lock file (code fallback is `0.10`) |
 | `risk.correlation_reject_threshold` | `0.85` | New symbol corr > 85% vs existing positions → reject |
 | `backtest.slippage_pct` | `0.0005` | 0.05% per-trade slippage assumption |
 | `backtest.initial_capital` | `100000` | Starting USD capital for backtest simulation |
@@ -555,8 +566,8 @@ All values below are defaults from `config/settings.yaml`. Override by editing t
 | `system.retrain_day` | `Monday` | Day of week to check for background retrain |
 | `system.bar_timeframe` | `1Day` | Decision-bar size for the live loop. Must be a supported value (`1Day` / `1Hour` / `1Min` and case aliases); anything else raises rather than falling back to daily |
 | `system.max_bars_without_data` | `3` | Consecutive equity market-data freshness failures before the feed is declared degraded (escalation threshold, **not** where blocking begins) |
-| `risk.equity_quote_max_age_seconds` | `15` | Max age of an equity execution quote. An **execution-recency** bound. Provisional; not yet read by any production caller (R2-B1 defines the policy, R2-B2 activates it) |
-| `risk.crypto_quote_max_age_seconds` | `300` | Max age of a crypto execution quote. Only a **coarse feed-outage / gross-staleness backstop**, *not* a recency guarantee. Provisional; not yet read by any production caller |
+| `risk.equity_quote_max_age_seconds` | `15` | Max age of an equity execution quote. An **execution-recency** bound. Read on every gated BUY by `risk_manager._quote_and_spread_gate` (activated in R2-B2b, `38ffd34`) and re-applied to the B3b retry quote. Value remains **provisional** — see the calibration note above |
+| `risk.crypto_quote_max_age_seconds` | `300` | Max age of a crypto execution quote. Only a **coarse feed-outage / gross-staleness backstop**, *not* a recency guarantee. Read on the same path as the equity bound (R2-B2b). Value remains **provisional**; overnight and weekend quiescence are unmeasured |
 
 ### Execution-quote age: two bounds, two different claims
 
@@ -749,9 +760,9 @@ hidden different one. Present-but-malformed is always refused.
 
 The retired `risk.max_spread_pct: 0.005` is **gone, not deprecated** — no alias, no fallback, no
 compatibility path. Two sources of truth for one threshold is how the previous inert check survived
-unnoticed. `RiskManager._max_spread_pct` still exists on its own hardcoded `0.005` fallback because
-deleting it would require changing `check_spread`, which is R2-B2b's job; it is unreachable in
-production while `TradeSignal` bid/ask remain `0.0/0.0`.
+unnoticed. R2-B2b removed the last trace: `RiskManager._max_spread_pct` no longer exists, and
+`check_spread` now takes a `QuoteVerdict` and delegates to `spread_policy.assess_spread`. There is
+exactly one spread threshold and one spread formula in the repository.
 
 
 ---
@@ -1278,6 +1289,17 @@ pins that there is no fourth.
 
 ### Still out of scope
 
+- **Live and backtest allocations disagree — open finding, logged 2026-09-08 for later review.**
+  The three strategy tiers hardcode their allocations as class constants (95% / 1.25× low-vol,
+  60% high-vol), while `WalkForwardBacktester._target_allocation` reads
+  `strategy.low_vol_allocation` (`0.85`) and `strategy.high_vol_allocation` (`0.40`) from
+  `settings.yaml`. **The walk-forward backtest therefore validates an allocation the live path
+  never uses**, and `strategy.low_vol_leverage` has no reader anywhere. This is a
+  code/config divergence, **not** documentation drift: the doc describes live behaviour correctly
+  and the config describes backtest behaviour correctly — they simply disagree with each other.
+  Whether to make the tiers config-driven or to align the config to the constants is a strategy
+  decision, and neither production code nor config was changed to reconcile it. See the tier table
+  under [StrategyOrchestrator](#3-strategyorchestrator-coreregime_strategiespy).
 - **`max_sector_exposure` — chain step 12 is inert.** There is no sector data source in this
   repository. `Orchestrator` hardcodes `sector="unknown"` (`orchestrator.py:1731`) and
   `sector_exposure={}` (`orchestrator.py:1757`), and `PositionTracker.get_portfolio_state` does the
