@@ -163,10 +163,31 @@ A sequential 15-step gate that validates every proposed trade signal. Returns on
 9. **Position sizing** — compute shares via risk formula (see below); reject if result is below `min_position_dollars`
 10. **Single-position cap** — `(shares × entry) / equity` must not exceed `max_single_position` (15%)
 11. **Total exposure** — total portfolio deployment including the new position must not exceed `max_exposure` (80%)
-12. **Sector exposure** — symbol's sector must not exceed `max_sector_exposure` (30%) after the trade
+12. **Sector exposure** — symbol's sector must not exceed `max_sector_exposure` (30%) after the trade — **INERT, see the note below**
 13. **Leverage** — gross exposure (sum of absolute position values / equity) including the new position must not exceed `max_leverage`
 14. **Correlation** — if `market_data` is available, correlation of the new symbol against all existing positions is checked; reduce if > 0.70, reject if > 0.85
 15. **Overnight gap risk** — position value must not exceed the overnight gap-adjusted cap (`overnight_gap_multiplier × overnight_gap_portfolio_pct × equity` / `max_single_position`)
+
+> **Step 12 is inert: `max_sector_exposure` cannot reject anything today.**
+>
+> The check itself (`risk_manager.py:558-562`) is correct. Nothing supplies it with evidence:
+>
+> - `Orchestrator._signal_to_trade_signal` hardcodes `sector="unknown"` (`orchestrator.py:1731`)
+> - `Orchestrator._build_portfolio_state` hardcodes `sector_exposure={}` (`orchestrator.py:1757`)
+> - `PositionTracker.get_portfolio_state` hardcodes `sector_exposure={}` (`position_tracker.py:904`)
+>
+> So `portfolio.sector_exposure.get("unknown", 0.0)` always returns `0.0`, and the step reduces to
+> "reject a single order exceeding 30% of equity" — which step 10 already blocks at
+> `max_single_position: 0.15`. **`max_sector_exposure: 0.30` has no effect on any decision.**
+>
+> This is not an oversight in the check; it is the absence of a data source, recorded in-code at
+> `position_tracker.py:904` as `# no sector feed without additional data source`. No sector
+> classification is fetched, cached, or configured anywhere in this repository.
+>
+> Whether to retire the key or acquire a sector feed is an open decision — see
+> [Still out of scope](#still-out-of-scope). Note that a *working* 30% cap over the current
+> universe would refuse nearly every trade, since all ten configured equities are mega-cap US
+> tech/index, so "implement it" is not the obviously correct branch.
 
 **Position sizing formula:**
 
@@ -1257,6 +1278,16 @@ pins that there is no fourth.
 
 ### Still out of scope
 
+- **`max_sector_exposure` — chain step 12 is inert.** There is no sector data source in this
+  repository. `Orchestrator` hardcodes `sector="unknown"` (`orchestrator.py:1731`) and
+  `sector_exposure={}` (`orchestrator.py:1757`), and `PositionTracker.get_portfolio_state` does the
+  same (`position_tracker.py:904`, commented `# no sector feed without additional data source`).
+  The check at `risk_manager.py:558-562` is correct and is deliberately left in place; only its
+  evidence is missing, so the configured `0.30` cannot reject anything. Acquiring a feed is not the
+  obviously correct fix: all ten configured equities are mega-cap US tech/index, so a *working* 30%
+  cap would refuse nearly every trade. Retiring the key or sourcing sector data is an open
+  decision, recorded here rather than left to read as an active control. See the step-12 note under
+  [RiskManager](#4-riskmanager-corerisk_managerpy).
 - **`_on_trade_update` key form.** The trade-update handler keys by the *order* symbol, which for
   crypto is the canonical pair submitted to the venue, while `sync()` keys by the *position* symbol.
   Before B7 those disagreed, so the same crypto holding could exist under two keys and the next

@@ -69,6 +69,17 @@ risk:
   weekly_dd_reduce: 0.05           # Weekly drawdown % that triggers position reduction
   weekly_dd_halt: 0.06             # Weekly drawdown % that halts all new trades
   max_dd_from_peak: 0.08           # Max drawdown from equity peak before full halt
+  # INERT -- this value cannot reject anything today. Chain step 12 reads
+  # `portfolio.sector_exposure.get(signal.sector, 0.0)`, but there is no sector
+  # data source: orchestrator.py:1731 hardcodes sector="unknown",
+  # orchestrator.py:1757 and position_tracker.py:904 hardcode
+  # sector_exposure={} (the latter commented "no sector feed without additional
+  # data source"). The lookup therefore always yields 0.0, leaving step 12 able
+  # only to refuse a single order above 30% of equity -- which
+  # max_single_position: 0.15 already refuses first at step 10.
+  # Left in place rather than deleted so the intent survives; retiring the key
+  # or sourcing sector data is an open decision. See docs/ARCHITECTURE.md,
+  # "Still out of scope". Changing this number has NO effect until then.
   max_sector_exposure: 0.30        # Max fraction of equity in any single sector
   min_position_dollars: 100        # Minimum order value in USD
   # ---------------------------------------------------------------------
