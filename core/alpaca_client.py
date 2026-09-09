@@ -65,6 +65,59 @@ class BrokerPosition:
 
 
 # ---------------------------------------------------------------------------
+# Retry classification (R2 / audit F15)
+# ---------------------------------------------------------------------------
+
+# HTTP statuses whose failure CANNOT be changed by retrying. The venue
+# rejected the request, so the operation was never applied -- there is no
+# side effect to reconcile and no later attempt can succeed. Retrying them
+# cost up to ~17 minutes of blocked thread for no possible benefit.
+#
+# THIS IS AN ALLOWLIST, DELIBERATELY, AND MUST STAY ONE. Only statuses proven
+# permanent belong here. Everything absent -- 409, every 5xx, every network
+# exception, anything unrecognised -- keeps its pre-F15 retry behaviour
+# untouched. A denylist would silently reclassify the AMBIGUOUS cases that
+# audit F17 owns, and F15 must not touch those: for a MUTATION, a 5xx or a
+# read timeout may mean the operation already succeeded remotely.
+#
+# 400 malformed request         401 bad credentials
+# 403 forbidden/entitlement     404 resource does not exist
+# 422 semantic validation
+PERMANENT_HTTP_STATUSES: frozenset = frozenset({400, 401, 403, 404, 422})
+
+# Rate limiting. Identified from the STRUCTURED status, never a substring of
+# the response body: `"429" in str(exc)` matches any body that merely
+# contains those digits -- a limit_price of 1429.00, a quantity, an order id
+# -- and mis-sleeps 60 s per attempt on a permanent validation error.
+RATE_LIMIT_HTTP_STATUS: int = 429
+
+# Wait when Retry-After is absent or unusable. Preserves the pre-F15 value.
+RATE_LIMIT_FALLBACK_WAIT_SECONDS: float = 60.0
+
+# Ceiling on an honoured Retry-After, so a hostile or malformed header can
+# never produce an unbounded wait.
+#
+# THE BOUND IS REQUIRED; THIS VALUE IS PROVISIONAL. A finite ceiling is part
+# of the reviewed F15 contract -- without one, a single malformed header
+# could park a broker call indefinitely. The specific figure is NOT:
+#
+#   * broker-derived -- Alpaca publishes no maximum Retry-After, and none
+#     was observed; nothing in the SDK validates or bounds the header;
+#   * an approved trading or risk threshold -- it gates only how long this
+#     client waits before its next attempt. It sizes nothing, prices
+#     nothing, and gates no order;
+#   * ratified project policy -- it is a defensive implementation ceiling
+#     chosen during F15 implementation, with no prior authority in
+#     `config/settings.yaml` or `docs/`.
+#
+# It is deliberately not exposed as config: promoting an unevidenced number
+# to a tunable would imply an operator has grounds to tune it. Evidence --
+# an observed Retry-After above this, or documented broker behaviour -- may
+# justify changing it, and that change should carry the evidence with it.
+RATE_LIMIT_MAX_WAIT_SECONDS: float = 300.0
+
+
+# ---------------------------------------------------------------------------
 # AlpacaClient
 # ---------------------------------------------------------------------------
 
@@ -387,12 +440,101 @@ class AlpacaClient:
             str(account.status),
         )
 
+    @staticmethod
+    def _http_status(exc: BaseException) -> Optional[int]:
+        """
+        HTTP status carried by *exc*, or None when it carries none.
+
+        Reads ONLY `APIError.status_code`, which alpaca-py populates from the
+        `requests` HTTPError it wraps (`alpaca/common/rest.py` passes
+        `http_error` at its single raise site, so the field is reliably
+        present for HTTP failures).
+
+        `APIError.code` and `.message` are deliberately NOT consulted: both
+        call `json.loads` on the raw response body and raise
+        `JSONDecodeError` when the venue returns HTML, an empty body, or a
+        proxy error page. Classification must never depend on the body
+        parsing.
+
+        Returns None for connection resets, timeouts, DNS and TLS failures
+        (raised by `requests`, which alpaca-py does not wrap) and for any
+        unrecognised exception -- all of which keep their pre-F15 behaviour.
+        """
+        try:
+            status = getattr(exc, "status_code", None)
+        except Exception:
+            # status_code is a property; a malformed exception must not
+            # break classification.
+            return None
+        # bool is an int subclass; reject it explicitly.
+        if isinstance(status, bool) or not isinstance(status, int):
+            return None
+        return status
+
+    @staticmethod
+    def _retry_after_seconds(exc: BaseException) -> Optional[float]:
+        """
+        Seconds requested by a `Retry-After` header, when present and usable.
+
+        Returns None -- meaning "fall back to the fixed wait" -- when the
+        header is absent, unparseable, negative, or expressed in the
+        HTTP-date form, which is not honoured here. Any value is clamped to
+        RATE_LIMIT_MAX_WAIT_SECONDS so a malformed header cannot produce an
+        unbounded wait.
+        """
+        try:
+            response = getattr(exc, "response", None)
+            headers = getattr(response, "headers", None)
+            if headers is None:
+                return None
+            raw = headers.get("Retry-After")
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        try:
+            seconds = float(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        if seconds != seconds or seconds in (float("inf"), float("-inf")):
+            return None
+        if seconds < 0:
+            return None
+        return min(seconds, RATE_LIMIT_MAX_WAIT_SECONDS)
+
     def _with_retry(self, fn, *args, **kwargs):
         """
         Call *fn* with exponential back-off on failure.
 
-        HTTP 429 responses get a fixed 60-second wait before being counted
-        as one of the allowed attempts.
+        THREE CLASSES, AND ONLY THE FIRST IS NEW (audit F15).
+
+        PERMANENT -- a status in PERMANENT_HTTP_STATUSES. The venue rejected
+        the request, so it was never applied. The exception is re-raised
+        immediately, unchanged and untranslated, after exactly one call.
+
+        RATE LIMITED -- status 429, identified structurally. Honours
+        `Retry-After` when usable, otherwise waits
+        RATE_LIMIT_FALLBACK_WAIT_SECONDS. Consumes one attempt, as before.
+
+        EVERYTHING ELSE -- 409, every 5xx, connection resets, connect and
+        read timeouts, DNS and TLS failures, unrecognised exceptions --
+        retries with the pre-existing exponential back-off, UNCHANGED.
+
+        WHAT THIS DOES NOT DO. It does not make retrying a MUTATION safe.
+        `_with_retry` wraps order submission, cancellation and liquidation,
+        and for those a 5xx or a read timeout may mean the operation already
+        succeeded remotely while the response was lost -- repeating it can
+        duplicate a broker-side effect. That is audit **F17**, it is
+        unresolved, and the classes above are left deliberately untouched so
+        it stays visible rather than appearing fixed. Note also that
+        alpaca-py retries 429 and 504 in its own REST layer
+        (DEFAULT_RETRY_EXCEPTION_CODES), i.e. BELOW this boundary, so a 504
+        mutation retry can occur without this method being involved at all.
+
+        NO SLEEP FOLLOWS THE FINAL ATTEMPT. The pre-F15 loop slept after the
+        last failed attempt and then exited immediately to re-raise, so the
+        delay was unobservable dead latency: ten sleeps of 1..512 s totalled
+        1023 s (~17.05 min) where nine totalling 511 s is the whole benefit.
 
         Args:
             fn: Callable to invoke.
@@ -402,35 +544,76 @@ class AlpacaClient:
             Whatever fn returns.
 
         Raises:
-            The last exception once all retry attempts are exhausted.
+            The permanent exception immediately, or the last exception once
+            all retry attempts are exhausted.
         """
         last_exc: Exception = RuntimeError("No attempts made")
+        final_attempt = self._reconnect_attempts - 1
 
         for attempt in range(self._reconnect_attempts):
             try:
                 return fn(*args, **kwargs)
             except Exception as exc:
                 last_exc = exc
-                exc_str = str(exc)
+                status = self._http_status(exc)
 
-                # Detect rate-limit response
-                if "429" in exc_str or "rate limit" in exc_str.lower():
+                # ---- PERMANENT: fail fast, exactly one call, zero sleep ----
+                if status is not None and status in PERMANENT_HTTP_STATUSES:
                     self._logger.warning(
-                        "Rate-limited by Alpaca (attempt %d/%d) — waiting 60s",
+                        "Alpaca call failed permanently (HTTP %d), not "
+                        "retrying: %s",
+                        status,
+                        exc,
+                    )
+                    # Bare re-raise: same object, same traceback, no
+                    # translation, so every caller's existing handling --
+                    # including get_position's not-found contract -- is
+                    # unchanged.
+                    raise
+
+                # ---- RATE LIMITED ----
+                if status is not None and status == RATE_LIMIT_HTTP_STATUS:
+                    honoured = self._retry_after_seconds(exc)
+                    wait = (honoured if honoured is not None
+                            else RATE_LIMIT_FALLBACK_WAIT_SECONDS)
+                    if attempt >= final_attempt:
+                        self._logger.warning(
+                            "Rate-limited by Alpaca (attempt %d/%d); no "
+                            "attempts remain",
+                            attempt + 1,
+                            self._reconnect_attempts,
+                        )
+                        break
+                    self._logger.warning(
+                        "Rate-limited by Alpaca (attempt %d/%d) — waiting "
+                        "%.1fs (%s)",
                         attempt + 1,
                         self._reconnect_attempts,
+                        wait,
+                        "Retry-After" if honoured is not None else "fallback",
                     )
-                    time.sleep(60)
-                else:
-                    delay = self._reconnect_base_delay * (2 ** attempt)
+                    time.sleep(wait)
+                    continue
+
+                # ---- TRANSIENT / AMBIGUOUS: unchanged from pre-F15 ----
+                delay = self._reconnect_base_delay * (2 ** attempt)
+                if attempt >= final_attempt:
                     self._logger.warning(
-                        "Alpaca call failed (attempt %d/%d): %s — retrying in %.1fs",
+                        "Alpaca call failed (attempt %d/%d): %s — no "
+                        "attempts remain",
                         attempt + 1,
                         self._reconnect_attempts,
                         exc,
-                        delay,
                     )
-                    time.sleep(delay)
+                    break
+                self._logger.warning(
+                    "Alpaca call failed (attempt %d/%d): %s — retrying in %.1fs",
+                    attempt + 1,
+                    self._reconnect_attempts,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
 
         self._status = ConnectionStatus.DEGRADED
         self._logger.error(

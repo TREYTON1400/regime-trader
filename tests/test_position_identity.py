@@ -58,7 +58,9 @@ recorded in tests/test_initial_buy_pricing.py.
 """
 
 import ast
+import collections
 import inspect
+import logging
 import re
 import socket
 import time
@@ -810,24 +812,94 @@ class TestSellRetryClamp:
             assert got is None or got <= float(held) + 1e-12
             assert got is None or got <= remaining + 1e-12
 
-    def test_50_with_retry_is_byte_identical(self):
-        import subprocess
-        head = subprocess.run(
-            ["git", "show", "HEAD:core/alpaca_client.py"],
-            cwd=str(_repo_root()), capture_output=True, text=True,
-            check=True).stdout
+    def test_50_retry_boundary_invariants_replacing_the_b7_tripwire(self):
+        """
+        REPLACES `test_50_with_retry_is_byte_identical`, retired with F15.
 
-        def fn(src, name):
-            tree = ast.parse(src)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.FunctionDef) and node.name == name:
-                    return ast.unparse(node)
-            raise AssertionError(name)
+        WHY THE ORIGINAL EXISTED. It was a B7 SCOPE tripwire. B7 fixed the
+        crypto SELL stall by correcting the SYMBOL FORM handed to
+        `/v2/positions/{id}`, and this assertion proved B7 had not also
+        quietly changed the retry boundary -- keeping that commit readable
+        as exactly one change.
 
-        current = _read("core/alpaca_client.py")
-        assert fn(head, "_with_retry") == fn(current, "_with_retry")
-        assert fn(head, "get_position") == fn(current, "get_position")
-        assert head == current, "alpaca_client.py must be untouched by B7"
+        WHY IT IS RETIRED. Its purpose expired when B7 closed, and it now
+        forbids the very work it was documenting as deferred: F15 must
+        modify `_with_retry`. It was also SELF-INVALIDATING -- it diffed
+        against `git show HEAD:...`, so it constrained only UNCOMMITTED
+        changes and passed again the moment one was committed. That is the
+        same defect that broke `test_21` during B5.
+
+        WHAT REPLACES IT. The invariant B7 actually cared about was that
+        retry semantics are DELIBERATE, not that the file is frozen. These
+        assert that behaviourally, so a reviewed change is permitted and an
+        accidental one is not.
+        """
+        from core.alpaca_client import (
+            PERMANENT_HTTP_STATUSES,
+            RATE_LIMIT_HTTP_STATUS,
+        )
+
+        # (a) The permanent set is exactly the five statuses F15 established,
+        #     and it is a frozenset -- an allowlist that cannot be mutated
+        #     at runtime into a denylist.
+        assert PERMANENT_HTTP_STATUSES == frozenset({400, 401, 403, 404, 422})
+        assert isinstance(PERMANENT_HTTP_STATUSES, frozenset)
+        assert RATE_LIMIT_HTTP_STATUS == 429
+
+        # (b) The classes audit F17 owns are NOT in the permanent set. If a
+        #     later change adds one, a MUTATION would stop being retried on
+        #     an outcome that may have already succeeded remotely -- a
+        #     silent, unreviewed change of failure direction.
+        for ambiguous in (409, 500, 502, 503, 504):
+            assert ambiguous not in PERMANENT_HTTP_STATUSES
+
+        # (c) `_with_retry` still lives on AlpacaClient and is still the
+        #     single boundary every broker call passes through.
+        from core.alpaca_client import AlpacaClient
+        assert callable(getattr(AlpacaClient, "_with_retry", None))
+
+    def test_50b_get_position_not_found_contract_survives_f15(self):
+        """
+        `get_position` must still return None -- not raise -- when the
+        broker reports no such position, and it must still RAISE anything
+        else. F15 makes a 404 arrive after one attempt instead of ten; it
+        must not change which exception the caller sees.
+
+        This is the position-identity half of the retired tripwire, kept.
+        """
+        from core.alpaca_client import AlpacaClient
+
+        class _Boom:
+            def __init__(self, exc):
+                self._exc = exc
+                self.calls = 0
+
+            def get_open_position(self, symbol):
+                self.calls += 1
+                raise self._exc
+
+        for body, expect_none in (
+            ('{"code":40410000,"message":"position does not exist"}', True),
+            ("404 not found", True),
+            ('{"code":40010001,"message":"bad request"}', False),
+        ):
+            client = AlpacaClient.__new__(AlpacaClient)
+            client._logger = logging.getLogger("t50b")
+            client._reconnect_attempts = 3
+            client._reconnect_base_delay = 1.0
+            client._status = None
+            client._request_times = collections.deque()
+            client._max_rpm = 10_000
+            fake = _Boom(_api_error(body, status=404 if expect_none else 400))
+            client._trading = fake
+
+            if expect_none:
+                assert client.get_position("SPY") is None
+            else:
+                with pytest.raises(Exception):
+                    client.get_position("SPY")
+            # Permanent either way: exactly one underlying call.
+            assert fake.calls == 1
 
     def test_51_no_backoff_is_waited_through(self):
         """
@@ -848,6 +920,30 @@ class TestSellRetryClamp:
         assert "_broker_symbol(symbol, self._symbol_map)" in code
         assert "self._client.get_position(lookup_symbol)" in code
         assert "self._client.get_position(symbol)" not in code
+
+
+def _api_error(body, status=None, headers=None):
+    """
+    Build a real alpaca-py APIError with a controllable HTTP status.
+
+    APIError reads its status from the wrapped requests HTTPError's
+    `.response.status_code`, so the fake response carries that plus optional
+    headers for Retry-After. Using the real exception class keeps these
+    tests honest about the structure the production classifier reads.
+    """
+    from alpaca.common.exceptions import APIError
+
+    class _Resp:
+        def __init__(self, code, hdrs):
+            self.status_code = code
+            self.headers = dict(hdrs or {})
+
+    class _HTTPErr(Exception):
+        def __init__(self, code, hdrs):
+            self.response = _Resp(code, hdrs)
+            self.request = None
+
+    return APIError(body, _HTTPErr(status, headers) if status is not None else None)
 
 
 def _repo_root():
