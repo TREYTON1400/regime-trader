@@ -705,15 +705,43 @@ class TestNotWired:
     that, so wiring cannot arrive without a deliberate test change.
     """
 
-    def test_48_no_production_module_imports_order_intent(self):
+    #: Pure modules permitted to import the identity because they are
+    #: themselves unwired, and each pins its own no-wiring assertions.
+    #:
+    #: F17-3a's record model MUST import it: `new_prepared_record` calls
+    #: `encode_client_order_id` as the validation gate, which is the only
+    #: thing preventing a directly-constructed `OrderIntent` from reaching a
+    #: journal record. Adding it here was the "deliberate test change" this
+    #: class's docstring anticipates -- see
+    #: tests/test_mutation_journal_record.py::TestNotWired.
+    PURE_UNWIRED_IMPORTERS = {"mutation_journal_record.py"}
+
+    def test_48_no_wired_production_module_imports_order_intent(self):
+        """
+        The identity must not reach any module that submits orders.
+
+        Narrowed from "no production module at all" to name the exception
+        explicitly, which is stronger: the order-path modules below are now
+        asserted individually rather than relying on a repository-wide
+        emptiness that any future pure module would break.
+        """
         core = _repo_root() / "core"
-        importers = [
+        importers = {
             path.name for path in sorted(core.glob("*.py"))
             if path.name != "order_intent.py"
             and "order_intent" in path.read_text()
-        ]
-        assert importers == [], (
-            "order_intent is imported by production code: %s" % importers)
+        }
+        unexpected = sorted(importers - self.PURE_UNWIRED_IMPORTERS)
+        assert unexpected == [], (
+            "order_intent is imported by unexpected production code: %s"
+            % unexpected)
+
+        # The modules that actually talk to the broker must be clean.
+        for wired in ("order_executor.py", "orchestrator.py",
+                      "alpaca_client.py", "market_data.py",
+                      "risk_manager.py", "position_tracker.py"):
+            src = (core / wired).read_text()
+            assert "order_intent" not in src, wired
 
     def test_49_order_executor_still_sends_no_client_order_id(self):
         src = (_repo_root() / "core" / "order_executor.py").read_text()
