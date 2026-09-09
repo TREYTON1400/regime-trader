@@ -11,8 +11,8 @@
 > **Read this first.** Completing the configuration below makes the code
 > *mechanically capable of requesting* live mode. It is **not** approval, and it
 > is **not** evidence that this bot is ready for real capital. Readiness
-> criteria for real-money trading are **not defined in this repository** and
-> remain an open decision. See §1a below.
+> criteria are defined in **`docs/GO-LIVE.md`**, and they have **not** been met.
+> See §1a below.
 
 ### Credential source
 
@@ -105,10 +105,22 @@ Satisfying every step above means only that the code will *accept* a live-mode
 request. It says nothing about whether the strategy, the risk controls, or the
 operator are ready for real capital.
 
-This repository deliberately **does not define** go-live criteria — no minimum
-paper-trading period, no performance or drawdown threshold, no capital limit,
-no approval checklist. That decision is unresolved and lives outside this
-document. Nothing in this FAQ constitutes authorization.
+Go-live criteria **are now defined**, in **`docs/GO-LIVE.md`** — a minimum paper
+observation window, operational-reliability conditions, risk-limit compliance,
+performance thresholds, backtest/production equivalence, execution-safety
+finding disposition, test and repository requirements, and a dated operator
+sign-off block.
+
+That document is marked **DRAFT — NOT APPROVED FOR LIVE TRADING**, and its
+criteria have **not** been met. Two known findings block it outright: **F14**
+(the crypto BUY path cannot place its own minimum-sized order — Alpaca's $10
+notional floor is not enforced locally) and **F12** (the backtester validates a
+different allocation than the live strategy trades).
+
+Satisfying the checklist still does not authorize anything. `docs/GO-LIVE.md`
+§15 requires a **separate, dated operator decision**, and §1 of that document
+explicitly rejects "an AI assistant recommends it" as grounds. Nothing in this
+FAQ constitutes authorization.
 
 ### 1b. Does dry-run affect this?
 

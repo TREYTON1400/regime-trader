@@ -460,11 +460,17 @@ python main.py --mode stress-test
 
 Review all three outputs before considering live trading.
 
-> **This runbook does not define go-live criteria.** There is no minimum
-> paper-trading period, performance or drawdown threshold, capital limit, or
-> approval checklist recorded here — that decision is unresolved and lives outside
-> this document. Running these three commands is an evaluation step, not an
-> approval gate. See **FAQ §1a**.
+> **Go-live criteria are defined in `docs/GO-LIVE.md`, not here.** That document
+> records the minimum paper observation window, operational-reliability
+> conditions, risk-limit compliance, performance thresholds, backtest/production
+> equivalence, execution-safety finding disposition, test and repository
+> requirements, and a dated operator sign-off block.
+>
+> It is marked **DRAFT — NOT APPROVED FOR LIVE TRADING** and its criteria have
+> **not** been met. Running these three commands is an evaluation step, not an
+> approval gate — `docs/GO-LIVE.md` §9 requires a green full suite and §5
+> requires paper and backtest results reported **separately**, so a good backtest
+> here satisfies neither. See also **FAQ §1a**.
 
 ---
 
