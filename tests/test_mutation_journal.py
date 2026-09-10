@@ -1305,10 +1305,30 @@ class TestApiAndWiring:
         and it MISSED both `import core.mutation_journal` and
         `order_executor` importing `mutation_journal_record`. Parsing the
         imports removes the guesswork.
+
+        F17-3c ADDED ONE PERMITTED IMPORTER. `mutation_journal_replay`
+        adopts the writer's descriptor, so it must import it; that is the
+        whole point of the lock handoff. It is itself unwired, which
+        `test_75c` asserts, so the writer is still unreachable from anything
+        that trades.
         """
         importers = {name for name, deps in _core_import_graph().items()
                      if "mutation_journal" in deps}
-        assert importers == set(), sorted(importers)
+        assert importers == {"mutation_journal_replay"}, sorted(importers)
+
+    def test_75c_replay_is_itself_unwired(self):
+        """
+        The permitted importer must be a leaf. If replay were consumed by
+        anything, `test_75`'s allowance would have silently become a route
+        from the order path into the writer.
+        """
+        graph = _core_import_graph()
+        consumers = {name for name, deps in graph.items()
+                     if "mutation_journal_replay" in deps}
+        assert consumers == set(), sorted(consumers)
+        reach = _reachable(graph, "mutation_journal_replay")
+        assert reach <= {"mutation_journal", "mutation_journal_record",
+                         "order_intent"}, sorted(reach)
 
     def test_75b_broker_facing_modules_reach_no_journal_layer(self):
         """Transitive, so an indirect acquisition cannot slip past."""

@@ -87,6 +87,7 @@ __all__ = [
     "canonical_bytes",
     "payload_checksum",
     "frame_record",
+    "resolve_paths",
     "MutationJournalWriter",
 ]
 
@@ -171,11 +172,13 @@ CHECKSUM_HEX_LENGTH: int = 32
 #: policy -- there is no prior authority for it in `config/settings.yaml` or
 #: `docs/`. It exists because JSONL append atomicity is not guaranteed for
 #: arbitrarily large records, so a bounded line is likelier to land whole.
-#: Measured worst cases when this was chosen: a PREPARED line 404 bytes, a
-#: transition line with both diagnostic text fields at their maximum 774
-#: bytes, the framed envelope 864 bytes. 4096 leaves roughly 4.7x headroom
-#: and stays within one page. An over-long record is REFUSED, never
-#: truncated.
+#: MEASURED COMPLETE PHYSICAL LINES, envelope and newline included, which is
+#: exactly what this ceiling bounds: header 200 bytes, a PREPARED line 430,
+#: and a transition line with both diagnostic text fields at their maximum
+#: 820. (An earlier revision of this comment quoted 404/774 -- those were
+#: canonical PAYLOAD sizes, not framed lines, so they measured something
+#: else.) 4096 leaves roughly 5x headroom over the worst case and stays
+#: within one page. An over-long record is REFUSED, never truncated.
 MAX_RECORD_BYTES: int = 4096
 
 #: Runtime root. Deliberately NOT a `settings.yaml` key at F17-3b: no caller
@@ -388,6 +391,48 @@ def _fsync_directory_fd(dir_fd: int, path: str) -> None:
         ) from exc
 
 
+def resolve_paths(*, mode: JournalMode, path: Optional[str],
+                  root: str, base: Optional[str]):
+    """
+    Resolve a journal path into its ownership boundary and owned components.
+
+    Shared by creation and by F17-3c's verified reopen so both agree on which
+    components are writer-owned. A second copy of this arithmetic is exactly
+    how a reopen path would end up policing a different set of directories
+    than creation did.
+
+    Returns:
+        (journal_path, directory, filename, base, components)
+
+    Raises:
+        MutationJournalError: the path names no file, or escapes *base*.
+    """
+    journal_path = path if path is not None else default_journal_path(
+        mode, root)
+    directory = os.path.dirname(journal_path) or os.path.curdir
+    filename = os.path.basename(journal_path)
+    if not filename:
+        raise MutationJournalError(
+            f"journal path {journal_path!r} names no file."
+        )
+
+    if base is None:
+        base = (os.path.curdir if path is None
+                else (os.path.dirname(directory) or os.path.curdir))
+
+    relative = os.path.relpath(directory, base)
+    components = [p for p in relative.split(os.sep)
+                  if p and p != os.path.curdir]
+    if os.path.pardir in components or os.path.isabs(relative):
+        raise MutationJournalError(
+            f"journal directory {directory!r} does not lie beneath its "
+            f"ownership base {base!r}. Refusing: a path that escapes the "
+            f"base would police, or create, directories this component "
+            f"does not own."
+        )
+    return journal_path, directory, filename, base, components
+
+
 # ---------------------------------------------------------------------------
 # Writer
 # ---------------------------------------------------------------------------
@@ -497,28 +542,8 @@ class MutationJournalWriter:
         # fingerprint cannot disagree with each other by construction.
         fingerprint = account_fingerprint(mode, account_id)
 
-        journal_path = path if path is not None else default_journal_path(
-            mode, root)
-        directory = os.path.dirname(journal_path) or os.path.curdir
-        filename = os.path.basename(journal_path)
-        if not filename:
-            raise MutationJournalError(
-                f"journal path {journal_path!r} names no file."
-            )
-
-        if base is None:
-            base = (os.path.curdir if path is None
-                    else (os.path.dirname(directory) or os.path.curdir))
-
-        relative = os.path.relpath(directory, base)
-        components = [p for p in relative.split(os.sep) if p and p != os.path.curdir]
-        if os.path.pardir in components or os.path.isabs(relative):
-            raise MutationJournalError(
-                f"journal directory {directory!r} does not lie beneath its "
-                f"ownership base {base!r}. Refusing: a path that escapes the "
-                f"base would police, or create, directories this component "
-                f"does not own."
-            )
+        journal_path, directory, filename, base, components = resolve_paths(
+            mode=mode, path=path, root=root, base=base)
 
         dir_fd = cls._descend_owned(base, components)
         try:
@@ -561,6 +586,43 @@ class MutationJournalWriter:
 
         return cls(path=journal_path, mode=mode, fingerprint=fingerprint,
                    fd=fd, next_seq=FIRST_RECORD_SEQ)
+
+    @classmethod
+    def _adopt(cls, *, path: str, mode: JournalMode, fingerprint: str,
+               fd: int, next_seq: int) -> "MutationJournalWriter":
+        """
+        INTERNAL. Adopt a journal fd that F17-3c has already verified.
+
+        PRECONDITIONS THE CALLER MUST HAVE ESTABLISHED, and which this method
+        deliberately does NOT re-check, because re-checking would mean
+        re-resolving state the caller proved under a lock this method cannot
+        see:
+
+          * *fd* is open on the journal, obtained through the same owned
+            directory descent `create` uses;
+          * an exclusive `flock` is HELD ON *fd* and has been held
+            continuously since before the first byte was read, so nothing
+            could have written between verification and adoption;
+          * the whole file has been replayed and verified;
+          * *next_seq* is the verified last sequence plus one.
+
+        Underscore-prefixed and absent from `__all__` on purpose: `create`
+        must not become create-or-reopen, and no public caller may supply a
+        sequence number. F17-3c's `resume_journal` is the only intended
+        caller.
+        """
+        if not isinstance(mode, JournalMode):
+            raise MutationJournalError(
+                f"mode must be a JournalMode member, got {mode!r}."
+            )
+        if not isinstance(next_seq, int) or isinstance(next_seq, bool) \
+                or next_seq < FIRST_RECORD_SEQ:
+            raise MutationJournalError(
+                f"next_seq must be an int >= {FIRST_RECORD_SEQ}, got "
+                f"{next_seq!r}."
+            )
+        return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
+                   next_seq=next_seq)
 
     # -- directory / file safety ---------------------------------------
 
@@ -649,13 +711,27 @@ class MutationJournalWriter:
                     # We made it, so mkdir's umask-masked mode is ours to fix.
                     if actual != JOURNAL_DIR_MODE:
                         os.fchmod(dir_fd, JOURNAL_DIR_MODE)
-                elif actual != JOURNAL_DIR_MODE:
-                    raise MutationJournalError(
-                        f"journal directory component {name!r} has mode "
-                        f"{actual:#o}, expected {JOURNAL_DIR_MODE:#o}. "
-                        f"Refusing rather than changing permissions on a "
-                        f"directory this component did not create."
-                    )
+                else:
+                    if actual != JOURNAL_DIR_MODE:
+                        raise MutationJournalError(
+                            f"journal directory component {name!r} has mode "
+                            f"{actual:#o}, expected {JOURNAL_DIR_MODE:#o}. "
+                            f"Refusing rather than changing permissions on a "
+                            f"directory this component did not create."
+                        )
+                    # OWNERSHIP, checked only on a directory we did NOT
+                    # create. F17-3c is the first component to ADOPT
+                    # existing authority -- a journal under a directory
+                    # owned by another user is not evidence about this
+                    # account's trading. Never chown'ed, only refused.
+                    owner = os.fstat(dir_fd).st_uid
+                    if owner != os.getuid():
+                        raise MutationJournalError(
+                            f"journal directory component {name!r} is owned "
+                            f"by uid {owner}, not {os.getuid()}. Refusing: a "
+                            f"directory owned by another user cannot be "
+                            f"trusted to hold this account's journal."
+                        )
             return dir_fd
         except BaseException:
             os.close(dir_fd)

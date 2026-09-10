@@ -1539,17 +1539,17 @@ class TestNotWired:
         THE BOUNDARY MOVED WITH F17-3b, DELIBERATELY.
 
         Before F17-3b this asserted that NO production module imported the
-        record model. F17-3b's durable writer is the one intended consumer
-        -- it exists to turn these records into bytes -- so the assertion
-        now names it and gets stronger elsewhere: the check is on the
-        IMPORT GRAPH, so a broker-facing module cannot acquire the record
-        model indirectly through the writer either.
+        record model. The journal layer has two intended consumers now and
+        no more: F17-3b's writer, which turns records into bytes, and
+        F17-3c's replay, which turns bytes back into records. The check is
+        on the IMPORT GRAPH, so a broker-facing module cannot acquire the
+        record model indirectly through either of them.
         """
         graph = _core_import_graph()
         direct = {name for name, deps in graph.items()
                   if "mutation_journal_record" in deps}
-        assert direct == {"mutation_journal"}, (
-            "only the F17-3b writer may consume the record model; got %s"
+        assert direct == {"mutation_journal", "mutation_journal_replay"}, (
+            "only the journal layer may consume the record model; got %s"
             % sorted(direct))
 
         for module in BROKER_FACING:
@@ -1581,17 +1581,19 @@ class TestNotWired:
 
     def test_109_writer_exists_replay_and_reconciler_do_not(self):
         """
-        The three F17-3/F17-5 boundaries, kept distinct rather than
-        collapsed into one "nothing exists yet".
+        The F17-3/F17-5 boundaries, kept distinct rather than collapsed
+        into one "nothing exists yet".
 
-        F17-3b's writer now EXISTS by design. Replay (F17-3c) and
-        reconciliation (F17-5) do not, and this is what keeps their arrival
-        a deliberate act.
+        F17-3b's writer and F17-3c's replay now EXIST by design.
+        Reconciliation (F17-5) does not, and this is what keeps its arrival
+        a deliberate act rather than a side effect of the journal becoming
+        readable.
         """
         core = _repo_root() / "core"
         assert (core / "mutation_journal.py").exists(), (
             "the F17-3b writer should exist by now")
-        assert not (core / "mutation_journal_replay.py").exists(), "F17-3c"
+        assert (core / "mutation_journal_replay.py").exists(), (
+            "the F17-3c replay should exist by now")
         assert not (core / "order_reconciler.py").exists(), "F17-5"
         assert not (core / "symbol_lock.py").exists(), "F17-7"
 

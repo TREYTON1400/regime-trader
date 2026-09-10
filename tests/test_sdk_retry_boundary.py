@@ -594,27 +594,35 @@ class TestF17RemainsOpen:
 
     def test_29_journal_exists_but_no_mutation_machinery_does(self):
         """
-        F17-3b's durable writer now exists. F17's RESIDUAL does not move.
+        F17-3b's writer and F17-3c's replay now exist. F17's RESIDUAL does
+        not move.
 
         This test originally asserted `core/mutation_journal.py` was absent,
-        and it fired -- as designed -- the moment F17-3b created it. The
-        boundary it guards is not "the journal must not exist" but "the
-        mutation-safety machinery must not have arrived unnoticed", so it
-        now asserts the latter directly.
+        and it fired -- as designed -- the moment F17-3b created it, then
+        again when F17-3c added replay. The boundary it guards is not "these
+        files must not exist" but "the mutation-safety machinery must not
+        have arrived unnoticed", so it asserts the latter directly.
 
-        A durable place to RECORD an intent is not the same thing as a
-        mutation-safe submission boundary. Everything below is still
-        missing, and that is what keeps F17 open.
+        A durable place to RECORD an intent, and a verified way to READ it
+        back, are still not a mutation-safe submission boundary. Nothing
+        decides anything about a broker order yet, and that is what keeps
+        F17 open.
         """
         core = _repo_root() / "core"
 
-        # The writer may exist -- it is deliberately unwired.
+        # These may exist -- both are deliberately unwired.
         assert (core / "mutation_journal.py").exists()
+        assert (core / "mutation_journal_replay.py").exists()
 
-        # ...but none of the mutation-safety machinery does.
+        # ...but none of the DECIDING machinery does.
         assert not (core / "order_reconciler.py").exists(), "F17-5"
-        assert not (core / "mutation_journal_replay.py").exists(), "F17-3c"
         assert not (core / "symbol_lock.py").exists(), "F17-7"
+
+        # And replay reads local evidence only: it never asks the broker.
+        replay = (core / "mutation_journal_replay.py").read_text()
+        for absent in ("alpaca", "submit_order", "get_order_by_client_id",
+                       "def reconcile", "requests."):
+            assert absent not in replay, absent
 
         executor = (core / "order_executor.py").read_text()
         assert "client_order_id=" not in executor

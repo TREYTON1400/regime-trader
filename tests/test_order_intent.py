@@ -762,7 +762,11 @@ class TestNotWired:
     #: `mutation_journal` (F17-3b) MUST import it for one constant --
     #: `CLIENT_ORDER_ID_SCHEMA`, written into the journal header so a reader
     #: can tell which identity schema a stored record belongs to.
-    PURE_UNWIRED_IMPORTERS = {"mutation_journal_record", "mutation_journal"}
+    #:
+    #: `mutation_journal_replay` (F17-3c) MUST import it too: it reconstructs
+    #: intent state from stored client order ids. It is equally unwired.
+    PURE_UNWIRED_IMPORTERS = {"mutation_journal_record", "mutation_journal",
+                              "mutation_journal_replay"}
 
     def test_48_no_wired_production_module_reaches_order_intent(self):
         """
@@ -806,17 +810,24 @@ class TestNotWired:
 
     def test_50_journal_writer_exists_reconciler_does_not(self):
         """
-        The boundary this test guards moved with F17-3b.
+        The boundary this test guards moved with F17-3b, and again with
+        F17-3c.
 
-        The writer is now expected; replay and reconciliation are not, and
-        keeping them named separately is what stops "F17-3b landed" being
-        read as "the journal work is done".
+        The writer and replay are now expected; RECONCILIATION is not.
+        Keeping them named separately is what stops "the journal reads back"
+        being mistaken for "something decides what to do about it".
         """
         core = _repo_root() / "core"
         assert (core / "mutation_journal.py").exists(), "F17-3b writer"
-        assert not (core / "mutation_journal_replay.py").exists(), "F17-3c"
+        assert (core / "mutation_journal_replay.py").exists(), "F17-3c replay"
         assert not (core / "order_reconciler.py").exists(), "F17-5"
         assert not (core / "symbol_lock.py").exists(), "F17-7"
+
+        # Replay reconstructs state; it never decides to act on it.
+        graph = _core_import_graph()
+        consumers = {n for n, deps in graph.items()
+                     if "mutation_journal_replay" in deps}
+        assert consumers == set(), sorted(consumers)
 
     def test_51_f17_remains_open(self):
         """
