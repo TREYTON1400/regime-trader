@@ -1228,8 +1228,15 @@ class TestNoWiring:
                           "replace_order_by_id"):
             assert forbidden not in called, forbidden
 
-    def test_79_no_production_module_imports_replay(self):
-        """AX"""
+    def test_79_only_the_session_module_imports_replay(self):
+        """
+        AX, with the boundary moved deliberately.
+
+        The journal session bootstrap selects between `create` and
+        `resume_journal`, so it MUST import this module. It is itself
+        unwired -- `test_79b` asserts that -- so the layer still terminates
+        in something nothing consumes.
+        """
         core = _repo_root() / "core"
         importers = []
         for path in sorted(core.glob("*.py")):
@@ -1243,7 +1250,27 @@ class TestNoWiring:
                     mod = node.names[0].name
                 if mod and "mutation_journal_replay" in mod:
                     importers.append(path.name)
-        assert importers == [], importers
+        assert importers == ["mutation_journal_session.py"], importers
+
+    def test_79b_the_session_module_is_a_leaf(self):
+        """
+        The permitted importer must have no consumers of its own, or
+        `test_79`'s allowance becomes a route into replay from anywhere.
+        """
+        core = _repo_root() / "core"
+        consumers = []
+        for path in sorted(core.glob("*.py")):
+            if path.name == "mutation_journal_session.py":
+                continue
+            for node in ast.walk(ast.parse(path.read_text())):
+                mod = None
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    mod = node.module
+                elif isinstance(node, ast.Import):
+                    mod = node.names[0].name
+                if mod and "mutation_journal_session" in mod:
+                    consumers.append(path.name)
+        assert consumers == [], consumers
 
     def test_80_order_executor_untouched(self):
         src = (_repo_root() / "core" / "order_executor.py").read_text()
@@ -1882,3 +1909,192 @@ class TestSemanticExceptionFamily:
         with pytest.raises(MutationJournalError, match="SYMLINK") as exc:
             _resume(tmp_path)
         assert not isinstance(exc.value, JournalReplayError)
+
+
+# ---------------------------------------------------------------------------
+# JournalNotFoundError -- the narrow absence signal
+# ---------------------------------------------------------------------------
+
+class TestNotFoundTypeSeparation:
+    """
+    `JournalNotFoundError` must mean FILE ABSENCE and nothing else.
+
+    It is the only replay outcome from which a caller may reach journal
+    CREATION, so every condition that shares its base class must be proven
+    NOT to raise it. Before it existed, absence was a plain
+    `JournalReplayError` -- identical by type to nine other refusals, and to
+    three more through subclassing.
+    """
+
+    def test_109_absent_journal_raises_the_narrow_type(self, tmp_path):
+        d = tmp_path / "mj" / "paper"
+        d.mkdir(parents=True)
+        os.chmod(tmp_path / "mj", 0o700)
+        os.chmod(d, 0o700)
+        with pytest.raises(mjr.JournalNotFoundError,
+                           match="no journal exists") as exc:
+            _resume(tmp_path)
+        assert type(exc.value) is mjr.JournalNotFoundError
+
+    def test_110_absent_with_no_directories_at_all(self, tmp_path):
+        """The descent creates the components, then absence is reported."""
+        with pytest.raises(mjr.JournalNotFoundError, match="no journal exists"):
+            _resume(tmp_path)
+
+    def test_111_hierarchy_is_unchanged(self):
+        """
+        Subclassing `JournalReplayError` keeps `MutationJournalError` the
+        single documented root, so no existing caller changes behaviour.
+        """
+        assert issubclass(mjr.JournalNotFoundError, JournalReplayError)
+        assert issubclass(mjr.JournalNotFoundError, MutationJournalError)
+        for other in (JournalIntegrityError, JournalEnvironmentError,
+                      JournalTailDamageError):
+            assert not issubclass(mjr.JournalNotFoundError, other)
+            assert not issubclass(other, mjr.JournalNotFoundError)
+        assert "JournalNotFoundError" in mjr.__all__
+
+    def test_112_raised_at_exactly_one_site(self):
+        """A second translation cannot be added quietly."""
+        src = (_repo_root() / "core" / "mutation_journal_replay.py").read_text()
+        sites = [n.lineno for n in ast.walk(ast.parse(src))
+                 if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
+                 and getattr(n.exc.func, "id", None) == "JournalNotFoundError"]
+        assert len(sites) == 1, sites
+
+    def test_113_not_raised_for_an_empty_existing_journal(self, tmp_path):
+        d = tmp_path / "mj" / "paper"
+        d.mkdir(parents=True)
+        os.chmod(tmp_path / "mj", 0o700)
+        os.chmod(d, 0o700)
+        p = d / "journal.jsonl"
+        p.write_bytes(b"")
+        os.chmod(p, 0o600)
+        with pytest.raises(JournalIntegrityError, match="is empty") as exc:
+            _resume(tmp_path)
+        assert not isinstance(exc.value, mjr.JournalNotFoundError)
+
+    @pytest.mark.parametrize("label,exc_type,match", [
+        ("wrong file mode", JournalReplayError, "mode"),
+        ("final symlink", JournalReplayError, "symlink"),
+        ("hard link", JournalReplayError, "hard link"),
+        ("fifo", JournalReplayError, "not a regular file"),
+        ("wrong account", JournalEnvironmentError, "different account"),
+        ("torn tail", JournalTailDamageError, "incomplete record"),
+        ("corrupt checksum", JournalIntegrityError, "CHECKSUM MISMATCH"),
+        ("corrupt header", JournalIntegrityError, "header has keys"),
+        ("bad mode argument", JournalReplayError, "JournalMode member"),
+        ("lock conflict", JournalLockError, "already owns"),
+        ("directory permission", MutationJournalError, "could not open"),
+    ])
+    def test_114_not_raised_for_any_other_condition(self, tmp_path, label,
+                                                    exc_type, match):
+        """
+        Every condition that would be catastrophic to read as absence. Each
+        asserts BOTH the intended type and that it is not the narrow one.
+        """
+        held = []
+        restore = []
+        account = ACCOUNT_A
+        mode = JournalMode.PAPER
+
+        if label == "wrong file mode":
+            os.chmod(_header_only(tmp_path), 0o644)
+        elif label == "final symlink":
+            path = _header_only(tmp_path)
+            target = tmp_path / "elsewhere.jsonl"
+            os.rename(path, target)
+            os.symlink(target, path)
+        elif label == "hard link":
+            os.link(_header_only(tmp_path), str(tmp_path / "second.jsonl"))
+        elif label == "fifo":
+            d = tmp_path / "mj" / "paper"
+            d.mkdir(parents=True)
+            os.chmod(tmp_path / "mj", 0o700)
+            os.chmod(d, 0o700)
+            os.mkfifo(d / "journal.jsonl", 0o600)
+        elif label == "wrong account":
+            _header_only(tmp_path)
+            account = ACCOUNT_B
+        elif label == "torn tail":
+            path, _ = _with_records(tmp_path)
+            with open(path, "ab") as fh:
+                fh.write(b"{torn")
+        elif label == "corrupt checksum":
+            path, _ = _with_records(tmp_path)
+            raw = open(path, "rb").read().splitlines(keepends=True)
+            env = json.loads(raw[1])
+            env["checksum"] = "a" * 32
+            _replace_line(path, 1, canonical_bytes(env) + b"\n")
+        elif label == "corrupt header":
+            path = _header_only(tmp_path)
+            header = json.loads(open(path, "rb").read().splitlines()[0])["payload"]
+            _replace_line(path, 0, _reframe(dict(header, extra="x")))
+        elif label == "bad mode argument":
+            _header_only(tmp_path)
+            mode = "paper"
+        elif label == "lock conflict":
+            path = _header_only(tmp_path)
+            fd = os.open(path, os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held.append(fd)
+        elif label == "directory permission":
+            _header_only(tmp_path)
+            d = tmp_path / "mj" / "paper"
+            os.chmod(d, 0o000)
+            restore.append(d)
+
+        try:
+            with pytest.raises(exc_type, match=match) as exc:
+                resume_journal(mode=mode, account_id=account,
+                               base=str(tmp_path), path=_path(tmp_path))
+            assert not isinstance(exc.value, mjr.JournalNotFoundError), (
+                "%s must never be reported as journal absence" % label)
+        finally:
+            for fd in held:
+                os.close(fd)
+            for d in restore:
+                os.chmod(d, 0o700)
+
+    def test_115_file_removed_after_open_is_not_absence(self, tmp_path,
+                                                        monkeypatch):
+        """
+        A journal unlinked after it was opened is a live mutation under us,
+        not absence. It must not become creation authority.
+
+        The `st_nlink` check catches it first -- the open descriptor now
+        refers to an inode with ZERO names -- which is a stricter refusal
+        than the stat-by-name comparison would give, and arrives earlier.
+        Either way the type is not absence, which is the property under
+        test.
+        """
+        path = _header_only(tmp_path)
+        real_identity = mjr._verify_file_identity
+
+        def remove_then_verify(fd, dir_fd, filename, journal_path):
+            os.unlink(journal_path)
+            return real_identity(fd, dir_fd, filename, journal_path)
+
+        monkeypatch.setattr(mjr, "_verify_file_identity", remove_then_verify)
+        with pytest.raises(JournalReplayError, match="has 0 hard links") as exc:
+            _resume(tmp_path)
+        assert not isinstance(exc.value, mjr.JournalNotFoundError)
+
+    def test_116_open_failure_other_than_enoent_is_not_absence(
+            self, tmp_path, monkeypatch):
+        """
+        EACCES, EPERM, EMFILE: "could not inspect" is never "does not
+        exist". Injected at the syscall so the errno is exact.
+        """
+        _header_only(tmp_path)
+        real_open = os.open
+
+        def refusing_open(name, flags, *a, **kw):
+            if isinstance(name, str) and name.endswith("journal.jsonl"):
+                raise OSError(errno.EACCES, "permission denied")
+            return real_open(name, flags, *a, **kw)
+
+        monkeypatch.setattr(os, "open", refusing_open)
+        with pytest.raises(JournalReplayError, match="could not open") as exc:
+            _resume(tmp_path)
+        assert not isinstance(exc.value, mjr.JournalNotFoundError)

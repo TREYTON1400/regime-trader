@@ -813,21 +813,30 @@ class TestNotWired:
         The boundary this test guards moved with F17-3b, and again with
         F17-3c.
 
-        The writer and replay are now expected; RECONCILIATION is not.
-        Keeping them named separately is what stops "the journal reads back"
-        being mistaken for "something decides what to do about it".
+        The writer, replay and the session that selects between them are
+        now expected; RECONCILIATION is not. Keeping them named separately
+        is what stops "the journal reads back, and a process can choose its
+        authority" being mistaken for "something decides what to do about
+        it".
         """
         core = _repo_root() / "core"
         assert (core / "mutation_journal.py").exists(), "F17-3b writer"
         assert (core / "mutation_journal_replay.py").exists(), "F17-3c replay"
+        assert (core / "mutation_journal_session.py").exists(), (
+            "the journal session bootstrap should exist by now")
         assert not (core / "order_reconciler.py").exists(), "F17-5"
         assert not (core / "symbol_lock.py").exists(), "F17-7"
 
-        # Replay reconstructs state; it never decides to act on it.
+        # The chain reconstructs and selects; it never decides to act.
+        # Replay has exactly one consumer and the session has none, so the
+        # layer still terminates in a leaf.
         graph = _core_import_graph()
-        consumers = {n for n, deps in graph.items()
-                     if "mutation_journal_replay" in deps}
-        assert consumers == set(), sorted(consumers)
+        def consumers(target):
+            return {n for n, deps in graph.items() if target in deps}
+        assert consumers("mutation_journal_replay") == {
+            "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
+        assert consumers("mutation_journal_session") == set(), \
+            sorted(consumers("mutation_journal_session"))
 
     def test_51_f17_remains_open(self):
         """

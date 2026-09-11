@@ -1306,29 +1306,45 @@ class TestApiAndWiring:
         `order_executor` importing `mutation_journal_record`. Parsing the
         imports removes the guesswork.
 
-        F17-3c ADDED ONE PERMITTED IMPORTER. `mutation_journal_replay`
-        adopts the writer's descriptor, so it must import it; that is the
-        whole point of the lock handoff. It is itself unwired, which
+        TWO PERMITTED IMPORTERS, ADDED ONE AT A TIME.
+        `mutation_journal_replay` (F17-3c) adopts the writer's descriptor, so
+        it must import it; that is the whole point of the lock handoff.
+        `mutation_journal_session` selects between `create` and
+        `resume_journal`, so it must import both. Neither is wired, which
         `test_75c` asserts, so the writer is still unreachable from anything
         that trades.
         """
         importers = {name for name, deps in _core_import_graph().items()
                      if "mutation_journal" in deps}
-        assert importers == {"mutation_journal_replay"}, sorted(importers)
+        assert importers == {"mutation_journal_replay",
+                             "mutation_journal_session"}, sorted(importers)
 
-    def test_75c_replay_is_itself_unwired(self):
+    def test_75c_the_journal_layer_ends_in_a_leaf(self):
         """
-        The permitted importer must be a leaf. If replay were consumed by
-        anything, `test_75`'s allowance would have silently become a route
+        The permitted importers must terminate in something nothing
+        consumes. Otherwise `test_75`'s allowance silently becomes a route
         from the order path into the writer.
+
+        The leaf MOVED with the session module: replay now has exactly one
+        consumer, and the session has none. Asserting the chain rather than
+        "replay has no consumers" is what keeps that substitution honest.
         """
         graph = _core_import_graph()
-        consumers = {name for name, deps in graph.items()
-                     if "mutation_journal_replay" in deps}
-        assert consumers == set(), sorted(consumers)
-        reach = _reachable(graph, "mutation_journal_replay")
-        assert reach <= {"mutation_journal", "mutation_journal_record",
-                         "order_intent"}, sorted(reach)
+        def consumers(target):
+            return {name for name, deps in graph.items() if target in deps}
+
+        assert consumers("mutation_journal_replay") == {
+            "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
+        # THE LEAF. Nothing consumes the session, so nothing reaches the
+        # writer through it.
+        assert consumers("mutation_journal_session") == set(), \
+            sorted(consumers("mutation_journal_session"))
+
+        for module in ("mutation_journal_replay", "mutation_journal_session"):
+            reach = _reachable(graph, module)
+            assert reach <= {"mutation_journal", "mutation_journal_replay",
+                             "mutation_journal_record", "order_intent"}, \
+                (module, sorted(reach))
 
     def test_75b_broker_facing_modules_reach_no_journal_layer(self):
         """Transitive, so an indirect acquisition cannot slip past."""

@@ -117,6 +117,7 @@ from core.order_intent import CLIENT_ORDER_ID_SCHEMA, OrderIntentError
 
 __all__ = [
     "JournalReplayError",
+    "JournalNotFoundError",
     "JournalIntegrityError",
     "JournalEnvironmentError",
     "JournalTailDamageError",
@@ -136,6 +137,40 @@ __all__ = [
 
 class JournalReplayError(MutationJournalError):
     """Base for every refusal to trust an existing journal."""
+
+
+class JournalNotFoundError(JournalReplayError):
+    """
+    No journal FILE exists at the resolved path. Nothing else.
+
+    THE ONLY REPLAY OUTCOME FROM WHICH CREATION MAY BECOME REACHABLE, which
+    is the entire reason this type exists. Before it, absence was reported
+    as a plain `JournalReplayError` -- the base class of this family -- and
+    so was indistinguishable BY TYPE from nine other conditions: a symlinked
+    journal, one owned by another uid, one with a second hard link, a FIFO,
+    a wrong file mode, a file replaced or removed after opening, any
+    non-ENOENT open failure such as EACCES or EMFILE, and a `mode` argument
+    that is not a `JournalMode` at all. Because `JournalIntegrityError`,
+    `JournalEnvironmentError` and `JournalTailDamageError` all SUBCLASS the
+    base, catching it would additionally have swallowed a corrupt journal,
+    another account's journal and a torn tail.
+
+    A caller deciding "may I create a new journal here?" on any of those
+    would answer yes on evidence that says the opposite. Design review
+    reproduced every one of them.
+
+    NARROWED TO ABSENCE, DELIBERATELY. It is raised at exactly one site --
+    `errno == ENOENT` from the journal's own `os.open` -- and nothing else
+    is translated into it. In particular a directory that cannot be opened,
+    a journal that disappears AFTER it was opened, and a permission failure
+    are NOT absence: "could not inspect" must never be read as "does not
+    exist".
+
+    Subclassing `JournalReplayError` keeps `MutationJournalError` the single
+    catchable root this module documents, so every existing caller is
+    unaffected. Callers that must distinguish absence should catch THIS type
+    and never match on message text.
+    """
 
 
 class JournalIntegrityError(JournalReplayError):
@@ -724,7 +759,10 @@ def _open_existing(dir_fd: int, filename: str, journal_path: str) -> int:
         return os.open(filename, flags, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
-            raise JournalReplayError(
+            # The ONE site. See `JournalNotFoundError`: the narrow type is
+            # what lets a caller tell absence from every other refusal
+            # without reading messages.
+            raise JournalNotFoundError(
                 f"no journal exists at {journal_path!r} to resume."
             ) from exc
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -884,6 +922,10 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             rather than a subclass. This docstring said otherwise before
             review; the hierarchy is left as it is and the contract is
             stated truthfully instead.
+        JournalNotFoundError: no journal file exists at the resolved path,
+            and ONLY that. Every other refusal below is a different type, so
+            a caller deciding whether it may create a journal can catch this
+            one narrowly.
         JournalEnvironmentError: mode or account binding does not match.
         JournalTailDamageError: the journal ends in an incomplete fragment.
         JournalIntegrityError: any other verification failure, including
