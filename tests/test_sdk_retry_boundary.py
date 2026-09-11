@@ -21,16 +21,16 @@ F17-1 constrains the constructed trading client to `[429]`.
 SDK behaviour. HTTP 429 conventionally means rate limiting, and Alpaca
 documents 429 for rate limiting, but the evidence gathered for F17 does NOT
 establish that a MUTATION returning 429 could never have been applied. So
-SDK-level 429 mutation retry is a known residual on a provisional
-assumption -- unchanged from before F17-1, and F17-5's business to remove.
+SDK-level 429 mutation retry WAS a known residual on a provisional
+assumption. **F17-5 closed it**: `SDK_RETRY_CODES` is now `[]`, so the SDK
+resends nothing beneath the application boundary, and `_mutate_once`'s
+one-attempt guarantee is true rather than aspirational.
 
-WHAT F17-1 DOES NOT DO, AND THIS FILE ASSERTS THE LIMITS DELIBERATELY.
-Application mutations are still NOT single-submit: `_with_retry` still
-retries ambiguous mutation failures (5xx, 409, timeouts), nothing reconciles
-an ambiguous outcome, and no `client_order_id` is sent. **Audit F17 remains
-OPEN.** `TestF17RemainsOpen` pins that residual so it cannot quietly be
-mistaken for a fix, in the same spirit as F15's
-`TestF17ResidualRemainsVisible`.
+WHAT IS STILL OPEN, AND THIS FILE ASSERTS THE LIMITS DELIBERATELY. Mutations
+are now single-submit, but nothing reconciles an ambiguous outcome and no
+`client_order_id` is sent, so an ambiguous failure still leaves the outcome
+genuinely unknown. **Audit F17 remains OPEN.** `TestF17RemainsOpen` pins what
+is fixed and what is not, so neither can quietly be mistaken for the other.
 
 PRIVATE-ATTRIBUTE DEPENDENCY. `_retry_codes` is an alpaca-py private
 attribute, pinned against alpaca-py 0.43.4, because `TradingClient.__init__`
@@ -228,31 +228,46 @@ def _build_alpaca_client(monkeypatch, trading_obj=None):
 
 class TestConstrainedRetryCodes:
 
-    def test_01_constructed_client_has_exactly_429(self, monkeypatch):
-        """A: the trading client's retry codes are exactly [429]."""
+    def test_01_constructed_client_retries_nothing(self, monkeypatch):
+        """
+        A: the trading client's SDK retry set is EMPTY.
+
+        Was `== [429]` under F17-1, which kept 429 as a documented residual.
+        F17-5 empties the set: `_mutate_once` promises one broker attempt per
+        mutation, and a promise the SDK can silently break beneath it is not
+        a promise.
+        """
         client = _build_alpaca_client(monkeypatch)
-        assert getattr(client._trading, SDK_RETRY_CODES_ATTR) == [429]
+        assert getattr(client._trading, SDK_RETRY_CODES_ATTR) == []
 
     def test_02_504_is_absent(self, monkeypatch):
         """B: 504 must not remain in the SDK's internal retry set."""
         client = _build_alpaca_client(monkeypatch)
         assert 504 not in getattr(client._trading, SDK_RETRY_CODES_ATTR)
 
-    def test_03_429_is_retained(self, monkeypatch):
-        """C: 429 retry is retained -- inherited behaviour, not proven safe."""
+    def test_03_429_is_no_longer_retained(self, monkeypatch):
+        """
+        C: 429 SDK retry is GONE (audit F17-5).
+
+        F17-1 retained it and recorded it as a KNOWN RESIDUAL resting on a
+        provisional assumption -- neither Alpaca nor RFC 6585 states that a
+        MUTATION returning 429 cannot already have been applied. This closes
+        it. A 429 now surfaces to `_with_retry` (reads) or `_mutate_once`
+        (mutations) instead of being resent three times below the boundary.
+        """
         client = _build_alpaca_client(monkeypatch)
-        assert 429 in getattr(client._trading, SDK_RETRY_CODES_ATTR)
+        assert 429 not in getattr(client._trading, SDK_RETRY_CODES_ATTR)
 
     def test_04_module_constant_is_the_single_source(self):
         """The constant, not a literal, defines the contract."""
-        assert SDK_RETRY_CODES == [429]
+        assert SDK_RETRY_CODES == []
         assert SDK_RETRY_CODES_ATTR == "_retry_codes"
 
     def test_05_constraint_is_a_copy_not_the_shared_constant(self, monkeypatch):
         """Mutating the client's list must not corrupt the module constant."""
         client = _build_alpaca_client(monkeypatch)
         getattr(client._trading, SDK_RETRY_CODES_ATTR).append(504)
-        assert SDK_RETRY_CODES == [429]
+        assert SDK_RETRY_CODES == []
 
     def test_06_applied_before_any_request(self, monkeypatch):
         """
@@ -287,11 +302,12 @@ class TestConstrainedRetryCodes:
         assert "codes_at_first_request" in observed, (
             "the health check never issued a request, so this test proved "
             "nothing about ordering")
-        assert observed["codes_at_first_request"] == [429], (
+        assert observed["codes_at_first_request"] == [], (
             "the first broker request was issued while the SDK could still "
-            "retry a 504 internally (saw %r)"
+            "retry a status internally (saw %r)"
             % (observed.get("codes_at_first_request"),))
         assert 504 not in observed["codes_at_first_request"]
+        assert 429 not in observed["codes_at_first_request"]
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +429,7 @@ class TestFailsLoudly:
 
         obj = _Ok()
         c._constrain_sdk_retry_codes(obj)
-        assert obj._retry_codes == [429]
+        assert obj._retry_codes == []
 
 
 # ---------------------------------------------------------------------------
@@ -439,22 +455,38 @@ class TestSDKLoopBehaviour:
         assert client._retry_codes == [429, 504]   # untouched default
         assert _count_sdk_attempts(client, 504, monkeypatch) > 1
 
-    def test_18_429_still_retried_when_constrained(self, monkeypatch):
-        """G: the retained code keeps its SDK retry behaviour."""
+    def test_18_429_is_no_longer_retried_when_constrained(self, monkeypatch):
+        """
+        G: with the set emptied, the SDK issues ONE request for a 429.
+
+        This assertion inverted at F17-5. It previously read `> 1` and pinned
+        the residual; it now pins its closure. Measured against the real SDK
+        loop, not a stub.
+        """
         client = _sdk_trading_client()
         client._retry_codes = list(SDK_RETRY_CODES)
-        assert _count_sdk_attempts(client, 429, monkeypatch) > 1
+        assert _count_sdk_attempts(client, 429, monkeypatch) == 1
 
-    def test_19_429_attempt_count_matches_sdk_defaults(self, monkeypatch):
+    def test_19_429_no_longer_multiplies_by_sdk_defaults(self, monkeypatch):
         """
-        Pins the retained behaviour exactly: DEFAULT_RETRY_ATTEMPTS retries
-        plus the final attempt that raises.
+        The size of what F17-5 removed, pinned as a number.
+
+        The SDK would otherwise make `DEFAULT_RETRY_ATTEMPTS + 1` requests per
+        429 INSIDE each application attempt. For a mutation under the old
+        `_with_retry` that multiplied out to tens of POSTs to /orders for one
+        intent. The default is asserted so this test fails loudly if the SDK
+        changes it, rather than silently comparing 1 against 1.
         """
         from alpaca.common.constants import DEFAULT_RETRY_ATTEMPTS
-        client = _sdk_trading_client()
-        client._retry_codes = list(SDK_RETRY_CODES)
-        assert _count_sdk_attempts(client, 429, monkeypatch) == \
+        assert DEFAULT_RETRY_ATTEMPTS >= 1
+        unconstrained = _sdk_trading_client()
+        unconstrained._retry_codes = [429]
+        assert _count_sdk_attempts(unconstrained, 429, monkeypatch) == \
             DEFAULT_RETRY_ATTEMPTS + 1
+
+        constrained = _sdk_trading_client()
+        constrained._retry_codes = list(SDK_RETRY_CODES)
+        assert _count_sdk_attempts(constrained, 429, monkeypatch) == 1
 
     def test_20_permanent_status_unaffected(self, monkeypatch):
         """A 422 was never in the retry set; it stays a single attempt."""
@@ -566,23 +598,46 @@ class TestF17RemainsOpen:
     the same way F15's suite pinned what F15 did not do.
     """
 
-    def test_27_mutations_are_still_not_single_submit(self, monkeypatch):
+    def test_27_mutations_are_now_single_submit(self, monkeypatch):
         """
-        `_with_retry` still repeats an ambiguous MUTATION failure. This is
-        F17's open core and F17-1 does not address it.
+        THE INVERSION THIS TEST WAS WRITTEN TO ANTICIPATE.
+
+        It previously asserted `calls["n"] == 10` on `_with_retry` and said
+        "if this ever becomes 1, F17's mutation boundary landed and this test
+        should move rather than be deleted". It landed. The mutation path is
+        `_mutate_once`, and an ambiguous 500 now costs exactly one broker
+        request.
+
+        The old behaviour is retained below as a control, so what changed is
+        visible rather than merely absent: `_with_retry` is unmodified and
+        still retries -- it is simply no longer what a mutation calls.
         """
         c, _ = _offline_client(monkeypatch, attempts=10)
-        calls = {"n": 0}
+
+        mutation_calls = {"n": 0}
 
         def _submit_order(**_k):
-            calls["n"] += 1
+            mutation_calls["n"] += 1
             raise api_error('{"message":"internal error"}', status=500)
 
         with pytest.raises(Exception):
-            c._with_retry(_submit_order, order_data=object())
-        assert calls["n"] == 10, (
-            "if this ever becomes 1, F17's mutation boundary landed and this "
-            "test should move rather than be deleted")
+            c._mutate_once(_submit_order, order_data=object())
+        assert mutation_calls["n"] == 1, (
+            "a mutation must reach the venue exactly once; %d attempts means "
+            "an ambiguous submission was blindly repeated"
+            % mutation_calls["n"])
+
+        # Control: the read helper is untouched and still retries.
+        read_calls = {"n": 0}
+
+        def _read(**_k):
+            read_calls["n"] += 1
+            raise api_error('{"message":"internal error"}', status=500)
+
+        with pytest.raises(Exception):
+            c._with_retry(_read)
+        assert read_calls["n"] == 10, (
+            "reads must keep their bounded retry budget")
 
     def test_28_no_client_order_id_is_sent_anywhere(self):
         """

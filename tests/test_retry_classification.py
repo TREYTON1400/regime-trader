@@ -24,18 +24,18 @@ defects followed:
     1..512 s totalled 1023 s (~17.05 min) where nine totalling 511 s is the
     entire benefit. `test_18` pins the sequence.
 
-F15 DOES NOT MAKE MUTATION RETRY SAFE. `_with_retry` wraps order
-submission, cancellation and liquidation. For a MUTATION a 5xx or a read
-timeout may mean the operation already succeeded remotely while the
-response was lost, so repeating it can duplicate a broker-side effect. That
-is audit **F17**, it is unresolved, and F15 leaves every one of those
-classes behaviourally untouched. `TestF17ResidualRemainsVisible` asserts
-they still retry -- deliberately pinning the UNFIXED behaviour so it cannot
-disappear silently and be mistaken for a fix.
+F15 DID NOT MAKE MUTATION RETRY SAFE; **F17-5 DID**. For a MUTATION a 5xx or
+a read timeout may mean the operation already succeeded remotely while the
+response was lost, so repeating it can duplicate a broker-side effect. F15
+left every one of those classes behaviourally untouched and this file pinned
+the unfixed behaviour. F17-5 then moved every broker mutation off
+`_with_retry` onto `_mutate_once`, which makes exactly one attempt.
 
-`_with_retry` is reached from all 31 production broker call sites, so the
-classification is asserted directly against the real `APIError` structure
-rather than a hand-rolled stand-in.
+`_with_retry` ITSELF IS UNCHANGED, and the classes below still retry for it.
+That is correct: it is now the READ helper, reached from the 20 read call
+sites, and `TestF17ResidualRemainsVisible` pins that read behaviour rather
+than a mutation defect. Classification is asserted directly against the real
+`APIError` structure rather than a hand-rolled stand-in.
 """
 
 import collections
@@ -385,14 +385,19 @@ class TestF17ResidualRemainsVisible:
         assert fn.calls == 3
         assert sleeps == [1.0, 2.0]
 
-    def test_20_read_timeout_on_a_mutation_still_resubmits(self, monkeypatch):
+    def test_20_a_timed_out_mutation_is_no_longer_resubmitted(self, monkeypatch):
         """
-        The F17 hazard stated as a test. A submission that the venue may
-        have accepted, whose response was lost, is still resubmitted -- so
-        the underlying callable is invoked more than once.
+        THE F17 HAZARD, NOW CLOSED — and this test inverted as it predicted.
 
-        This asserts the DEFECT, not a fix. F15 does not address it; F17
-        owns it. See the module docstring.
+        It previously asserted three submissions through `_with_retry` and
+        said "if this drops to 1, mutation retry policy changed and that is
+        F17 work". F17-5 is that work: a submission whose response was lost
+        is no longer resent, because the venue may have accepted it.
+
+        Both halves are asserted, so the change is visible rather than
+        merely absent: the mutation path makes ONE call, and `_with_retry` —
+        unmodified — still retries the identical callable when it is used as
+        the READ helper.
         """
         c, _ = client(monkeypatch, attempts=3)
 
@@ -403,12 +408,21 @@ class TestF17ResidualRemainsVisible:
             raise TimeoutError("read timeout after the venue accepted")
 
         with pytest.raises(Exception):
-            c._with_retry(submit_order, order_data="ORDER-1")
+            c._mutate_once(submit_order, order_data="ORDER-1")
+        assert len(submitted) == 1, (
+            "an ambiguous mutation must not be repeated; %d attempts means "
+            "a possibly-accepted order was resent" % len(submitted))
 
-        assert len(submitted) == 3, (
-            "F17 residual: an ambiguous mutation is still repeated. If this "
-            "drops to 1, mutation retry policy changed and that is F17 work."
-        )
+        # Control: `_with_retry` is untouched and still retries reads.
+        reads: list = []
+
+        def read_call():
+            reads.append(1)
+            raise TimeoutError("read timeout")
+
+        with pytest.raises(Exception):
+            c._with_retry(read_call)
+        assert len(reads) == 3, "reads keep their bounded retry budget"
 
 
 # ---------------------------------------------------------------------------

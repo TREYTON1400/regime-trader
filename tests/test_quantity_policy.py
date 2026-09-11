@@ -509,6 +509,12 @@ class _Client:
     def _with_retry(self, fn, *a, **k):
         return fn(*a, **k)
 
+    def _mutate_once(self, fn, *a, **k):
+        # F17-5: broker mutations take the single-attempt path. The fake
+        # relays it exactly as it relays `_with_retry`, so these tests keep
+        # observing the same seam and assert the same things.
+        return fn(*a, **k)
+
     def _rate_limit(self):
         pass
 

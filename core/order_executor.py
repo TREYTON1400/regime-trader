@@ -1312,7 +1312,7 @@ class OrderExecutor:
         )
 
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -1514,7 +1514,7 @@ class OrderExecutor:
         )
 
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -1786,7 +1786,7 @@ class OrderExecutor:
         )
 
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -2352,7 +2352,7 @@ class OrderExecutor:
         )
 
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -2484,7 +2484,7 @@ class OrderExecutor:
         )
 
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -2607,7 +2607,7 @@ class OrderExecutor:
             time_in_force=self._time_in_force_for(symbol),
         )
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -2673,7 +2673,7 @@ class OrderExecutor:
             limit_price=limit_price,
         )
         try:
-            order = self._client._with_retry(
+            order = self._client._mutate_once(
                 self._client._trading.submit_order,
                 order_data=order_req,
             )
@@ -2852,7 +2852,7 @@ class OrderExecutor:
                     side=alpaca_side,
                     time_in_force=self._time_in_force_for(sym),
                 )
-                order = self._client._with_retry(
+                order = self._client._mutate_once(
                     self._client._trading.submit_order,
                     order_data=order_req,
                 )

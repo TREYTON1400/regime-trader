@@ -85,6 +85,7 @@ def _broker_client():
     trading.replace_order_by_id.return_value = order
     client._trading = trading
     client._with_retry.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
+    client._mutate_once.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
     client.cancel_all_orders.return_value = 0
     client.liquidate_all.return_value = []
     client.get_positions.return_value = []

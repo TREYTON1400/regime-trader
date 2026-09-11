@@ -1213,6 +1213,9 @@ class TestPreservation:
             def _with_retry(self, fn, *a, **k):
                 return fn(*a, **k)
 
+            def _mutate_once(self, fn, *a, **k):
+                return fn(*a, **k)
+
         held = SimpleNamespace(qty=2.0, side="long")
         for canonical in CRYPTO:
             client = _SubmittingClient({canonical: held})

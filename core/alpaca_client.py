@@ -214,39 +214,34 @@ RATE_LIMIT_MAX_WAIT_SECONDS: float = 300.0
 # resubmit an order the venue may have applied -- duplicating a broker-side
 # effect without this application being involved at all.
 #
-# F17-1 removes 504 from that inner loop and KEEPS 429.
+# F17-1 removed 504 from that inner loop and KEPT 429, recording the 429 case
+# as a KNOWN RESIDUAL resting on a provisional assumption: HTTP 429
+# conventionally represents rate limiting, but neither Alpaca nor RFC 6585
+# states that a MUTATION returning 429 cannot already have been applied.
 #
-# WHY 429 IS RETAINED, AND WHAT THAT ASSUMES. Retaining 429 preserves the
-# CURRENT, inherited SDK behaviour; F17-1 deliberately changes one thing.
-# HTTP 429 conventionally represents rate limiting, and Alpaca documents 429
-# for rate limiting -- but the evidence gathered for F17 does NOT establish a
-# formal guarantee that a MUTATION returning 429 could never have been
-# applied. Alpaca publishes no such statement, and RFC 6585 defines 429 in
-# terms of request volume, not of whether the request took effect.
+# F17-5 CLOSES THAT RESIDUAL BY EMPTYING THE SET. `_mutate_once` promises one
+# broker attempt per mutation, and a promise the SDK can silently break three
+# times beneath it is not a promise. With `[]` the SDK retries NOTHING: a 429
+# now falls through `_one_request` to `raise APIError(error, http_error)` with
+# its status intact (verified against alpaca-py 0.43.4), so the application
+# layer still sees and classifies it.
 #
-# So SDK-level 429 retry of a mutation is a KNOWN RESIDUAL resting on a
-# PROVISIONAL assumption, not a proven-safe path. It is not a regression --
-# `_with_retry` already retries 429 for mutations, which F15 left untouched
-# on purpose -- and it is not F17-1's job to close. **F17-5's mutation-safe
-# boundary must remove dependence on blind mutation retries regardless of
-# status**, which is the actual remedy.
-#
-# READ RESILIENCE, STATED ACCURATELY. Reads routed through `_with_retry`
-# retain application-level 5xx retry, 504 included, for up to
-# `reconnect_max_attempts` -- for those, the SDK's inner loop was redundant.
-# But SOME TRADING-CLIENT READS CALL THE SDK DIRECTLY and do lose the inner
-# 504 retry. The material examples are the startup health check
-# (`_health_check` -> `get_account`) and B3a's authoritative order re-read
-# (`OrderExecutor._read_order` -> `get_order_by_id`): a transient 504 that
-# the SDK previously absorbed now surfaces on the first attempt.
+# READ RESILIENCE, STATED ACCURATELY. Reads routed through `_with_retry` keep
+# the full application-level contract -- 5xx, 504 and 429 alike -- for up to
+# `reconnect_max_attempts`; for those the SDK's inner loop was redundant. But
+# SOME TRADING-CLIENT READS CALL THE SDK DIRECTLY and do lose the inner retry.
+# The material examples are the startup health check (`_health_check` ->
+# `get_account`) and B3a's authoritative order re-read
+# (`OrderExecutor._read_order` -> `get_order_by_id`): a transient 504 -- and
+# now a 429 -- that the SDK previously absorbed surfaces on the first attempt.
 #
 # BOTH OF THOSE FAIL CLOSED -- startup is refused, and B3a reports the order
 # unreadable and declines to retry. So this is a RESILIENCE TRADE, not an
-# exposure regression, and F17-1 accepts it: preventing hidden mutation
-# resubmission beneath the application boundary is the safety objective, and
-# it outranks absorbing a transient gateway timeout on a read. Those read
-# paths are deliberately NOT modified here.
-SDK_RETRY_CODES: list = [429]
+# exposure regression: preventing hidden mutation resubmission beneath the
+# application boundary is the safety objective, and it outranks absorbing a
+# transient gateway timeout or throttle on a read. Those read paths are
+# deliberately NOT modified here.
+SDK_RETRY_CODES: list = []
 
 # The private alpaca-py attribute F17-1 constrains.
 #
@@ -408,10 +403,11 @@ class AlpacaClient:
             raise RuntimeError(
                 "Refusing to start: alpaca-py no longer exposes "
                 f"{type(client).__name__}.{SDK_RETRY_CODES_ATTR}, so this "
-                "client's internal HTTP 504 retry cannot be constrained "
-                "(audit F17-1). An SDK-level 504 retry of an order "
-                "submission can duplicate a broker-side mutation, because a "
-                "504 means the request may already have reached the venue. "
+                "client's internal HTTP retry cannot be constrained (audit "
+                "F17-1/F17-5). An SDK-level retry of an order submission can "
+                "duplicate a broker-side mutation -- a 504 or a 429 means the "
+                "request may already have reached the venue -- and it would "
+                "happen beneath `_mutate_once`'s one-attempt guarantee. "
                 "Re-establish the SDK retry contract before trading."
             )
 
@@ -421,16 +417,19 @@ class AlpacaClient:
         if list(readback or []) != list(SDK_RETRY_CODES):
             raise RuntimeError(
                 "Refusing to start: SDK internal retry codes did not read "
-                f"back as {SDK_RETRY_CODES!r} (got {readback!r}), so HTTP "
-                "504 may still be retried inside alpaca-py, beneath this "
-                "application's retry boundary (audit F17-1)."
+                f"back as {SDK_RETRY_CODES!r} (got {readback!r}), so a status "
+                "may still be retried inside alpaca-py, beneath this "
+                "application's boundary -- which would silently break "
+                "`_mutate_once`'s one-attempt guarantee for every mutation "
+                "(audit F17-1/F17-5)."
             )
 
         self._logger.warning(
-            "SDK internal retry codes constrained to %s (audit F17-1): "
-            "HTTP 504 is no longer retried beneath the application retry "
-            "boundary. F17 remains OPEN -- mutations are NOT yet "
-            "single-submit and ambiguous outcomes are not reconciled.",
+            "SDK internal retry codes constrained to %s (audit F17-1/"
+            "F17-5): nothing is retried beneath the application boundary, so "
+            "`_mutate_once` really does mean one broker attempt. F17 remains "
+            "OPEN -- no client_order_id is sent and ambiguous outcomes are "
+            "still not reconciled.",
             list(SDK_RETRY_CODES),
         )
 
@@ -877,6 +876,69 @@ class AlpacaClient:
         )
         raise last_exc
 
+    def _mutate_once(self, fn, *args, **kwargs):
+        """
+        Call one BROKER MUTATION exactly once. Never retried (audit F17-5).
+
+        WHY MUTATIONS DO NOT GET `_with_retry`. For a read, repeating a failed
+        call is free. For a mutation it is the F17 hazard itself: a 409, any
+        5xx, a read timeout or a connection reset means the venue MAY ALREADY
+        HAVE APPLIED the request, so resending it can duplicate a broker-side
+        effect. `_with_retry` did exactly that, up to `reconnect_max_attempts`
+        times, for every order submission, cancellation and liquidation in
+        this repository.
+
+        NO STATUS IS SAFE TO RETRY HERE, INCLUDING 429. `client_order_id` is a
+        CORRELATION identity, not an idempotency key -- F17-2 says so
+        explicitly, and Alpaca's duplicate-`client_order_id` semantics are
+        undocumented and were deliberately not tested. Nothing in this
+        repository makes a resubmission safe, so this helper makes no
+        exceptions by status: one attempt, then the original exception.
+
+        THE EXCEPTION IS RE-RAISED UNTRANSLATED, and that is load-bearing
+        rather than tidy. F17-3a's future submission boundary must map the
+        failure onto PREPARED -> REJECTED (a permanent status: never applied)
+        or PREPARED -> AMBIGUOUS (409/5xx/timeout/reset/429: may have been
+        applied), and it can only do that from the original status and type.
+        A bare `raise` keeps the object and its traceback intact.
+
+        ONE ATTEMPT HERE MEANS ONE REQUEST ONLY BECAUSE THE SDK AGREES.
+        alpaca-py runs its own retry loop beneath this module; `SDK_RETRY_CODES`
+        is `[]` and `_constrain_sdk_retry_codes` refuses startup if that cannot
+        be enforced, so no status is resent below this boundary. Without that,
+        this method's guarantee would be false.
+
+        WHAT THIS IS NOT. It is not permission to submit -- that is
+        `SubmissionPermitRegistry`'s, and it is not consulted here. It is not
+        reconciliation: a failure leaves the outcome genuinely unknown, and
+        establishing what happened needs an exact `client_order_id` lookup
+        that nothing calls yet. It writes no journal record. It performs no
+        rate limiting, exactly as `_with_retry` does not -- callers that
+        rate-limit today keep doing so, and those that do not are unchanged.
+
+        Args:
+            fn: The bound broker mutation to call.
+            *args, **kwargs: Passed through unchanged.
+
+        Returns:
+            Whatever *fn* returns.
+
+        Raises:
+            Exception: whatever *fn* raised, re-raised unchanged after
+                exactly one attempt.
+        """
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            status = self._http_status(exc)
+            self._logger.warning(
+                "Alpaca MUTATION failed after exactly one attempt (not "
+                "retried, audit F17-5): status=%s %s. The outcome is NOT "
+                "established -- the venue may or may not have applied it.",
+                status if status is not None else "none", exc,
+            )
+            raise
+
     def _rate_limit(self) -> None:
         """
         Enforce the per-minute request rate limit with a sliding-window counter.
@@ -1305,7 +1367,7 @@ class AlpacaClient:
             Number of orders cancelled (best-effort count from response).
         """
         self._rate_limit()
-        response = self._with_retry(self._trading.cancel_orders)
+        response = self._mutate_once(self._trading.cancel_orders)
         # cancel_orders returns a list of CancelOrderResponse objects
         if response is None:
             return 0
@@ -1319,7 +1381,7 @@ class AlpacaClient:
             order_id: Alpaca order UUID string.
         """
         self._rate_limit()
-        self._with_retry(self._trading.cancel_order_by_id, order_id)
+        self._mutate_once(self._trading.cancel_order_by_id, order_id)
 
     # ------------------------------------------------------------------
     # Liquidation
@@ -1333,7 +1395,7 @@ class AlpacaClient:
             List of resulting order dicts.
         """
         self._rate_limit()
-        response = self._with_retry(
+        response = self._mutate_once(
             self._trading.close_all_positions, cancel_orders=True
         )
         if response is None:

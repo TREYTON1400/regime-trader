@@ -183,6 +183,7 @@ def mock_client(mock_trading, mock_data_client):
     client.is_market_open.return_value = True
     # _with_retry just calls the function directly in tests
     client._with_retry.side_effect = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    client._mutate_once.side_effect = lambda fn, *args, **kwargs: fn(*args, **kwargs)
     client._rate_limit.return_value = None
     client.get_account.return_value = _make_account()
     client.get_positions.return_value = []
