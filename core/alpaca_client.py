@@ -1037,16 +1037,36 @@ class AlpacaClient:
         """
         Fetch historical (filled/cancelled/expired) orders.
 
+        STATUS IS REQUESTED EXPLICITLY (audit F16). `GetOrdersRequest` leaves
+        `status` as `None` when it is omitted, and the venue then defaults to
+        OPEN orders -- the exact opposite of this method's contract, returning
+        nothing at all for an account whose orders have all completed.
+
+        `start` and `end` ARE TRANSLATED AT THE SDK BOUNDARY. The request
+        model's fields are named `after` and `until`; `start=` and `end=` are
+        not fields on it and were silently discarded, which left this method's
+        date range inert. The public parameter names are kept and mapped here.
+
         Args:
-            start: Optional datetime or ISO-8601 string for the start of the range.
-            end:   Optional datetime or ISO-8601 string for the end of the range.
-            limit: Maximum number of orders to return (default 100).
+            start: Optional datetime or ISO-8601 string for the start of the
+                range. Sent as the SDK's `after` field.
+            end:   Optional datetime or ISO-8601 string for the end of the
+                range. Sent as the SDK's `until` field.
+            limit: Maximum number of orders to return (default 100). Results
+                are newest-first, so this caps the most recent closed orders;
+                it is not a full-history sweep and no pagination is performed
+                here.
 
         Returns:
             List of order dicts.
         """
         self._rate_limit()
-        request = GetOrdersRequest(start=start, end=end, limit=limit)
+        request = GetOrdersRequest(
+            status=QueryOrderStatus.CLOSED,
+            after=start,
+            until=end,
+            limit=limit,
+        )
         orders = self._with_retry(self._trading.get_orders, filter=request)
 
         return [self._order_to_dict(o) for o in (orders or [])]
