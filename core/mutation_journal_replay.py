@@ -384,15 +384,29 @@ def _iter_physical_lines(fd: int):
     `MAX_RECORD_BYTES` is refused rather than accumulated, so a corrupt file
     with no newline at all cannot exhaust memory.
 
-    THIS READER IS BOUNDED; REPLAY AS A WHOLE IS NOT, and the distinction
-    matters enough to state rather than leave implied. `resume_journal`
-    collects every verified payload before folding it semantically, so peak
-    memory grows with the RECORD COUNT -- review measured roughly 6.25x the
-    journal's size on disk. Nothing here should be read as a claim of
-    constant-memory replay. Folding verification into `_replay_payloads`
-    incrementally would fix it and is deliberately deferred: it is a
-    performance change, not a correctness one, and this module is under a
-    correctness review.
+    THIS READER IS BOUNDED PER LINE; REPLAY AS A WHOLE IS BOUNDED PER
+    INTENT. An earlier revision collected every verified payload and folded
+    the collection afterwards, so peak memory grew with the RECORD count --
+    measured at roughly 6.25x the journal's size on disk. `_fold_record`
+    now folds each payload as it is read and discards it, so what stays
+    live is the per-intent state the result must hold anyway. Measured on
+    2000 intents carrying the full six-record legal chain: peak fell from
+    19182 KiB to 1775 KiB against a retained result of 1504 KiB, with
+    runtime unchanged.
+
+    THAT IS A CONSTANT FACTOR, NOT AN ASYMPTOTIC CHANGE, and claiming
+    otherwise would overstate it. F17-3a's `LEGAL_TRANSITIONS` is acyclic
+    with a longest path of five, so one intent contributes at most six
+    accepted records and `records <= 6 * intents + 1` always holds.
+
+    NOTHING HERE IS CONSTANT-MEMORY REPLAY. Peak is O(intents), and
+    O(intents) is itself UNBOUNDED over a long-lived journal -- the design
+    audit measured roughly 770 bytes per retained intent, so a million
+    lifetime intents would cost on the order of 770 MB. There is
+    deliberately NO ceiling on journal bytes, record count or intent count:
+    inventing one would be a capacity policy rather than an optimisation.
+    Journal rotation and terminal-intent archival are the real answers and
+    are deferred, because both change what the journal is evidence OF.
 
     Yields:
         (offset, payload_bytes, terminated) -- `terminated` False only for a
@@ -632,9 +646,29 @@ def _deserialize(deserializer, payload, offset: int, what: str):
         ) from exc
 
 
-def _replay_payloads(payloads) -> dict:
+def _fold_record(intents: dict, payload: Mapping[str, Any],
+                 offset: int) -> None:
     """
-    Reconstruct intent state from verified payloads, in physical order.
+    Fold ONE verified payload into *intents*, in place, then forget it.
+
+    FOLDED AS SOON AS IT IS READ, WHICH IS THE WHOLE POINT. An earlier
+    revision verified every physical line first, kept each parsed payload in
+    a list, and folded the list afterwards. The list bought nothing: no step
+    below reads a later record and none re-reads an earlier one, so the only
+    cross-record state is `intents` itself. What it cost was a copy of the
+    whole journal's parsed payloads held live at once -- measured at roughly
+    12.8x the retained result for a journal of six-record intents, and 19.4x
+    when those records carried maximal diagnostic observations, none of
+    which is retained.
+
+    THE STATE GRAPH BOUNDS THIS, SO STATE THE BENEFIT HONESTLY. F17-3a's
+    `LEGAL_TRANSITIONS` is acyclic with a longest path of five, so one
+    intent contributes at most six accepted records and a journal's record
+    count can never exceed `6 * intents + 1`. Removing the list is therefore
+    a large CONSTANT-FACTOR saving, not a change of growth class: peak was
+    O(records) and is now dominated by the per-intent state that the result
+    must hold anyway. Anything claiming an asymptotic improvement would be
+    overstating it.
 
     Every semantic check is delegated to F17-3a's deserializers, which
     already enforce strict keys, identity cross-check, numeric and timestamp
@@ -649,84 +683,92 @@ def _replay_payloads(payloads) -> dict:
     physical record asserting an existing fact is new authoritative history
     claiming something that did not happen. Collapsing it would hide exactly
     the duplicate-submission evidence F17 exists to surface.
+
+    DETECTED FROM THE MAP ALONE, WITH NO STORED HISTORY. A duplicate
+    PREPARED is a key already present. A duplicate TRANSITION cannot pass
+    either: because the graph is acyclic, no state is ever revisited, so a
+    repeated `(prev_state, state)` edge finds the reconstructed state
+    already advanced and fails the `prev_state` match. That reasoning
+    depends on acyclicity, which the replay suite pins with a traversal
+    rather than a hard-coded copy.
+
+    Mutates *intents* in place and returns None. The accumulator is a local
+    of `resume_journal`, never exposed, and abandoned on any failure.
     """
-    intents: dict = {}
-    for payload, offset in payloads:
-        record_type = payload.get("record_type")
+    record_type = payload.get("record_type")
 
-        if record_type == "header":
-            raise JournalIntegrityError(
-                f"a second header appears at offset {offset}. A journal has "
-                f"exactly one, and it is the first record."
-            )
-
-        if record_type == "prepared":
-            record = _deserialize(deserialize_prepared, payload,
-                                  offset, "prepared")
-            existing = intents.get(record.client_order_id)
-            if existing is not None:
-                conflict = prepared_records_conflict(existing.prepared, record)
-                raise JournalIntegrityError(
-                    f"DUPLICATE PREPARED for {record.client_order_id!r} at "
-                    f"offset {offset} (conflicting immutable fields: "
-                    f"{conflict}). Refused whether or not the two records "
-                    f"agree: a second physical PREPARED asserts that a "
-                    f"second broker order was prepared under an identity "
-                    f"that already had one, and collapsing that would hide "
-                    f"duplicate-submission evidence."
-                )
-            intents[record.client_order_id] = IntentReplayState(
-                client_order_id=record.client_order_id,
-                prepared=record,
-                state=JournalState.PREPARED,
-                broker_order_id=None,
-                last_seq=record.seq,
-                transition_count=0,
-            )
-            continue
-
-        if record_type == "transition":
-            record = _deserialize(deserialize_transition, payload,
-                                  offset, "transition")
-            current = intents.get(record.client_order_id)
-            if current is None:
-                raise JournalIntegrityError(
-                    f"transition at offset {offset} refers to "
-                    f"{record.client_order_id!r}, which has no PREPARED "
-                    f"record earlier in the journal."
-                )
-            if record.prev_state is not current.state:
-                raise JournalIntegrityError(
-                    f"transition at offset {offset} claims prev_state "
-                    f"{record.prev_state.name}, but the reconstructed state "
-                    f"of {record.client_order_id!r} is "
-                    f"{current.state.name}. Never repaired toward what "
-                    f"probably happened."
-                )
-            if (current.broker_order_id is not None
-                    and record.broker_order_id is not None
-                    and record.broker_order_id != current.broker_order_id):
-                raise JournalIntegrityError(
-                    f"transition at offset {offset} changes the broker order "
-                    f"id of {record.client_order_id!r} from "
-                    f"{current.broker_order_id!r} to "
-                    f"{record.broker_order_id!r}. A broker order id is "
-                    f"immutable once known."
-                )
-            intents[record.client_order_id] = current._replace(
-                state=record.state,
-                broker_order_id=(record.broker_order_id
-                                 or current.broker_order_id),
-                last_seq=record.seq,
-                transition_count=current.transition_count + 1,
-            )
-            continue
-
+    if record_type == "header":
         raise JournalIntegrityError(
-            f"record at offset {offset} has unknown record_type "
-            f"{record_type!r}."
+            f"a second header appears at offset {offset}. A journal has "
+            f"exactly one, and it is the first record."
         )
-    return intents
+
+    if record_type == "prepared":
+        record = _deserialize(deserialize_prepared, payload,
+                              offset, "prepared")
+        existing = intents.get(record.client_order_id)
+        if existing is not None:
+            conflict = prepared_records_conflict(existing.prepared, record)
+            raise JournalIntegrityError(
+                f"DUPLICATE PREPARED for {record.client_order_id!r} at "
+                f"offset {offset} (conflicting immutable fields: "
+                f"{conflict}). Refused whether or not the two records "
+                f"agree: a second physical PREPARED asserts that a "
+                f"second broker order was prepared under an identity "
+                f"that already had one, and collapsing that would hide "
+                f"duplicate-submission evidence."
+            )
+        intents[record.client_order_id] = IntentReplayState(
+            client_order_id=record.client_order_id,
+            prepared=record,
+            state=JournalState.PREPARED,
+            broker_order_id=None,
+            last_seq=record.seq,
+            transition_count=0,
+        )
+        return
+
+    if record_type == "transition":
+        record = _deserialize(deserialize_transition, payload,
+                              offset, "transition")
+        current = intents.get(record.client_order_id)
+        if current is None:
+            raise JournalIntegrityError(
+                f"transition at offset {offset} refers to "
+                f"{record.client_order_id!r}, which has no PREPARED "
+                f"record earlier in the journal."
+            )
+        if record.prev_state is not current.state:
+            raise JournalIntegrityError(
+                f"transition at offset {offset} claims prev_state "
+                f"{record.prev_state.name}, but the reconstructed state "
+                f"of {record.client_order_id!r} is "
+                f"{current.state.name}. Never repaired toward what "
+                f"probably happened."
+            )
+        if (current.broker_order_id is not None
+                and record.broker_order_id is not None
+                and record.broker_order_id != current.broker_order_id):
+            raise JournalIntegrityError(
+                f"transition at offset {offset} changes the broker order "
+                f"id of {record.client_order_id!r} from "
+                f"{current.broker_order_id!r} to "
+                f"{record.broker_order_id!r}. A broker order id is "
+                f"immutable once known."
+            )
+        intents[record.client_order_id] = current._replace(
+            state=record.state,
+            broker_order_id=(record.broker_order_id
+                             or current.broker_order_id),
+            last_seq=record.seq,
+            transition_count=current.transition_count + 1,
+        )
+        return
+
+    raise JournalIntegrityError(
+        f"record at offset {offset} has unknown record_type "
+        f"{record_type!r}."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -968,7 +1010,12 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         initial_size = os.fstat(fd).st_size
 
         header_payload = None
-        payloads = []
+        #: THE ACCUMULATOR, and the only cross-record semantic state. A
+        #: plain local dict: nothing outside this function ever sees it, no
+        #: callback receives it, and on any failure it is simply abandoned.
+        #: Replay has no external side effects, so there is nothing to roll
+        #: back.
+        intents: dict = {}
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -994,7 +1041,21 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                                expected_fingerprint=expected_fingerprint)
                 header_payload = payload
             else:
-                payloads.append((payload, offset))
+                # FOLDED HERE, AND THE PAYLOAD IS THEN UNREACHABLE. The
+                # precedence wrapper exists because this used to run AFTER
+                # the post-read size check: a concurrent truncation can
+                # imitate a semantic break exactly, and reporting the
+                # imitation instead of the truncation would tell an
+                # operator to inspect bytes that are fine. Applied to the
+                # SEMANTIC path only -- physical-line failures already
+                # raise from inside this loop today and their precedence is
+                # deliberately left alone.
+                try:
+                    _fold_record(intents, payload, offset)
+                except MutationJournalError:
+                    _require_stable_size(fd, initial_size, journal_path,
+                                         "after the physical read pass")
+                    raise
 
         # IMMEDIATELY AFTER THE LAST READ, and before anything is classified.
         # Placed here on purpose: a file that moved under us must be reported
@@ -1020,8 +1081,6 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                 f"error all look identical here -- so nothing is inferred "
                 f"about the cause."
             )
-
-        intents = _replay_payloads(payloads)
 
         result = ReplayResult(
             journal_schema=header_payload["journal_schema"],

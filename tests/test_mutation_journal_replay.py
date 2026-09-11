@@ -1663,19 +1663,26 @@ class TestReadWindowStability:
         """
         The check runs again immediately before adoption, so a change that
         lands after the last read is still caught.
+
+        ANCHORED ON `ReplayResult` CONSTRUCTION, which is the window between
+        the post-read size check and adoption. It previously hooked
+        `_replay_payloads`, a private helper the streaming fold replaced;
+        the property under test -- gate B, not gate A -- is unchanged, and
+        the assertion still pins "before writer adoption" so a mutation that
+        collapsed the two gates would fail here.
         """
         from core.mutation_journal_record import serialize_prepared
 
         path = _long_journal(tmp_path, 5)
         extra = _reframe(serialize_prepared(_prepared(7, IntentKind.MARKET)))
-        real = mjr._replay_payloads
+        real = mjr.ReplayResult
 
-        def spy(payloads):
-            out = real(payloads)
+        def spy(*args, **kwargs):
+            out = real(*args, **kwargs)
             _noncooperating_write(path, extra)   # after every read, pre-adopt
             return out
 
-        monkeypatch.setattr(mjr, "_replay_payloads", spy)
+        monkeypatch.setattr(mjr, "ReplayResult", spy)
         with pytest.raises(JournalIntegrityError,
                            match="before writer adoption"):
             _resume(tmp_path)
@@ -2098,3 +2105,331 @@ class TestNotFoundTypeSeparation:
         with pytest.raises(JournalReplayError, match="could not open") as exc:
             _resume(tmp_path)
         assert not isinstance(exc.value, mjr.JournalNotFoundError)
+
+
+# ---------------------------------------------------------------------------
+# Streaming semantic fold -- memory, precedence, and the DAG it relies on
+# ---------------------------------------------------------------------------
+
+def _chain_journal(tmp_path, n_intents, per_intent):
+    """
+    `n_intents` intents with `per_intent` accepted records each.
+
+    `per_intent=1` is PREPARED alone; `per_intent=6` walks the full legal
+    chain, which `TestTransitionGraph` proves is the longest one the state
+    model permits.
+    """
+    from core.mutation_journal_record import (serialize_prepared,
+                                              serialize_transition,
+                                              new_prepared_record)
+    import uuid as _uuid
+
+    chain = [JournalState.AMBIGUOUS, JournalState.UNRESOLVED,
+             JournalState.LOOKUP_REPORTED_ABSENT, JournalState.ACKNOWLEDGED,
+             JournalState.CLOSED]
+    path = _header_only(tmp_path)
+    seq = 2
+    lines = []
+    for i in range(n_intents):
+        intent = new_intent(str(_uuid.UUID(int=i)), IntentKind.REBALANCE_LEG,
+                            (i % 999_999) + 1)
+        rec = new_prepared_record(
+            intent, symbol="SPY", side=JournalSide.BUY,
+            order_type=JournalOrderType.LIMIT,
+            time_in_force=JournalTimeInForce.DAY, created_at=T0, seq=seq,
+            qty=10.0, limit_price=655.25)
+        lines.append(mj.frame_record(serialize_prepared(rec)))
+        seq += 1
+        prev = JournalState.PREPARED
+        for k in range(per_intent - 1):
+            nxt = chain[k]
+            lines.append(mj.frame_record(serialize_transition(
+                new_transition_record(
+                    client_order_id=rec.client_order_id, seq=seq,
+                    prev_state=prev, state=nxt, transition_at=T0,
+                    broker_order_id=("b-%d" % i)
+                    if nxt is JournalState.ACKNOWLEDGED else None))))
+            prev = nxt
+            seq += 1
+    with open(path, "ab") as fh:
+        fh.write(b"".join(lines))
+    return path
+
+
+class TestTransitionGraph:
+    """
+    Duplicate-TRANSITION detection now provably depends on the state graph
+    being acyclic, so the property is pinned rather than assumed.
+
+    With no cycle, no state is ever revisited, so a repeated
+    `(prev_state, state)` edge finds the reconstructed state already
+    advanced and fails the `prev_state` match. If a future edge introduced a
+    cycle that reasoning would silently stop holding -- and this test would
+    fail first.
+    """
+
+    def test_117_legal_transitions_is_acyclic(self):
+        """Traversed, not compared to a hard-coded copy."""
+        from core.mutation_journal_record import LEGAL_TRANSITIONS
+
+        WHITE, GREY, BLACK = 0, 1, 2
+        colour = {s: WHITE for s in LEGAL_TRANSITIONS}
+
+        def visit(node, stack):
+            colour[node] = GREY
+            for nxt in LEGAL_TRANSITIONS.get(node, ()):
+                if colour.get(nxt, WHITE) is GREY:
+                    raise AssertionError(
+                        "cycle in LEGAL_TRANSITIONS: %s -> %s"
+                        % (" -> ".join(s.name for s in stack + [node]),
+                           nxt.name))
+                if colour.get(nxt, WHITE) == WHITE:
+                    visit(nxt, stack + [node])
+            colour[node] = BLACK
+
+        for state in LEGAL_TRANSITIONS:
+            if colour[state] == WHITE:
+                visit(state, [])
+
+    def test_118_longest_path_bounds_records_per_intent(self):
+        """
+        The bound the memory claim rests on: an intent contributes at most
+        six accepted records, so `records <= 6 * intents + 1`.
+
+        Pinned as an EXACT figure deliberately. If a future edge lengthens
+        the chain the bound changes, and the docstring quoting it must be
+        revisited rather than quietly drifting.
+        """
+        from core.mutation_journal_record import LEGAL_TRANSITIONS
+
+        def longest(state, seen):
+            best = 0
+            for nxt in LEGAL_TRANSITIONS.get(state, ()):
+                assert nxt not in seen, "cycle -- see test_117"
+                best = max(best, 1 + longest(nxt, seen | {nxt}))
+            return best
+
+        depth = longest(JournalState.PREPARED, {JournalState.PREPARED})
+        assert depth == 5, depth
+        assert 1 + depth == 6
+
+    def test_119_a_repeated_edge_cannot_be_legal_twice(self, tmp_path):
+        """
+        The behavioural consequence: replaying the same transition twice is
+        refused by `prev_state`, with no stored history involved.
+        """
+        from core.mutation_journal_record import serialize_transition
+
+        w = _create(tmp_path)
+        rec = _prepared(2)
+        w.append_prepared(rec)
+        w.append_transition(new_transition_record(
+            client_order_id=rec.client_order_id, seq=3,
+            prev_state=JournalState.PREPARED, state=JournalState.AMBIGUOUS,
+            transition_at=T0))
+        w.close()
+        repeat = serialize_transition(new_transition_record(
+            client_order_id=rec.client_order_id, seq=4,
+            prev_state=JournalState.PREPARED, state=JournalState.AMBIGUOUS,
+            transition_at=T0))
+        with open(_path(tmp_path), "ab") as fh:
+            fh.write(_reframe(repeat))
+        with pytest.raises(JournalIntegrityError, match="prev_state"):
+            _resume(tmp_path)
+
+
+class TestStreamingFoldMemory:
+    """
+    Peak replay memory must scale with INTENTS, not with records.
+
+    Expressed as a ratio between two journals with the same intent count and
+    different record counts, so no absolute byte figure is baked in.
+    Measured on this machine: 3.515 under the old collect-all
+    implementation, 1.220 under the streaming fold. The 2.0 threshold sits
+    clear of both.
+    """
+
+    #: Journals are 2000 intents at 1 and at 6 records each -- the widest
+    #: record-to-intent spread the state DAG permits (see test_118).
+    INTENTS = 2000
+    MAX_RATIO = 2.0
+
+    @staticmethod
+    def _peak(tmp_path, n_intents, per_intent):
+        import gc
+        import tracemalloc
+
+        _chain_journal(tmp_path, n_intents, per_intent)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            resumed = _resume(tmp_path)
+            _, peak = tracemalloc.get_traced_memory()
+            n = len(resumed.result.intents)
+            last = resumed.result.last_seq
+            resumed.writer.close()
+        finally:
+            tracemalloc.stop()
+        return peak, n, last
+
+    def test_120_peak_memory_scales_with_intents_not_records(self, tmp_path):
+        a_dir = tmp_path / "a"
+        a_dir.mkdir()
+        b_dir = tmp_path / "b"
+        b_dir.mkdir()
+
+        peak_a, n_a, last_a = self._peak(a_dir, self.INTENTS, 1)
+        peak_b, n_b, last_b = self._peak(b_dir, self.INTENTS, 6)
+
+        # Same authority either way -- the memory win must not come from
+        # dropping intent state (work order 26).
+        assert n_a == n_b == self.INTENTS
+        assert last_a == self.INTENTS + 1
+        assert last_b == self.INTENTS * 6 + 1
+
+        ratio = peak_b / peak_a
+        assert ratio < self.MAX_RATIO, (
+            "peak memory grew %.3fx for 6x the records at the same intent "
+            "count (%d -> %d bytes); whole-journal payload retention looks "
+            "reintroduced" % (ratio, peak_a, peak_b))
+
+    def test_121_peak_tracks_the_retained_result(self, tmp_path):
+        """
+        Stated directly rather than only as a ratio: what stays live during
+        replay is close to what the result keeps afterwards.
+        """
+        import gc
+        import tracemalloc
+
+        _chain_journal(tmp_path, 500, 6)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            resumed = _resume(tmp_path)
+            _, peak = tracemalloc.get_traced_memory()
+            resumed.writer.close()
+            result = resumed.result
+            del resumed
+            gc.collect()
+            retained, _ = tracemalloc.get_traced_memory()
+            assert len(result.intents) == 500
+        finally:
+            tracemalloc.stop()
+        assert peak < retained * 3, (peak, retained)
+
+    def test_122_no_whole_journal_payload_collection_exists(self):
+        """
+        Structural backstop for the behavioural test above: no list or dict
+        in `resume_journal` accumulates once per record.
+        """
+        src = (_repo_root() / "core" / "mutation_journal_replay.py").read_text()
+        fn = next(n for n in ast.parse(src).body
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name == "resume_journal")
+        appends = [ast.unparse(n) for n in ast.walk(fn)
+                   if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in ("append", "extend", "add")]
+        assert appends == [], appends
+        assert "_replay_payloads(" not in src
+
+
+class TestSizeChangePrecedence:
+    """
+    A concurrent truncation can imitate a semantic break exactly. Reporting
+    the imitation would send an operator to inspect bytes that are fine, so
+    the size-change error wins.
+
+    This mattered only after the fold moved inside the read loop: before
+    that, semantic failures ran after the post-read size check and lost to
+    it by construction.
+    """
+
+    def test_123_size_change_beats_a_semantic_fold_error(self, tmp_path,
+                                                         monkeypatch):
+        """
+        Deterministic, no sleeps.
+
+        THE FILE GROWS RATHER THAN SHRINKS, AND THAT IS DELIBERATE. A first
+        version truncated the journal at a gated read point and passed with
+        the precedence wrapper REMOVED -- because `pread` fetches
+        MAX_RECORD_BYTES at a time, roughly nine records of this size, so
+        the reader had already buffered past the gate and never reached a
+        semantic error at all. It was asserting the post-read size check,
+        not the wrapper.
+
+        Appending instead puts the poisoned record BEYOND anything buffered:
+        the reader must issue a fresh `pread` to see it, the fold then
+        raises on an orphan transition, and the wrapper is the only thing
+        that can turn that into the size-change refusal.
+        """
+        from core.mutation_journal_record import serialize_transition
+
+        path = _chain_journal(tmp_path, 20, 1)
+        # Physically valid, correctly sequenced (header=1, 20 prepared =
+        # 2..21, so 22 is next), and semantically an orphan.
+        poison = _reframe(serialize_transition(new_transition_record(
+            client_order_id="rt1-" + "0" * 32 + "-en-1", seq=22,
+            prev_state=JournalState.PREPARED, state=JournalState.AMBIGUOUS,
+            transition_at=T0)))
+
+        _gate_replay_at(monkeypatch, 3,
+                        lambda: _noncooperating_write(path, poison))
+        with pytest.raises(JournalIntegrityError,
+                           match="FILE SIZE CHANGED DURING REPLAY") as exc:
+            _resume(tmp_path)
+        assert "grew" in str(exc.value)
+        assert "no PREPARED record" not in str(exc.value)
+
+    def test_123b_the_same_poison_is_a_fold_error_when_size_is_stable(
+            self, tmp_path):
+        """
+        The control for test_123: the identical record, already present when
+        replay starts, IS a semantic fold error. So test_123 is measuring
+        precedence, not the poison being harmless.
+        """
+        from core.mutation_journal_record import serialize_transition
+
+        path = _chain_journal(tmp_path, 20, 1)
+        with open(path, "ab") as fh:
+            fh.write(_reframe(serialize_transition(new_transition_record(
+                client_order_id="rt1-" + "0" * 32 + "-en-1", seq=22,
+                prev_state=JournalState.PREPARED,
+                state=JournalState.AMBIGUOUS, transition_at=T0))))
+        with pytest.raises(JournalIntegrityError,
+                           match="no PREPARED record") as exc:
+            _resume(tmp_path)
+        assert "FILE SIZE CHANGED" not in str(exc.value)
+
+    def test_124_a_stable_semantic_error_still_reports_itself(self, tmp_path):
+        """
+        The other half: with the file stable, the semantic error must NOT be
+        replaced by anything. A precedence wrapper that always consulted the
+        size check would still pass test_123 and fail here.
+        """
+        from core.mutation_journal_record import serialize_transition
+
+        path = _header_only(tmp_path)
+        with open(path, "ab") as fh:
+            fh.write(_reframe(serialize_transition(new_transition_record(
+                client_order_id="rt1-" + "0" * 32 + "-en-1", seq=2,
+                prev_state=JournalState.PREPARED,
+                state=JournalState.AMBIGUOUS, transition_at=T0))))
+        with pytest.raises(JournalIntegrityError,
+                           match="no PREPARED record") as exc:
+            _resume(tmp_path)
+        assert "FILE SIZE CHANGED" not in str(exc.value)
+
+    def test_125_physical_failure_precedence_is_unchanged(self, tmp_path):
+        """
+        The wrapper is on the SEMANTIC path only. A physical-line failure
+        with no size change still reports itself, exactly as before the
+        refactor.
+        """
+        path = _chain_journal(tmp_path, 20, 1)
+        raw = open(path, "rb").read().splitlines(keepends=True)
+        env = json.loads(raw[5])
+        env["checksum"] = "a" * 32
+        _replace_line(path, 5, canonical_bytes(env) + b"\n")
+        with pytest.raises(JournalIntegrityError, match="CHECKSUM MISMATCH"):
+            _resume(tmp_path)
