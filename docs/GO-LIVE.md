@@ -188,7 +188,9 @@ Current known findings, by their identifiers in `docs/AUDIT-2026-09-08.md`:
 - F17 (Medium, provisional) — broker mutation retries lack idempotency protection
 - F12 (Medium) — backtest / live allocation equivalence
 - F13 (Medium, latent) — `close_position` crypto symbol form
-- F16 (Low, latent) — `get_order_history` returns open orders, not history
+- ~~F16 — `get_order_history` returns open orders, not history~~ — **RESOLVED** `3387b38`
+  (historical query semantics only; the deferred startup sweep below and F17's reconciliation
+  dependency are unaffected)
 - Unnumbered, deferred — `_on_trade_update` crypto order-symbol verification
 - Unnumbered, deferred — startup sweep for resting GTC crypto orders
 
