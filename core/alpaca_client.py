@@ -65,6 +65,89 @@ class BrokerPosition:
 
 
 # ---------------------------------------------------------------------------
+# Exact order lookup by client_order_id (audit F17-5 support)
+# ---------------------------------------------------------------------------
+
+#: Alpaca's numeric code for "order not found". Together with HTTP 404 -- and
+#: ONLY together with it -- this is the single piece of evidence that
+#: establishes DEFINITIVE ABSENCE of an order at the venue.
+#:
+#: A BARE 404 IS NOT ABSENCE. `APIError.code` reads the raw response body
+#: through `json.loads`, so a 404 carrying HTML, an empty body or a proxy
+#: error page yields no code at all -- and a 404 from a malformed path is a
+#: different fact from "this order does not exist". F17-3a's transition
+#: evidence requires the code explicitly for exactly this reason, and treats
+#: a malformed 404 as inconclusive rather than absent.
+ORDER_NOT_FOUND_BROKER_CODE: int = 40410000
+
+
+class OrderLookupOutcome(Enum):
+    """
+    What one exact `client_order_id` lookup established. Nothing more.
+
+    FOUR OUTCOMES, AND THE SPLIT IS THE WHOLE POINT. Collapsing any two of
+    them would hand a later reconciler a false certainty:
+
+      * FOUND -- the venue returned an order under this exact identity.
+      * ABSENT -- the venue said, structurally, that it has no such order.
+        ONLY HTTP 404 plus `ORDER_NOT_FOUND_BROKER_CODE` produces this.
+      * INCONCLUSIVE -- the lookup did not establish anything. A malformed
+        404, a 404 with a different code, a 5xx after retries, a timeout, a
+        reset, a rate-limit failure. "Could not determine" is NEVER absence.
+      * PERMANENT_FAILURE -- the lookup cannot succeed as issued (401, 403,
+        400, 422). Also not absence: a credential problem says nothing about
+        whether an order exists.
+
+    THIS IS EVIDENCE, NOT PERMISSION, AND NOT A JOURNAL TRANSITION. Deciding
+    what an outcome means for an intent -- and writing
+    `LOOKUP_REPORTED_ABSENT` or anything else -- is F17-5/F17-7's, and no
+    transition is written here.
+    """
+
+    FOUND = "found"
+    ABSENT = "absent"
+    INCONCLUSIVE = "inconclusive"
+    PERMANENT_FAILURE = "permanent_failure"
+
+
+class OrderLookupIdentityError(RuntimeError):
+    """
+    The venue answered an exact-identity lookup with a DIFFERENT identity.
+
+    Deliberately an exception rather than an `OrderLookupOutcome` member.
+    A mismatch is a broken contract, not evidence about the order asked
+    about, so there must be no outcome value a caller could mistake for
+    data. Nothing about the intent is established, and silently returning
+    the wrong order would be the worst possible failure of a reconciliation
+    primitive.
+    """
+
+
+@dataclass
+class OrderLookupResult:
+    """
+    One exact-lookup observation.
+
+    `http_status` and `broker_code` are named to match F17-3a's
+    `Observation`, so a later reconciler can record what was seen without
+    translating field names -- and `order` is deliberately the only field
+    that can be absent-or-present, so no caller can infer existence from a
+    missing dict.
+    """
+
+    outcome: OrderLookupOutcome
+    client_order_id: str
+    #: The shaped order, present for FOUND and None for every other outcome.
+    order: Optional[dict] = None
+    http_status: Optional[int] = None
+    broker_code: Optional[int] = None
+    #: Exception CLASS NAME only, never its message -- matching
+    #: `Observation.exception_type`, which exists so a raw broker body can
+    #: never be parked in evidence.
+    exception_type: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
 # Retry classification (R2 / audit F15)
 # ---------------------------------------------------------------------------
 
@@ -1083,6 +1166,136 @@ class AlpacaClient:
         orders = self._with_retry(self._trading.get_orders, filter=request)
 
         return [self._order_to_dict(o) for o in (orders or [])]
+
+    @staticmethod
+    def _broker_error_code(exc: BaseException) -> Optional[int]:
+        """
+        Alpaca's numeric error code carried by *exc*, or None.
+
+        DEFENSIVE BY CONSTRUCTION, because `APIError.code` is a property
+        that runs `json.loads` on the raw response body and raises
+        `JSONDecodeError` when the venue returns HTML, an empty body or a
+        proxy error page. `_http_status` refuses to consult it for that
+        reason; this helper exists because F17-3a's absence evidence
+        requires the code, and the only safe way to want it is to treat
+        every failure to obtain it as "no code".
+
+        Returns None for a missing, unparseable or non-integer code. A
+        caller must therefore never read None as "the code did not match" --
+        it means the code was not established.
+        """
+        try:
+            code = exc.code          # noqa: B009 -- property, may raise
+        except Exception:
+            return None
+        return code if isinstance(code, int) else None
+
+    def lookup_order_by_client_order_id(
+        self, client_order_id: str,
+    ) -> OrderLookupResult:
+        """
+        Look one order up by its EXACT `client_order_id` (audit F17-5).
+
+        READ-ONLY. One HTTP GET against
+        `/orders:by_client_order_id`; nothing here submits, replaces,
+        cancels or liquidates anything, and no journal record is written.
+
+        WHY THIS EXISTS. F17-3a's `TRANSITION_EVIDENCE` founds every
+        reconciliation transition on a lookup for one exact
+        `client_order_id` -- not on an order-history sweep. After an
+        AMBIGUOUS submission outcome the broker order id is unknown by
+        definition, so `get_order_by_id` cannot help and this is the only
+        handle that can.
+
+        THE IDENTIFIER PASSES THROUGH VERBATIM. No normalising, trimming,
+        case-folding or truncation: F17-2's `encode_client_order_id` output
+        is the identity the order was submitted under, and any
+        transformation here would look up a different order.
+
+        ABSENCE IS NARROW ON PURPOSE -- see `OrderLookupOutcome` and
+        `ORDER_NOT_FOUND_BROKER_CODE`. Only HTTP 404 carrying Alpaca code
+        40410000 returns ABSENT. Everything else that failed is
+        INCONCLUSIVE or PERMANENT_FAILURE, because a reconciler that reads
+        "could not determine" as "no order exists" would authorise exactly
+        the duplicate submission F17 exists to prevent.
+
+        RETRY BEHAVIOUR IS INHERITED, NOT CHANGED. The call goes through
+        `_with_retry`, so F15's classification applies unmodified: 404 is in
+        `PERMANENT_HTTP_STATUSES` and fails fast after exactly one call,
+        while 5xx, timeouts and resets retry to exhaustion and 429 keeps its
+        bounded rate-limit handling. An exhausted retry is INCONCLUSIVE, and
+        nothing in this method alters a retry constant.
+
+        Args:
+            client_order_id: The exact identity the order was submitted
+                under, e.g. an `encode_client_order_id` output.
+
+        Returns:
+            OrderLookupResult: the observation. Evidence only -- it carries
+            no permission and writes no journal transition.
+
+        Raises:
+            ValueError: *client_order_id* is not a non-empty string. A
+                programming error, refused before any request is made.
+            OrderLookupIdentityError: the venue returned an order whose
+                `client_order_id` is not the one asked for.
+        """
+        if not isinstance(client_order_id, str) or not client_order_id:
+            raise ValueError(
+                f"client_order_id must be a non-empty string, got "
+                f"{client_order_id!r}."
+            )
+
+        self._rate_limit()
+        try:
+            order = self._with_retry(
+                self._trading.get_order_by_client_id, client_order_id)
+        except Exception as exc:
+            status = self._http_status(exc)
+            code = self._broker_error_code(exc)
+            if status == 404:
+                # THE ONE ABSENCE SITE. Both facts are required, and the
+                # code is read through the defensive helper, so a malformed
+                # body degrades to INCONCLUSIVE rather than to absence.
+                outcome = (
+                    OrderLookupOutcome.ABSENT
+                    if code == ORDER_NOT_FOUND_BROKER_CODE
+                    else OrderLookupOutcome.INCONCLUSIVE
+                )
+            elif status in PERMANENT_HTTP_STATUSES:
+                # 400/401/403/422 -- the lookup cannot succeed as issued and
+                # says nothing about whether the order exists.
+                outcome = OrderLookupOutcome.PERMANENT_FAILURE
+            else:
+                # 5xx, 429 after its bounded handling, and every status-less
+                # transport failure: reset, timeout, DNS, TLS.
+                outcome = OrderLookupOutcome.INCONCLUSIVE
+            return OrderLookupResult(
+                outcome=outcome,
+                client_order_id=client_order_id,
+                order=None,
+                http_status=status,
+                broker_code=code,
+                exception_type=type(exc).__name__,
+            )
+
+        returned = getattr(order, "client_order_id", None)
+        if returned != client_order_id:
+            raise OrderLookupIdentityError(
+                f"lookup for client_order_id {client_order_id!r} returned an "
+                f"order carrying {returned!r}. Refusing: an exact-identity "
+                f"lookup that answers about a different order establishes "
+                f"nothing about the one asked for."
+            )
+
+        return OrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            client_order_id=client_order_id,
+            order=self._order_to_dict(order),
+            http_status=None,
+            broker_code=None,
+            exception_type=None,
+        )
 
     def cancel_all_orders(self) -> int:
         """
