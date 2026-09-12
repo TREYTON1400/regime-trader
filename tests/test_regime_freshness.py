@@ -30,6 +30,7 @@ the real state_snapshot.json is never touched.
 """
 import json
 from datetime import date, datetime, timedelta, timezone
+import uuid
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -624,6 +625,13 @@ def _crypto_orc(tmp_path, *, label, asof, crypto_last="2026-09-07"):
         symbol_weights={"SPY": 0.8})
     orc.risk_manager.validate_signal.return_value = MagicMock(
         approved=True, reason=MagicMock(value="approved"))
+    # F17-5: the decision layer now mints the trade identity through the
+    # executor's single generator, and `new_intent` refuses anything that is
+    # not canonical uuid text -- a bare MagicMock included. Returning a real
+    # one keeps this harness reaching the executor, which is precisely what
+    # test_27b's positive control depends on.
+    orc.order_executor.generate_trade_id.side_effect = (
+        lambda: str(uuid.uuid4()))
     return orc
 
 

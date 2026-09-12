@@ -1346,14 +1346,28 @@ class TestApiAndWiring:
                              "mutation_journal_record", "order_intent"}, \
                 (module, sorted(reach))
 
+    #: F17-5 gave these two the identity, and only these two.
+    IDENTITY_OWNERS = ("order_executor", "orchestrator")
+
     def test_75b_broker_facing_modules_reach_no_journal_layer(self):
-        """Transitive, so an indirect acquisition cannot slip past."""
+        """
+        Transitive, so an indirect acquisition cannot slip past.
+
+        NARROWED BY F17-5. `order_intent` now reaches the executor and the
+        orchestrator by design: the decision layer names a trade and the
+        executor adopts that name. Carrying an identity is not the same as
+        RECORDING or SENDING one, so what this guards is unchanged -- the
+        JOURNAL layer must still reach neither, and no client_order_id may
+        reach a broker request.
+        """
         graph = _core_import_graph()
         for module in ("order_executor", "orchestrator", "alpaca_client",
                        "market_data", "risk_manager", "position_tracker"):
             reach = _reachable(graph, module)
-            for layer in ("mutation_journal", "mutation_journal_record",
-                          "order_intent"):
+            layers = ["mutation_journal", "mutation_journal_record"]
+            if module not in self.IDENTITY_OWNERS:
+                layers.append("order_intent")
+            for layer in layers:
                 assert layer not in reach, (
                     "%s reaches %s via %s" % (module, layer, sorted(reach)))
 

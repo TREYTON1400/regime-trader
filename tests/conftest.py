@@ -59,6 +59,53 @@ def good_quote_fetcher():
 
 
 # ---------------------------------------------------------------------------
+# Order-identity factories (audit F17-5)
+#
+# `OrderExecutor.submit_order` requires a caller-supplied ENTRY identity, and
+# the two retry helpers require one derived from their parent. These build
+# them so no test has to restate the shape, and -- more to the point -- so
+# that no test can quietly paper over a MISSING intent. There is deliberately
+# NO factory that invents an identity on a caller's behalf inside production:
+# that is the defect F17-5 removes, and a convenience helper here must never
+# become its test-side equivalent.
+# ---------------------------------------------------------------------------
+
+def entry_intent(trade_id=None):
+    """
+    One valid ENTRY identity, as the orchestrator would mint it.
+
+    Minted through `OrderExecutor.generate_trade_id` rather than a local
+    `uuid4` so the suite exercises the SAME single minting implementation
+    production uses. Pass *trade_id* when a test needs to pin the value.
+    """
+    from core.order_executor import OrderExecutor
+    from core.order_intent import IntentKind, new_intent
+
+    return new_intent(
+        trade_id if trade_id is not None else OrderExecutor.generate_trade_id(),
+        IntentKind.ENTRY,
+        1,
+    )
+
+
+def retry_intent(trade_id, kind):
+    """
+    A retry identity DERIVED from *trade_id*, as `submit_order` derives it.
+
+    Constructed directly rather than through `new_intent` for one reason:
+    these tests hand the retry helpers synthetic parent ids such as "t1",
+    which `new_intent` correctly refuses as non-canonical UUID text. The
+    executor's own precondition checks type, kind and parent trade_id -- not
+    canonicality -- so a direct `OrderIntent` exercises exactly what
+    production validates without forcing an unrelated rewrite of every
+    fixture's trade_id. Ordinal is 1: a retry is never retried.
+    """
+    from core.order_intent import OrderIntent
+
+    return OrderIntent(trade_id, kind, 1)
+
+
+# ---------------------------------------------------------------------------
 # Custom markers
 # ---------------------------------------------------------------------------
 

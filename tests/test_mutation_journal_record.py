@@ -1574,10 +1574,20 @@ class TestNotWired:
         assert reach <= {"mutation_journal_record", "order_intent"}, sorted(reach)
 
     def test_108_order_executor_untouched(self):
+        """
+        NARROWED BY F17-5. `order_intent` now reaches the executor and the
+        orchestrator by design: the decision layer names a trade and the
+        executor adopts that name. Carrying an identity is not the same as
+        RECORDING or SENDING one, so what this guards is unchanged -- the
+        JOURNAL layer must still reach neither, and no client_order_id may
+        reach a broker request.
+        """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
         assert "client_order_id=" not in src
+        assert "encode_client_order_id" not in src
         assert "mutation_journal" not in src
-        assert "order_intent" not in src
+        assert "new_prepared_record" not in src
+        assert "PreparedRecord" not in src
 
     def test_109_writer_exists_replay_and_reconciler_do_not(self):
         """

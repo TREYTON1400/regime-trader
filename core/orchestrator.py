@@ -33,6 +33,7 @@ from core.data_freshness import (
     latest_bar_timestamp,
     regime_asof_from_state,
 )
+from core.order_intent import IntentKind, new_intent
 from core.regime_strategies import _compute_atr, Direction
 
 logger = logging.getLogger(__name__)
@@ -1417,8 +1418,37 @@ class Orchestrator:
 
                     if risk_decision.approved:
                         if not self._dry_run:
+                            # IDENTITY IS MINTED HERE, NOT IN THE EXECUTOR
+                            # (audit F17-5). This is the earliest point at
+                            # which ONE logical trading decision is
+                            # unambiguously known: the symbol, side, target
+                            # weight, price evidence and the risk verdict
+                            # are all fixed, and the decision has been
+                            # approved. Naming it here rather than inside
+                            # submit_order is what makes the name survive a
+                            # caller re-entry -- an identity born on entry
+                            # to the executor cannot.
+                            #
+                            # ONE INTENT PER ORDER, NOT PER CALLBACK. This
+                            # sits inside the per-symbol loop, so a bar that
+                            # approves three symbols mints three distinct
+                            # trade_ids. The identity belongs to the order
+                            # decision, never to the callback.
+                            #
+                            # INSIDE THE DRY-RUN BRANCH, DELIBERATELY. A
+                            # dry-run decision mints nothing: an identity
+                            # for an order that provably never reached the
+                            # broker would, once write-before-submit lands,
+                            # become a record that replay reports as needing
+                            # reconciliation forever.
+                            intent = new_intent(
+                                self.order_executor.generate_trade_id(),
+                                IntentKind.ENTRY,
+                                1,
+                            )
                             try:
-                                self.order_executor.submit_order(trade_signal, risk_decision)
+                                self.order_executor.submit_order(
+                                    trade_signal, risk_decision, intent=intent)
                                 self.risk_manager.increment_trade_count()
                                 self._trades_this_session += 1
                                 logger.info(
@@ -1676,8 +1706,19 @@ class Orchestrator:
 
             if risk_decision.approved:
                 if not self._dry_run:
+                    # Identity ownership, identical to the equity path above
+                    # (audit F17-5) -- same seam, same ENTRY/1 shape, same
+                    # placement inside the non-dry-run branch. The symmetry
+                    # is the property: one ownership model, not two that
+                    # happen to agree today.
+                    intent = new_intent(
+                        self.order_executor.generate_trade_id(),
+                        IntentKind.ENTRY,
+                        1,
+                    )
                     try:
-                        self.order_executor.submit_order(trade_signal, risk_decision)
+                        self.order_executor.submit_order(
+                            trade_signal, risk_decision, intent=intent)
                         self.risk_manager.increment_trade_count()
                         self._trades_this_session += 1
                         logger.info("Crypto order submitted: %s %s weight=%.3f", symbol, side, target_w)

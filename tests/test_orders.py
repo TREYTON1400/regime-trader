@@ -16,6 +16,7 @@ from core.alpaca_client import AlpacaClient, AccountInfo, BrokerPosition, Connec
 from core.risk_manager import (
     TradeSignal, RiskDecision, RejectionReason, CircuitBreakerStatus,
 )
+from tests.conftest import entry_intent
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -358,7 +359,7 @@ class TestSubmitOrder:
         sig = _make_signal()
         dec = _rejected(sig)
         with pytest.raises(ValueError, match="not approved"):
-            executor.submit_order(sig, dec)
+            executor.submit_order(sig, dec, intent=entry_intent())
 
     def test_limit_price_buy_is_the_validated_ask(self, executor, mock_client):
         """
@@ -382,7 +383,7 @@ class TestSubmitOrder:
         filled_order2.filled_qty = "25"
         filled_order2.filled_avg_price = "450.50"
         mock_client._trading.get_order_by_id.return_value = filled_order2
-        result = executor.submit_order(sig, dec)
+        result = executor.submit_order(sig, dec, intent=entry_intent())
         submitted = mock_client._trading.submit_order.call_args[1]["order_data"]
         assert submitted.limit_price == sig.ask == 450.5
         assert submitted.limit_price != pytest.approx(450.45, abs=0.001)
@@ -402,8 +403,9 @@ class TestSubmitOrder:
 
         mock_client._trading.submit_order.return_value = _make_filled()
         mock_client._trading.get_order_by_id.return_value = _make_filled()
-        r1 = executor.submit_order(sig1, dec)
-        r2 = executor.submit_order(sig2, _approved(sig2))
+        r1 = executor.submit_order(sig1, dec, intent=entry_intent())
+        r2 = executor.submit_order(sig2, _approved(sig2),
+            intent=entry_intent())
         assert r1.trade_id != r2.trade_id
 
     def test_unfilled_order_cancelled_after_timeout(self, executor, mock_client):
@@ -438,7 +440,7 @@ class TestSubmitOrder:
         filled.status = fs; filled.id = "market-id"
         filled.qty = "25"; filled.filled_qty = "25"; filled.filled_avg_price = "450"
         mock_client._trading.submit_order.side_effect = [submitted_order, filled]
-        executor.submit_order(sig, dec)
+        executor.submit_order(sig, dec, intent=entry_intent())
         mock_client._trading.cancel_order_by_id.assert_called_once_with("alpaca-pending")
 
     def test_no_retry_when_disabled(self, executor, mock_client):
@@ -462,7 +464,7 @@ class TestSubmitOrder:
         cancelled.qty = "25"; cancelled.filled_qty = "0"
         mock_client._trading.get_order_by_id.side_effect = (
             [pending, cancelled] + [cancelled] * 20)
-        result = executor.submit_order(sig, dec)
+        result = executor.submit_order(sig, dec, intent=entry_intent())
         assert result.success is False
         # market order NOT submitted a second time
         assert mock_client._trading.submit_order.call_count == 1

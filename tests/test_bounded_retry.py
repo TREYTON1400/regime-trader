@@ -61,6 +61,8 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
+from core.order_intent import IntentKind
+from tests.conftest import entry_intent, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +325,9 @@ def run(**kw):
     qty = kw.pop("qty", 10.0)
     ex, t, c, f = executor(**kw)
     result = ex.submit_order(signal(side=side, symbol=symbol, entry=entry),
-                             decision(qty))
+                             decision(qty),
+        intent=entry_intent(),
+    )
     return result, t, c, f
 
 
@@ -386,7 +390,9 @@ class TestOrderType:
         unpriced order."""
         ex, t, _, _ = executor()
         res = ex._submit_market_retry(signal(), _record(), 10.0,
-                                      AlpacaSide.BUY, "t1")
+                                      AlpacaSide.BUY, "t1",
+            intent=retry_intent("t1", IntentKind.MARKET_RETRY),
+        )
         assert res.success is False
         assert "SELL-only" in res.message
         assert t.submitted == [], "no order reached the broker"
@@ -757,7 +763,7 @@ class TestPolicy:
 
         rm.check_spread = counting
         ex, t, _, _ = executor(risk_manager=rm)
-        ex.submit_order(signal(), decision(10.0))
+        ex.submit_order(signal(), decision(10.0), intent=entry_intent())
         assert calls["n"] == 1, "the retry consults RiskManager exactly once"
 
 
@@ -783,10 +789,11 @@ class TestRetryCapAndB3a:
 
     def test_38b_one_retry_cap_is_guarded(self):
         ex, t, _, _ = executor()
-        res = ex.submit_order(signal(), decision(10.0))
+        res = ex.submit_order(signal(), decision(10.0), intent=entry_intent())
         rec = res.order_record
         assert rec.order_type == "limit_retry"
-        again = ex._submit_bounded_retry(signal(), rec, 10.0, rec.trade_id)
+        again = ex._submit_bounded_retry(signal(), rec, 10.0, rec.trade_id,
+            intent=retry_intent(rec.trade_id, IntentKind.BOUNDED_BUY_RETRY))
         assert again.success is False
         assert "one retry per trade already used" in again.message
         assert len(t.submitted) == 2
@@ -830,7 +837,7 @@ class TestRetryCapAndB3a:
                     else OrderStatus.FILLED)
 
         monkeypatch.setattr(ex, "_poll_for_fill", _poll)
-        res = ex.submit_order(signal(), decision(10.0))
+        res = ex.submit_order(signal(), decision(10.0), intent=entry_intent())
         assert float(retries(t)[0].qty) == 6.0
         assert res.order_record.filled_qty == 10.0
 
@@ -873,7 +880,7 @@ class TestPreservation:
         stale = signal()
         stale.market_data_asof = pd.Timestamp("2020-01-02 21:00:00+00:00")
         with pytest.raises(StaleMarketDataError):
-            ex.submit_order(stale, decision(10.0))
+            ex.submit_order(stale, decision(10.0), intent=entry_intent())
         assert t.submitted == [] and f.count == 0
 
     def test_47b_a3_precedes_the_quote_fetch(self):
@@ -938,7 +945,8 @@ class TestPreservation:
     def test_54_dry_run_refuses_before_any_broker_contact(self):
         ex, t, _, f = executor(dry_run=True)
         with pytest.raises(DryRunMutationError):
-            ex._submit_bounded_retry(signal(), _record(), 10.0, "t1")
+            ex._submit_bounded_retry(signal(), _record(), 10.0, "t1",
+                intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
         assert t.submitted == [] and t.cancels == [] and f.count == 0
 
     def test_54b_dry_run_precedes_the_quote_fetch_in_source(self):

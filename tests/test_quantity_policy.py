@@ -61,6 +61,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
+from tests.conftest import entry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +585,8 @@ class TestInitialCryptoBuy:
     @pytest.mark.parametrize("pair", sorted(MEASURED))
     def test_19_below_minimum_submits_nothing(self, pair):
         ex, t = _exec(quote_obj=_quote(pair, 99.95, 100.05))
-        res = ex.submit_order(_signal(pair), _decision(MEASURED[pair] * 0.5))
+        res = ex.submit_order(_signal(pair), _decision(MEASURED[pair] * 0.5),
+            intent=entry_intent())
         assert t.submitted == [], "refused BEFORE the broker sees it"
         assert "quantity_below_minimum" in res.message
         assert res.order_record.status is OrderStatus.FAILED
@@ -592,7 +594,8 @@ class TestInitialCryptoBuy:
     @pytest.mark.parametrize("pair", sorted(MEASURED))
     def test_20_exact_minimum_is_submitted(self, pair):
         ex, t = _exec(quote_obj=_quote(pair, 99.95, 100.05))
-        ex.submit_order(_signal(pair), _decision(MEASURED[pair]))
+        ex.submit_order(_signal(pair), _decision(MEASURED[pair]),
+            intent=entry_intent())
         assert len(t.submitted) >= 1
         assert float(t.submitted[0].qty) == MEASURED[pair], (
             "an admissible quantity passes through unchanged"
@@ -603,7 +606,8 @@ class TestInitialCryptoBuy:
                          _Resolver(raises=RuntimeError("down"))):
             ex, t = _exec(resolver=resolver,
                           quote_obj=_quote("SOL/USD", 99.95, 100.05))
-            res = ex.submit_order(_signal("SOL/USD"), _decision(1.0))
+            res = ex.submit_order(_signal("SOL/USD"), _decision(1.0),
+                intent=entry_intent())
             assert t.submitted == []
             assert "quantity_rules_unavailable" in res.message
 
@@ -611,7 +615,8 @@ class TestInitialCryptoBuy:
         ex, t = _exec(resolver=_Resolver(
             raises=QuantityPolicyError("min_order_size must be > 0")),
             quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        res = ex.submit_order(_signal("SOL/USD"), _decision(1.0))
+        res = ex.submit_order(_signal("SOL/USD"), _decision(1.0),
+            intent=entry_intent())
         assert t.submitted == []
         assert "quantity_rules_invalid" in res.message, (
             "malformed metadata is a distinct operator action from transient"
@@ -621,7 +626,8 @@ class TestInitialCryptoBuy:
         """No authoritative equity minimum exists, so none is invented."""
         r = _Resolver()
         ex, t = _exec(resolver=r, quote_obj=_quote("SPY", 767.86, 767.89))
-        ex.submit_order(_signal("SPY", entry=767.0), _decision(1e-09))
+        ex.submit_order(_signal("SPY", entry=767.0), _decision(1e-09),
+            intent=entry_intent())
         assert len(t.submitted) >= 1, "a tiny equity qty must still submit"
         assert r.calls == [], "equities must not consult venue rules at all"
 
@@ -638,7 +644,8 @@ class TestBoundedRetryAdmissibility:
         t = _Trading([("partially_filled", "0.105", "0.1"),
                       ("canceled", "0.105", "0.1")])
         ex, t = _exec(t, quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        res = ex.submit_order(_signal("SOL/USD"), _decision(0.105))
+        res = ex.submit_order(_signal("SOL/USD"), _decision(0.105),
+            intent=entry_intent())
         assert len(t.submitted) == 1, "no retry for a 0.005 remainder"
         assert "quantity_below_minimum" in res.message
 
@@ -649,7 +656,7 @@ class TestBoundedRetryAdmissibility:
         t = _Trading([("partially_filled", repr(total), repr(filled)),
                       ("canceled", repr(total), repr(filled))])
         ex, t = _exec(t, quote_obj=_quote(pair, 99.95, 100.05))
-        ex.submit_order(_signal(pair), _decision(total))
+        ex.submit_order(_signal(pair), _decision(total), intent=entry_intent())
         assert len(t.submitted) == 2, f"{pair} remainder {m} is admissible"
         assert float(t.submitted[1].qty) == pytest.approx(m, rel=1e-12)
 
@@ -657,13 +664,15 @@ class TestBoundedRetryAdmissibility:
         t = _Trading([("partially_filled", "10", "4"),
                       ("canceled", "10", "4")])
         ex, t = _exec(t, quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        ex.submit_order(_signal("SOL/USD"), _decision(10.0))
+        ex.submit_order(_signal("SOL/USD"), _decision(10.0),
+            intent=entry_intent())
         assert float(t.submitted[1].qty) == 6.0
 
     def test_28_b3b_exact_ask_price_unchanged(self):
         t = _Trading()
         ex, t = _exec(t, quote_obj=_quote("SOL/USD", 103.500, 103.534))
-        ex.submit_order(_signal("SOL/USD", entry=103.5), _decision(10.0))
+        ex.submit_order(_signal("SOL/USD", entry=103.5), _decision(10.0),
+            intent=entry_intent())
         assert float(t.submitted[1].limit_price) == 103.534
 
     def test_29_one_quote_fetch_invariant_preserved(self):
@@ -675,7 +684,8 @@ class TestBoundedRetryAdmissibility:
             quote_fetcher=lambda s: (calls.append(s),
                                      _quote(s, 99.95, 100.05))[1],
             quantity_rules_resolver=_Resolver())
-        ex.submit_order(_signal("SOL/USD"), _decision(10.0))
+        ex.submit_order(_signal("SOL/USD"), _decision(10.0),
+            intent=entry_intent())
         assert len(calls) == 1
 
     def test_30_no_market_order_for_a_crypto_buy(self):
@@ -683,7 +693,8 @@ class TestBoundedRetryAdmissibility:
                                              MarketOrderRequest)
         t = _Trading()
         ex, t = _exec(t, quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        ex.submit_order(_signal("SOL/USD"), _decision(10.0))
+        ex.submit_order(_signal("SOL/USD"), _decision(10.0),
+            intent=entry_intent())
         for req in t.submitted:
             assert isinstance(req, LimitOrderRequest)
             assert not isinstance(req, MarketOrderRequest)
@@ -702,7 +713,8 @@ class TestSellDust:
                       ("canceled", "0.105", "0.1")])
         ex, t = _exec(t, position=_Position("1.0"),
                       quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        ex.submit_order(_signal("SOL/USD", side="sell"), _decision(0.105))
+        ex.submit_order(_signal("SOL/USD", side="sell"), _decision(0.105),
+            intent=entry_intent())
         assert len(t.submitted) == 2, "the dust SELL must be attempted"
         assert float(t.submitted[1].qty) == pytest.approx(0.005)
 
@@ -713,7 +725,8 @@ class TestSellDust:
         ex, t = _exec(t, position=_Position("1.0"),
                       quote_obj=_quote("SOL/USD", 99.95, 100.05))
         with caplog.at_level(logging.WARNING, logger="core.order_executor"):
-            ex.submit_order(_signal("SOL/USD", side="sell"), _decision(0.105))
+            ex.submit_order(_signal("SOL/USD", side="sell"), _decision(0.105),
+                intent=entry_intent())
         assert any("CRYPTO DUST" in r.message or "CRYPTO DUST" in r.getMessage()
                    for r in caplog.records), caplog.text
 
@@ -722,7 +735,8 @@ class TestSellDust:
                       ("canceled", "10", "4")])
         ex, t = _exec(t, position=_Position("5"),
                       quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0))
+        ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0),
+            intent=entry_intent())
         assert float(t.submitted[1].qty) == 5.0
 
     def test_34_no_automatic_liquidation_endpoint(self):
@@ -745,7 +759,8 @@ class TestSellDust:
             quote_fetcher=lambda s: (_ for _ in ()).throw(
                 RuntimeError("feed dead")),
             quantity_rules_resolver=_Resolver())
-        ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0))
+        ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0),
+            intent=entry_intent())
         assert len(t.submitted) == 2
 
     def test_35b_sell_survives_unresolvable_rules(self):
@@ -756,7 +771,8 @@ class TestSellDust:
             t = _Trading()
             ex, t = _exec(t, resolver=resolver, position=_Position("10"),
                           quote_obj=_quote("SOL/USD", 99.95, 100.05))
-            ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0))
+            ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0),
+                intent=entry_intent())
             assert len(t.submitted) == 2, f"SELL blocked by {resolver!r}"
 
 
@@ -869,6 +885,7 @@ class TestPositiveControls:
     def test_end_to_end_admissible_crypto_buy_reaches_the_broker(self):
         t = _Trading()
         ex, t = _exec(t, quote_obj=_quote("SOL/USD", 99.95, 100.05))
-        ex.submit_order(_signal("SOL/USD"), _decision(1.0))
+        ex.submit_order(_signal("SOL/USD"), _decision(1.0),
+            intent=entry_intent())
         assert len(t.submitted) >= 1
         assert float(t.submitted[0].qty) == 1.0

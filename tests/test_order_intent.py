@@ -768,10 +768,37 @@ class TestNotWired:
     PURE_UNWIRED_IMPORTERS = {"mutation_journal_record", "mutation_journal",
                               "mutation_journal_replay"}
 
+    #: The TWO modules F17-5 deliberately authorised to own and carry the
+    #: identity, and no others.
+    #:
+    #: `orchestrator` MINTS the ENTRY intent at the decision boundary --
+    #: after risk approval, inside the non-dry-run branch -- because that is
+    #: the earliest point one logical trading decision is unambiguously
+    #: known, and an identity minted below it cannot survive a caller
+    #: re-entry.
+    #:
+    #: `order_executor` CONSUMES it: `submit_order` adopts `intent.trade_id`
+    #: instead of minting one, and derives the two retry identities under
+    #: that same trade_id.
+    #:
+    #: THIS IS NOT A GENERAL PERMISSION. Carrying an identity is not the
+    #: same as SENDING one, and the assertions below keep the two apart: no
+    #: `client_order_id` reaches a broker request, and neither module
+    #: acquires the journal or the permit. Adding a module here is a
+    #: deliberate scope decision, not a fix for a failing test.
+    IDENTITY_OWNING_PRODUCTION = {"orchestrator", "order_executor"}
+
     def test_48_no_wired_production_module_reaches_order_intent(self):
         """
-        The identity must not reach any module that submits orders --
-        DIRECTLY OR TRANSITIVELY.
+        The identity must not reach any module beyond the ones that own it
+        -- DIRECTLY OR TRANSITIVELY.
+
+        NARROWED BY F17-5, NOT RETIRED. Until F17-5 this forbade EVERY
+        broker-facing module, which is what made it fire the moment stable
+        identity ownership landed -- exactly as a scope tripwire should.
+        What it guards is unchanged in kind: the identity must reach only
+        code that was deliberately given it. Two modules were, so two are
+        named, and every other broker-facing module is still forbidden.
 
         Checked on the IMPORT GRAPH rather than by substring, which closes
         the hole the earlier version had: a broker-facing module importing
@@ -779,17 +806,41 @@ class TestNotWired:
         while containing no occurrence of that name at all.
         """
         graph = _core_import_graph()
+        permitted = self.PURE_UNWIRED_IMPORTERS | self.IDENTITY_OWNING_PRODUCTION
 
         direct = {name for name, deps in graph.items()
                   if "order_intent" in deps}
-        assert direct <= self.PURE_UNWIRED_IMPORTERS, (
+        assert direct <= permitted, (
             "order_intent is imported by unexpected production code: %s"
-            % sorted(direct - self.PURE_UNWIRED_IMPORTERS))
+            % sorted(direct - permitted))
 
+        # Still forbidden for every broker-facing module that was NOT given
+        # the identity. `alpaca_client` is the one that matters most: it owns
+        # the wire, and an identity reaching it is one import away from being
+        # sent.
         for module in BROKER_FACING:
+            if module in self.IDENTITY_OWNING_PRODUCTION:
+                continue
             reach = _reachable(graph, module)
             assert "order_intent" not in reach, (
                 "%s reaches order_intent via %s" % (module, sorted(reach)))
+
+    def test_48c_owning_modules_carry_the_identity_but_never_send_it(self):
+        """
+        The other half of the narrowed guard: the two authorised modules may
+        HOLD an identity and must not ENCODE or SEND one.
+
+        This is what stops `test_48`'s new permission from becoming a licence
+        to start client_order_id injection. F17-5 lands stable ownership
+        only; encoding for submission is a separate, still-unstarted unit.
+        """
+        core = _repo_root() / "core"
+        for module in sorted(self.IDENTITY_OWNING_PRODUCTION):
+            src = (core / ("%s.py" % module)).read_text()
+            assert "client_order_id=" not in src, module
+            assert "encode_client_order_id" not in src, module
+            assert "SubmissionPermitRegistry" not in src, module
+            assert "mutation_journal" not in src, module
 
     def test_48b_broker_facing_modules_reach_no_journal_layer(self):
         """
@@ -804,9 +855,31 @@ class TestNotWired:
                     "%s reaches %s via %s" % (module, layer, sorted(reach)))
 
     def test_49_order_executor_still_sends_no_client_order_id(self):
+        """
+        NARROWED BY F17-5. The `"order_intent" not in src` half retired: the
+        executor now imports the identity by design. What it was really
+        guarding -- that no identity reaches the WIRE -- is asserted
+        directly, and more strictly than a substring ban ever did: the check
+        is on the broker request objects themselves.
+        """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
         assert "client_order_id=" not in src
-        assert "order_intent" not in src
+        assert "encode_client_order_id" not in src
+
+        tree = ast.parse(src)
+        requests = {"LimitOrderRequest", "MarketOrderRequest", "StopOrderRequest",
+                    "StopLimitOrderRequest", "TakeProfitRequest",
+                    "StopLossRequest", "ReplaceOrderRequest"}
+        built = 0
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in requests):
+                built += 1
+                for kw in node.keywords:
+                    assert kw.arg not in ("client_order_id", "trade_id"), (
+                        "%s at line %d carries %s"
+                        % (node.func.id, node.lineno, kw.arg))
+        assert built >= 8, "request census lost its subjects (%d)" % built
 
     def test_50_journal_writer_exists_reconciler_does_not(self):
         """

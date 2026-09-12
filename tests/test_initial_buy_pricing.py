@@ -119,6 +119,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
+from tests.conftest import entry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +325,7 @@ def run(*, side="buy", symbol="SPY", entry=100.0, bid=_UNSET, ask=_UNSET,
         qty=10.0, **kw):
     ex, trading, f = build(**kw)
     sig = signal(side=side, symbol=symbol, entry=entry, bid=bid, ask=ask)
-    result = ex.submit_order(sig, decision(qty))
+    result = ex.submit_order(sig, decision(qty), intent=entry_intent())
     return result, trading, f, sig
 
 
@@ -476,7 +477,7 @@ class TestFailClosed:
             regime_name = "low_vol"
             confidence = 0.8
 
-        result = ex.submit_order(NoAsk(), decision())
+        result = ex.submit_order(NoAsk(), decision(), intent=entry_intent())
         self._refused(result, t, "quote_evidence_missing")
 
     def test_13_ask_none_refuses(self):
@@ -675,7 +676,8 @@ class TestSellPreservation:
         the initial submission happened with the fetcher untouched.
         """
         ex, t, f = build(reads=[("filled", "10", "10")])
-        ex.submit_order(signal(side="sell", entry=450.0), decision())
+        ex.submit_order(signal(side="sell", entry=450.0), decision(),
+            intent=entry_intent())
         assert len(initials(t)) == 1
         assert f.count == 0
 
@@ -742,14 +744,14 @@ class TestBoundaries:
         assert len(calls) == 1
 
         ex, t, f = build(reads=[("filled", "10", "10")])
-        ex.submit_order(sig, dec)
+        ex.submit_order(sig, dec, intent=entry_intent())
         assert len(calls) == 1, "the executor re-fetched the B2 quote"
         assert f.count == 0
         assert initials(t)[0].limit_price == 100.05
 
     def test_35_executor_adds_no_initial_buy_quote_fetch(self):
         ex, t, f = build(reads=[("filled", "10", "10")])
-        ex.submit_order(signal(), decision())
+        ex.submit_order(signal(), decision(), intent=entry_intent())
         assert len(initials(t)) == 1
         assert f.count == 0, "the initial BUY fetched a quote"
 
@@ -903,7 +905,7 @@ class TestEndToEnd:
         assert sig.bid == 0.0 and sig.ask == 0.0
         # And that untouched signal fails closed at the executor.
         ex, t, _ = build()
-        result = ex.submit_order(sig, decision())
+        result = ex.submit_order(sig, decision(), intent=entry_intent())
         assert t.submitted == []
         assert "quote_evidence_missing" in result.message
 
@@ -924,7 +926,9 @@ class TestEndToEnd:
         ex, t, f = build(reads=[("filled", "1", "1")])
         ex.submit_order(sig, RiskDecision(
             approved=True, reason=RejectionReason.APPROVED,
-            adjusted_size=1.0, cb_status=CircuitBreakerStatus.CLEAR))
+            adjusted_size=1.0, cb_status=CircuitBreakerStatus.CLEAR),
+            intent=entry_intent(),
+        )
         assert initials(t)[0].limit_price == 103.534 == sig.ask
         assert f.count == 0
         assert isinstance(initials(t)[0], LimitOrderRequest)

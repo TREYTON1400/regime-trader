@@ -42,6 +42,8 @@ from core.order_executor import (
     OrderStatus,
 )
 from core.trading_calendar import NYSE_TZ
+from core.order_intent import IntentKind
+from tests.conftest import entry_intent, retry_intent
 
 
 UTC = timezone.utc
@@ -228,10 +230,14 @@ ENTRY_METHODS = ("submit_order", "submit_bracket_order", "submit_market_order",
 def _invoke_entry(ex, name, signal):
     """Call an entry boundary with *signal*'s provenance, BUY side."""
     from alpaca.trading.enums import OrderSide as AlpacaSide
-    if name in ("submit_order", "submit_bracket_order"):
-        return getattr(ex, name)(signal, _decision())
+    if name == "submit_order":
+        # F17-5: identity is the caller's, so this dispatcher supplies one.
+        return ex.submit_order(signal, _decision(), intent=entry_intent())
+    if name == "submit_bracket_order":
+        return ex.submit_bracket_order(signal, _decision())
     if name == "_submit_bounded_retry":
-        return ex._submit_bounded_retry(signal, _record(), 10.0, "t1")
+        return ex._submit_bounded_retry(signal, _record(), 10.0, "t1",
+            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
     if name == "submit_market_order":
         return ex.submit_market_order(
             signal.symbol, 10.0, OrderSide.BUY,
@@ -340,7 +346,7 @@ class TestProvenanceConstruction:
         client = _broker_client()
         ex = _executor(client)
         with pytest.raises(StaleMarketDataError):
-            ex.submit_order(bare, _decision())
+            ex.submit_order(bare, _decision(), intent=entry_intent())
         assert _mutations(client) == []
 
     @pytest.mark.parametrize("method", ENTRY_METHODS)
@@ -493,7 +499,9 @@ class TestUnknownProvenanceRefusesEntry:
         ex = _executor(client)
         with pytest.raises(StaleMarketDataError, match="naive"):
             ex.submit_order(_trade_signal(
-                market_data_asof=pd.Timestamp("2026-09-08 04:00")), _decision())
+                market_data_asof=pd.Timestamp("2026-09-08 04:00")), _decision(),
+                intent=entry_intent(),
+            )
         assert _mutations(client) == []
 
     def test_12_naive_regime_asof_refuses(self):
@@ -501,21 +509,24 @@ class TestUnknownProvenanceRefusesEntry:
         ex = _executor(client)
         with pytest.raises(StaleRegimeError, match="naive"):
             ex.submit_order(_trade_signal(
-                regime_asof=pd.Timestamp("2026-09-08 04:00")), _decision())
+                regime_asof=pd.Timestamp("2026-09-08 04:00")), _decision(),
+                intent=entry_intent(),
+            )
         assert _mutations(client) == []
 
     def test_13_nat_market_data_asof_refuses(self):
         client = _broker_client()
         ex = _executor(client)
         with pytest.raises(StaleMarketDataError, match="NaT"):
-            ex.submit_order(_trade_signal(market_data_asof=pd.NaT), _decision())
+            ex.submit_order(_trade_signal(market_data_asof=pd.NaT), _decision(), intent=entry_intent())
         assert _mutations(client) == []
 
     def test_14_nat_regime_asof_refuses(self):
         client = _broker_client()
         ex = _executor(client)
         with pytest.raises(StaleRegimeError, match="NaT"):
-            ex.submit_order(_trade_signal(regime_asof=pd.NaT), _decision())
+            ex.submit_order(_trade_signal(regime_asof=pd.NaT), _decision(),
+                intent=entry_intent())
         assert _mutations(client) == []
 
     def test_15_future_market_data_asof_refuses(self):
@@ -523,7 +534,7 @@ class TestUnknownProvenanceRefusesEntry:
         ex = _executor(client)
         future = pd.Timestamp("2026-09-11 00:00", tz="UTC")
         with pytest.raises(StaleMarketDataError):
-            ex.submit_order(_trade_signal(market_data_asof=future), _decision())
+            ex.submit_order(_trade_signal(market_data_asof=future), _decision(), intent=entry_intent())
         assert _mutations(client) == []
 
     def test_16_future_regime_asof_refuses(self):
@@ -531,7 +542,8 @@ class TestUnknownProvenanceRefusesEntry:
         ex = _executor(client)
         future = pd.Timestamp("2026-09-11 00:00", tz="UTC")
         with pytest.raises(StaleRegimeError):
-            ex.submit_order(_trade_signal(regime_asof=future), _decision())
+            ex.submit_order(_trade_signal(regime_asof=future), _decision(),
+                intent=entry_intent())
         assert _mutations(client) == []
 
 
@@ -560,7 +572,9 @@ class TestStaleProvenanceRefusesEntry:
         with pytest.raises(StaleMarketDataError):
             ex.submit_order(_trade_signal(symbol="BTC/USD",
                                           market_data_asof=STALE_CRYPTO,
-                                          regime_asof=FRESH_REGIME), _decision())
+                                          regime_asof=FRESH_REGIME), _decision(),
+                intent=entry_intent(),
+            )
         assert _mutations(client) == []
 
     def test_19b_fresh_crypto_market_data_accepted(self):
@@ -569,7 +583,9 @@ class TestStaleProvenanceRefusesEntry:
         ex = _executor(client)
         ex.submit_order(_trade_signal(symbol="BTC/USD",
                                       market_data_asof=FRESH_CRYPTO,
-                                      regime_asof=FRESH_REGIME), _decision())
+                                      regime_asof=FRESH_REGIME), _decision(),
+            intent=entry_intent(),
+        )
         assert client._trading.submit_order.called
 
     def test_20_stale_borrowed_equity_regime_refuses_crypto_entry(self):
@@ -578,7 +594,9 @@ class TestStaleProvenanceRefusesEntry:
         with pytest.raises(StaleRegimeError):
             ex.submit_order(_trade_signal(symbol="BTC/USD",
                                           market_data_asof=FRESH_CRYPTO,
-                                          regime_asof=STALE_REGIME), _decision())
+                                          regime_asof=STALE_REGIME), _decision(),
+                intent=entry_intent(),
+            )
         assert _mutations(client) == []
 
     def test_regime_is_always_judged_by_equity_semantics(self):
@@ -593,7 +611,9 @@ class TestStaleProvenanceRefusesEntry:
         with pytest.raises(StaleRegimeError):
             ex.submit_order(_trade_signal(symbol="BTC/USD",
                                           market_data_asof=FRESH_CRYPTO,
-                                          regime_asof=week_old), _decision())
+                                          regime_asof=week_old), _decision(),
+                intent=entry_intent(),
+            )
 
     def test_21_step_25_market_data_incident_refused_at_the_backstop(self):
         """bar 2024-02-26 judged in September 2026."""
@@ -601,7 +621,9 @@ class TestStaleProvenanceRefusesEntry:
         ex = _executor(client)
         with pytest.raises(StaleMarketDataError) as exc:
             ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
-                            _decision())
+                            _decision(),
+                intent=entry_intent(),
+            )
         assert "2024-02-26" in str(exc.value)
         assert _mutations(client) == []
 
@@ -610,7 +632,7 @@ class TestStaleProvenanceRefusesEntry:
         client = _broker_client()
         ex = _executor(client)
         with pytest.raises(StaleRegimeError) as exc:
-            ex.submit_order(_trade_signal(regime_asof=STALE_REGIME), _decision())
+            ex.submit_order(_trade_signal(regime_asof=STALE_REGIME), _decision(), intent=entry_intent())
         assert "2026-06-01" in str(exc.value)
         assert _mutations(client) == []
 
@@ -624,7 +646,9 @@ class TestExecutorRefusalObservability:
         ex = _executor(logger=log)
         try:
             ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
-                            _decision())
+                            _decision(),
+                intent=entry_intent(),
+            )
         except StaleMarketDataError:
             order.append("raise")
         assert order == ["critical", "raise"], order
@@ -635,7 +659,9 @@ class TestExecutorRefusalObservability:
         with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
             with pytest.raises(StaleMarketDataError):
                 ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
-                                _decision())
+                                _decision(),
+                    intent=entry_intent(),
+                )
         t = caplog.text
         assert "STALE PROVENANCE" in t
         assert "submit_order" in t and "SPY" in t
@@ -650,12 +676,14 @@ class TestExecutorRefusalObservability:
         ex = _executor(logger=log)
         with pytest.raises(StaleMarketDataError):
             ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
-                            _decision())
+                            _decision(),
+                intent=entry_intent(),
+            )
 
     def test_fresh_entry_emits_no_refusal_record(self):
         log = MagicMock(name="TradeLogger")
         ex = _executor(logger=log)
-        ex.submit_order(_trade_signal(), _decision())
+        ex.submit_order(_trade_signal(), _decision(), intent=entry_intent())
         assert not log.critical.called
 
 
@@ -675,14 +703,14 @@ class TestDelayedSignalAndRetry:
         much_later = datetime(2026, 9, 14, 20, 30, tzinfo=UTC)
         ex = _executor(client, now=much_later)
         with pytest.raises(StaleMarketDataError):
-            ex.submit_order(sig, _decision())
+            ex.submit_order(sig, _decision(), intent=entry_intent())
         assert _mutations(client) == []
 
     def test_23b_the_same_signal_is_accepted_at_its_own_time(self):
         """Positive control: the signal itself is not defective."""
         client = _broker_client()
         ex = _executor(client, now=NOW)
-        ex.submit_order(_trade_signal(market_data_asof=FRESH_EQUITY), _decision())
+        ex.submit_order(_trade_signal(market_data_asof=FRESH_EQUITY), _decision(), intent=entry_intent())
         assert client._trading.submit_order.called
 
     def test_24_retry_re_checks_freshness_at_retry_time(self):
@@ -698,7 +726,9 @@ class TestDelayedSignalAndRetry:
         with pytest.raises(StaleMarketDataError):
             ex._submit_bounded_retry(
                 _trade_signal(market_data_asof=FRESH_EQUITY),
-                _record(), 10.0, "t1")
+                _record(), 10.0, "t1",
+                intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY),
+            )
         assert _mutations(client) == []
 
     def test_25_aged_out_retry_causes_zero_broker_mutations(self):
@@ -706,7 +736,8 @@ class TestDelayedSignalAndRetry:
         client = _broker_client()
         ex = _executor(client, now=datetime(2026, 9, 20, 20, 30, tzinfo=UTC))
         try:
-            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1")
+            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1",
+                intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
         except (StaleMarketDataError, StaleRegimeError):
             pass
         assert client._trading.submit_order.call_count == 0
@@ -715,7 +746,8 @@ class TestDelayedSignalAndRetry:
         from alpaca.trading.enums import OrderSide as AlpacaSide
         client = _broker_client()
         ex = _executor(client, now=NOW)
-        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1")
+        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1",
+            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
         assert client._trading.submit_order.called
 
     def test_24b_retry_recheck_is_not_cached_from_the_first_submit(self):
@@ -756,7 +788,8 @@ class TestDelayedSignalAndRetry:
 
         first_calls = None
         try:
-            ex.submit_order(_trade_signal(), _decision())
+            ex.submit_order(_trade_signal(), _decision(),
+                intent=entry_intent())
         except (StaleMarketDataError, StaleRegimeError):
             pass
         finally:
@@ -790,11 +823,13 @@ class TestDelayedSignalAndRetry:
         ex = _executor(client, now=NOW)
         ex._now_fn = _now
 
-        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1")
+        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1",
+            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
         assert client._trading.submit_order.call_count == 1
 
         with pytest.raises(StaleMarketDataError):
-            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t2")
+            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t2",
+                intent=retry_intent("t2", IntentKind.BOUNDED_BUY_RETRY))
         assert client._trading.submit_order.call_count == 1, (
             "the second, aged-out retry reached the broker"
         )
@@ -948,7 +983,9 @@ class TestRiskReductionUnblocked:
         client = _broker_client()
         ex = _executor(client)
         ex.submit_order(_trade_signal(side="sell", market_data_asof=None,
-                                      regime_asof=None), _decision())
+                                      regime_asof=None), _decision(),
+            intent=entry_intent(),
+        )
         assert client._trading.submit_order.called
 
     def test_sell_side_market_order_is_not_gated(self):
@@ -1055,7 +1092,8 @@ class TestDryRunInteraction:
         client = _broker_client()
         ex = _executor(client, dry_run=True)
         with pytest.raises(DryRunMutationError):
-            ex.submit_order(_trade_signal(), _decision())
+            ex.submit_order(_trade_signal(), _decision(),
+                intent=entry_intent())
         assert _mutations(client) == []
 
     def test_44_stale_plus_dry_run_raises_dry_run_first(self):
@@ -1063,7 +1101,9 @@ class TestDryRunInteraction:
         ex = _executor(client, dry_run=True)
         with pytest.raises(DryRunMutationError):
             ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY,
-                                          regime_asof=STALE_REGIME), _decision())
+                                          regime_asof=STALE_REGIME), _decision(),
+                intent=entry_intent(),
+            )
         assert _mutations(client) == []
 
     def test_44b_dry_run_precedes_freshness_in_source(self):
@@ -1077,7 +1117,9 @@ class TestDryRunInteraction:
         ex = _executor(dry_run=True, logger=log)
         with pytest.raises(DryRunMutationError):
             ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
-                            _decision())
+                            _decision(),
+                intent=entry_intent(),
+            )
         msgs = [c.args[0] for c in log.critical.call_args_list if c.args]
         assert not any("STALE PROVENANCE" in m for m in msgs), msgs
 
@@ -1119,7 +1161,9 @@ class TestBypassIsStillBlocked:
         ex = _executor(client)
         try:
             ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
-                            _decision())
+                            _decision(),
+                intent=entry_intent(),
+            )
         except StaleMarketDataError:
             pass
         assert _mutations(client) == [], (
@@ -1129,7 +1173,7 @@ class TestBypassIsStillBlocked:
     def test_47_direct_fresh_entry_call_works(self):
         client = _broker_client()
         ex = _executor(client)
-        ex.submit_order(_trade_signal(), _decision())
+        ex.submit_order(_trade_signal(), _decision(), intent=entry_intent())
         assert client._trading.submit_order.called
 
     def test_48_orchestrator_gates_remain_the_primary_mechanism(self):

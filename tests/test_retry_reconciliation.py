@@ -53,6 +53,8 @@ from core.risk_manager import (
     RiskDecision,
     TradeSignal,
 )
+from core.order_intent import IntentKind
+from tests.conftest import entry_intent, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -311,14 +313,16 @@ def decision(qty=10.0):
 
 def run(trading, *, side="buy", qty=10.0, **kw):
     ex, client = executor(trading, **kw)
-    result = ex.submit_order(signal(side=side), decision(qty))
+    result = ex.submit_order(signal(side=side), decision(qty),
+        intent=entry_intent())
     return result, trading, client
 
 
 def run_ex(trading, *, side="buy", qty=10.0, **kw):
     """Like `run` but also returns the executor, for fetch-count assertions."""
     ex, client = executor(trading, **kw)
-    result = ex.submit_order(signal(side=side), decision(qty))
+    result = ex.submit_order(signal(side=side), decision(qty),
+        intent=entry_intent())
     return result, trading, client, ex
 
 
@@ -549,7 +553,8 @@ class TestRecordAccuracy:
         monkeypatch.setattr(ex, "_poll_for_fill", _poll)
         # The retry order reads back as fully filled for its own quantity.
         t.retry_status = "filled"
-        result = ex.submit_order(signal(), decision(10.0))
+        result = ex.submit_order(signal(), decision(10.0),
+            intent=entry_intent())
 
         assert float(retries(t)[0].qty) == 6.0
         assert result.order_record.filled_qty == 10.0, (
@@ -707,18 +712,22 @@ class TestRetrySubmission:
         refused rather than relying on call-site shape."""
         t = FakeTrading(reads=[("new", "10", "0"), ("canceled", "10", "0")])
         ex, _ = executor(t)
-        result = ex.submit_order(signal(), decision(10.0))
+        result = ex.submit_order(signal(), decision(10.0),
+            intent=entry_intent())
         rec = result.order_record
         assert rec.order_type == "limit_retry", (
             "a BUY retry is now a bounded limit order"
         )
         # A direct second bounded retry is refused by the cap...
-        again = ex._submit_bounded_retry(signal(), rec, 10.0, rec.trade_id)
+        again = ex._submit_bounded_retry(signal(), rec, 10.0, rec.trade_id,
+            intent=retry_intent(rec.trade_id, IntentKind.BOUNDED_BUY_RETRY))
         assert again.success is False
         assert "one retry per trade already used" in again.message
         # ...and the unpriced market path refuses a BUY outright.
         market = ex._submit_market_retry(signal(), rec, 10.0,
-                                         AlpacaSide.BUY, rec.trade_id)
+                                         AlpacaSide.BUY, rec.trade_id,
+            intent=retry_intent(rec.trade_id, IntentKind.MARKET_RETRY),
+        )
         assert market.success is False
         assert "SELL-only" in market.message
         assert len(t.submitted) == 2, "no third submission"
@@ -776,7 +785,7 @@ class TestDryRun:
         t = FakeTrading(reads=[("new", "10", "0")])
         ex, _ = executor(t, dry_run=True)
         with pytest.raises(DryRunMutationError):
-            ex.submit_order(signal(), decision())
+            ex.submit_order(signal(), decision(), intent=entry_intent())
         assert t.submitted == [] and t.cancels == [] and t.read_count == 0
 
 
@@ -848,7 +857,7 @@ class TestPreservation:
         stale = signal()
         stale.market_data_asof = pd.Timestamp("2020-01-02 21:00:00+00:00")
         with pytest.raises(StaleMarketDataError):
-            ex.submit_order(stale, decision())
+            ex.submit_order(stale, decision(), intent=entry_intent())
         assert t.submitted == []
 
     def test_27_compute_limit_price_arithmetic_unchanged(self):

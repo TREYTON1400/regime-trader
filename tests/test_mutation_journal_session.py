@@ -1084,9 +1084,18 @@ class TestNoWiring:
         assert not (core / "symbol_lock.py").exists()
 
     def test_59_order_executor_untouched(self):
+        """
+        NARROWED BY F17-5. `order_intent` now reaches the executor and the
+        orchestrator by design: the decision layer names a trade and the
+        executor adopts that name. Carrying an identity is not the same as
+        RECORDING or SENDING one, so what this guards is unchanged -- the
+        JOURNAL layer must still reach neither, and no client_order_id may
+        reach a broker request.
+        """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        for forbidden in ("mutation_journal", "order_intent",
-                          "client_order_id="):
+        for forbidden in ("mutation_journal", "client_order_id=",
+                          "encode_client_order_id", "open_journal_session",
+                          "JournalSession", "allow_create"):
             assert forbidden not in src, forbidden
 
 

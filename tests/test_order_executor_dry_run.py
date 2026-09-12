@@ -37,6 +37,8 @@ from core.order_executor import (
     OrderSide,
     OrderStatus,
 )
+from core.order_intent import IntentKind
+from tests.conftest import entry_intent, retry_intent
 
 
 BROKER_CONFIG = {
@@ -236,15 +238,21 @@ def _mutation_calls(client):
 def _invoke(executor, name):
     """Call *name* with arguments valid for its signature."""
     fn = getattr(executor, name)
-    if name in ("submit_order", "submit_bracket_order"):
+    if name == "submit_order":
+        # F17-5: identity is the caller's. Supplied here so the dry-run
+        # refusal is still what fails -- not a missing-argument TypeError.
+        return fn(_signal(), _decision(), intent=entry_intent())
+    if name == "submit_bracket_order":
         return fn(_signal(), _decision())
     if name == "_submit_market_retry":
         from alpaca.trading.enums import OrderSide as _AlpacaSide
-        return fn(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+        return fn(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1",
+                  intent=retry_intent("t1", IntentKind.MARKET_RETRY))
     if name == "_reconcile_for_retry":
         return fn("order-id-1", _record(), 10.0)
     if name == "_submit_bounded_retry":
-        return fn(_signal(), _record(), 10.0, "t1")
+        return fn(_signal(), _record(), 10.0, "t1",
+                  intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
     if name == "submit_market_order":
         return fn("SPY", 10.0, OrderSide.BUY)
     if name == "submit_limit_order":
@@ -316,7 +324,7 @@ class TestEveryBoundaryRefusesUnderDryRun:
         """A caller must be able to distinguish refusal from a real failure."""
         ex = _executor(dry_run=True)
         try:
-            ex.submit_order(_signal(), _decision())
+            ex.submit_order(_signal(), _decision(), intent=entry_intent())
         except DryRunMutationError:
             caught = "dry_run"
         except Exception:
@@ -431,7 +439,7 @@ class TestRetryPathCannotBypass:
         ex = _executor(dry_run=True, client=client)
         from alpaca.trading.enums import OrderSide as _AlpacaSide
         with pytest.raises(DryRunMutationError):
-            ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1")
+            ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1", intent=retry_intent("t1", IntentKind.MARKET_RETRY))
         assert not client._trading.submit_order.called
 
     def test_submit_order_with_retry_as_market_reaches_no_submission(self):
@@ -439,7 +447,7 @@ class TestRetryPathCannotBypass:
         ex = _executor(dry_run=True, client=client)
         assert ex._retry_as_market is True, "fixture must exercise the retry path"
         with pytest.raises(DryRunMutationError):
-            ex.submit_order(_signal(), _decision())
+            ex.submit_order(_signal(), _decision(), intent=entry_intent())
         assert client._trading.submit_order.call_count == 0, (
             "the retry path submitted an order under dry-run"
         )
@@ -459,7 +467,9 @@ class TestRetryPathCannotBypass:
         # R2-B3b made `_submit_market_retry` SELL-only, so the live-mode
         # probe uses SELL; the BUY equivalent is `_submit_bounded_retry`.
         ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.SELL,
-                                "t1")
+                                "t1",
+            intent=retry_intent("t1", IntentKind.MARKET_RETRY),
+        )
         assert client._trading.submit_order.called
 
 
@@ -488,7 +498,7 @@ class TestObservability:
         log.critical.side_effect = lambda *a, **kw: order.append("critical")
         ex = _executor(dry_run=True, logger=log)
         try:
-            ex.submit_order(_signal(), _decision())
+            ex.submit_order(_signal(), _decision(), intent=entry_intent())
         except DryRunMutationError:
             order.append("raise")
         assert order == ["critical", "raise"], order
@@ -498,7 +508,7 @@ class TestObservability:
         ex = _executor(dry_run=True, logger=None)
         with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
             with pytest.raises(DryRunMutationError):
-                ex.submit_order(_signal(), _decision())
+                ex.submit_order(_signal(), _decision(), intent=entry_intent())
         assert any(r.levelno == logging.CRITICAL for r in caplog.records)
 
     def test_message_states_dry_run_and_no_broker_call(self, caplog):
@@ -516,7 +526,7 @@ class TestObservability:
         ex = _executor(dry_run=True, logger=None)
         with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
             with pytest.raises(DryRunMutationError):
-                ex.submit_order(_signal(), _decision())
+                ex.submit_order(_signal(), _decision(), intent=entry_intent())
         text = caplog.text
         assert "PKTESTPAPERKEY000000" not in text
         assert "TESTSECRETNOTREAL000" not in text
@@ -527,7 +537,7 @@ class TestObservability:
         log.critical.side_effect = RuntimeError("logger exploded")
         ex = _executor(dry_run=True, logger=log)
         with pytest.raises(DryRunMutationError):
-            ex.submit_order(_signal(), _decision())
+            ex.submit_order(_signal(), _decision(), intent=entry_intent())
 
     def test_live_mode_emits_no_refusal_record(self):
         log = MagicMock(name="TradeLogger")
@@ -617,7 +627,7 @@ class TestLiveModeUnaffected:
     def test_live_submit_order_reaches_the_broker(self):
         client = _broker_client()
         ex = _executor(dry_run=False, client=client)
-        ex.submit_order(_signal(), _decision())
+        ex.submit_order(_signal(), _decision(), intent=entry_intent())
         assert client._trading.submit_order.called
 
     def test_live_circuit_breaker_close_all_positions_reaches_broker(self):
@@ -747,7 +757,8 @@ class TestForgottenCallerGuardIsStillBlocked:
         # Broker-mock assertion first and exception-agnostic, so a failure
         # reports the mutation that reached Alpaca rather than a missing raise.
         try:
-            orc.order_executor.submit_order(_signal(), _decision())
+            orc.order_executor.submit_order(_signal(), _decision(),
+                intent=entry_intent())
         except DryRunMutationError:
             pass
         assert _mutation_calls(client) == [], (
@@ -755,7 +766,8 @@ class TestForgottenCallerGuardIsStillBlocked:
             f"{_mutation_calls(client)}"
         )
         with pytest.raises(DryRunMutationError):
-            orc.order_executor.submit_order(_signal(), _decision())
+            orc.order_executor.submit_order(_signal(), _decision(),
+                intent=entry_intent())
 
     def test_unguarded_caller_is_refused_for_every_boundary(self):
         from core.orchestrator import Orchestrator
@@ -784,7 +796,7 @@ class TestForgottenCallerGuardIsStillBlocked:
 
         dry_run = True
         if not dry_run:                      # the shape of the real guard
-            ex.submit_order(_signal(), _decision())
+            ex.submit_order(_signal(), _decision(), intent=entry_intent())
 
         assert not log.critical.called, (
             "a correctly guarded caller produced a backstop refusal record"

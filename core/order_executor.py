@@ -33,6 +33,12 @@ from core.data_freshness import (
     assert_quote_usable,
     assert_regime_fresh,
 )
+from core.order_intent import (
+    IntentKind,
+    OrderIntent,
+    OrderIntentError,
+    new_intent,
+)
 from core.quantity_policy import (
     QuantityPolicyError,
     assess_quantity,
@@ -1188,7 +1194,8 @@ class OrderExecutor:
     # Public — signal-driven order submission
     # ------------------------------------------------------------------
 
-    def submit_order(self, signal, risk_decision) -> FillResult:
+    def submit_order(self, signal, risk_decision, *,
+                     intent: OrderIntent) -> FillResult:
         """
         Submit a limit order for *signal* after risk approval.
 
@@ -1230,7 +1237,43 @@ class OrderExecutor:
                 f"risk_decision not approved ({risk_decision.reason.value})"
             )
 
-        trade_id = self._generate_trade_id()
+        # IDENTITY IS THE CALLER'S (audit F17-5). The trade is NAMED by the
+        # decision layer, above this boundary, and this method ADOPTS that
+        # name rather than minting one. The difference is the whole point:
+        # a `trade_id` minted here is born on ENTRY to the executor, so a
+        # caller that re-entered -- today by exception-and-retry, tomorrow
+        # by any wrapper someone adds -- would submit a second order under
+        # a second, unrelated identity, and nothing could afterwards tell
+        # the two apart. An identity minted ABOVE re-entry survives it.
+        #
+        # NO FALLBACK, DELIBERATELY. `intent` is keyword-only and required,
+        # so omitting it is a TypeError at the call site. A default of None
+        # handled here by minting one would be indistinguishable from the
+        # defect this unit removes -- it would restore executor-owned
+        # identity under a name that merely looks safer.
+        #
+        # VALIDATED, NOT TRUSTED. `OrderIntent` is a NamedTuple, so a
+        # caller can build one directly with any values; and `kind` is
+        # checked because this is the ENTRY path specifically -- a CLOSE or
+        # a retry identity arriving here would mean the caller confused two
+        # different broker orders. Symbol, side and quantity are NOT
+        # cross-checked: they are deliberately not part of identity (see
+        # core/order_intent.py), and validating them here would re-create
+        # the coupling that module exists to avoid.
+        if not isinstance(intent, OrderIntent):
+            raise OrderIntentError(
+                f"submit_order requires an OrderIntent, got {intent!r} of "
+                f"type {type(intent).__name__}. The caller owns the trade "
+                f"identity; the executor does not mint one."
+            )
+        if intent.kind is not IntentKind.ENTRY:
+            raise OrderIntentError(
+                f"submit_order requires an ENTRY intent, got "
+                f"{intent.kind!r}. Retry and close identities name "
+                f"different broker orders and must not enter here."
+            )
+
+        trade_id = intent.trade_id
         shares = self._resolve_shares(signal, risk_decision)
 
         alpaca_side = (
@@ -1437,11 +1480,29 @@ class OrderExecutor:
             # it through R2-B1 and R2-B2, and prices a LimitOrderRequest at
             # the validated ask. SELL keeps the unpriced market retry because
             # it reduces exposure and failing to exit is worse than slippage.
+            #
+            # RETRY IDENTITY IS DERIVED, NEVER MINTED (audit F17-5). Both
+            # retries are GENUINELY NEW broker orders -- a bounded retry
+            # re-prices from a freshly fetched and revalidated quote -- so
+            # each needs its own name. But they belong to the SAME trade,
+            # so the name is derived from the caller's `trade_id` with a
+            # different kind, never from a fresh uuid. That is exactly the
+            # case core/order_intent.py cites as proving `trade_id` alone
+            # cannot name a broker order.
+            #
+            # Ordinal is 1 on both paths because a retry is never retried
+            # (the one-retry cap below), so no allocator is needed here.
             if alpaca_side == alpaca_OrderSide.BUY:
                 return self._submit_bounded_retry(
-                    signal, record, retry_qty, trade_id)
+                    signal, record, retry_qty, trade_id,
+                    intent=new_intent(
+                        intent.trade_id, IntentKind.BOUNDED_BUY_RETRY, 1),
+                )
             return self._submit_market_retry(
-                signal, record, retry_qty, alpaca_side, trade_id)
+                signal, record, retry_qty, alpaca_side, trade_id,
+                intent=new_intent(
+                    intent.trade_id, IntentKind.MARKET_RETRY, 1),
+            )
 
         if plan.filled_qty > 0.0:
             logger.warning(
@@ -2062,9 +2123,71 @@ class OrderExecutor:
         return round(current_price * (1.0 - self._offset_pct), 2)
 
     @staticmethod
-    def _generate_trade_id() -> str:
-        """Generate a unique trade identifier."""
+    def _require_retry_intent(intent, expected_kind, parent_trade_id, where):
+        """
+        Require *intent* to be a retry identity DERIVED from its parent.
+
+        Three things are checked and nothing else. The intent must be an
+        `OrderIntent`; its `kind` must be the one this retry path owns, so a
+        bounded-retry identity can never be submitted down the market path
+        or the reverse; and its `trade_id` must equal the parent order's, so
+        the retry provably belongs to the trade it is retrying.
+
+        ORDINAL IS NOT CHECKED HERE. A retry is never retried (the one-retry
+        cap), so the ordinal is 1 on every reachable path today; asserting
+        it would pin a value this method does not own. `new_intent` has
+        already refused a zero, a negative, a bool and an oversized ordinal
+        before any intent reaches this point.
+
+        Raises:
+            OrderIntentError: the intent is missing, malformed, the wrong
+                kind, or names a different trade.
+        """
+        if not isinstance(intent, OrderIntent):
+            raise OrderIntentError(
+                f"{where} requires an OrderIntent, got {intent!r} of type "
+                f"{type(intent).__name__}. Retry identity is derived by the "
+                f"caller, never minted here."
+            )
+        if intent.kind is not expected_kind:
+            raise OrderIntentError(
+                f"{where} requires a {expected_kind!r} intent, got "
+                f"{intent.kind!r}. The two retry paths name different "
+                f"broker orders and must not borrow each other's identity."
+            )
+        if intent.trade_id != parent_trade_id:
+            raise OrderIntentError(
+                f"{where} received intent for trade {intent.trade_id!r} "
+                f"while retrying trade {parent_trade_id!r}. A retry must "
+                f"carry its parent's trade_id -- an unrelated one would "
+                f"sever the retry from the order it is retrying."
+            )
+
+    @staticmethod
+    def generate_trade_id() -> str:
+        """
+        Mint a new canonical trade identifier.
+
+        PUBLIC BECAUSE THE DECISION LAYER OWNS IDENTITY (audit F17-5). The
+        orchestrator names a trade at the moment the decision is taken and
+        hands that name down; it must therefore be able to mint one without
+        reaching for a private member and without growing a second
+        `uuid.uuid4()` call of its own. ONE minting implementation exists in
+        this repository, and this is it -- a second generator would make
+        "same trade" depend on which code path asked.
+
+        The canonical `uuid4` text this returns is exactly the spelling
+        `core.order_intent._validate_trade_id` accepts: it PARSES and then
+        requires the canonical form, refusing braced, urn-prefixed,
+        uppercase and unhyphenated variants rather than normalising them.
+        """
         return str(uuid.uuid4())
+
+    #: Back-compat alias for the private spelling this method had before
+    #: F17-5. Bound to the SAME staticmethod object, so the two names cannot
+    #: drift into two generators; a test that needs to prove the executor
+    #: never mints must patch BOTH names, which is the point.
+    _generate_trade_id = generate_trade_id
 
     def _resolve_shares(self, signal, risk_decision) -> float:
         """
@@ -2141,6 +2264,8 @@ class OrderExecutor:
         original_record: OrderRecord,
         shares: float,
         trade_id: str,
+        *,
+        intent: OrderIntent,
     ) -> FillResult:
         """
         Retry a timed-out BUY as a PRICE-BOUNDED limit order. BUY ONLY.
@@ -2154,15 +2279,16 @@ class OrderExecutor:
         PINNED ORDER, and the order is a safety property:
 
             1. dry-run refusal
-            2. one-retry cap
-            3. R2-A3 provenance, re-evaluated AT RETRY TIME
-            4. evidence source present?
-            5. fetch exactly ONE quote
-            6. R2-B1 structural + freshness validation
-            7. R2-B2 spread assessment, via RiskManager
-            8. derive the limit from that SAME verdict
-            9. submit ONE LimitOrderRequest
-           10. poll, then stop -- the retry is never retried
+            2. caller-derived identity precondition (F17-5)
+            3. one-retry cap
+            4. R2-A3 provenance, re-evaluated AT RETRY TIME
+            5. evidence source present?
+            6. fetch exactly ONE quote
+            7. R2-B1 structural + freshness validation
+            8. R2-B2 spread assessment, via RiskManager
+            9. derive the limit from that SAME verdict
+           10. submit ONE LimitOrderRequest
+           11. poll, then stop -- the retry is never retried
 
         A3 runs BEFORE the fetch because a decision that has aged out must
         not authorise new exposure regardless of how good the current quote
@@ -2197,6 +2323,16 @@ class OrderExecutor:
         rounded ask.
         """
         self._refuse_if_dry_run("_submit_bounded_retry", signal.symbol)
+
+        # IDENTITY IS DERIVED FROM THE PARENT, NOT MINTED HERE (F17-5).
+        # This retry is a new broker order under an EXISTING trade, so its
+        # identity must share that trade's name and differ only in kind. A
+        # fresh, unrelated `trade_id` appearing here would sever the retry
+        # from the order it is retrying -- which is precisely the confusion
+        # F17 exists to remove.
+        self._require_retry_intent(
+            intent, IntentKind.BOUNDED_BUY_RETRY, trade_id,
+            "_submit_bounded_retry")
 
         # ONE-RETRY CAP (R2-B3a), same guard as the market path.
         if original_record.order_type in ("market", "limit_retry"):
@@ -2407,6 +2543,8 @@ class OrderExecutor:
         shares: float,
         alpaca_side: alpaca_OrderSide,
         trade_id: str,
+        *,
+        intent: OrderIntent,
     ) -> FillResult:
         """
         Retry a failed order as an UNPRICED market order. SELL ONLY.
@@ -2429,6 +2567,11 @@ class OrderExecutor:
         code that looked active.
         """
         self._refuse_if_dry_run("_submit_market_retry", signal.symbol)
+
+        # IDENTITY IS DERIVED FROM THE PARENT (F17-5) -- see the bounded
+        # path for why a fresh trade_id here would be wrong.
+        self._require_retry_intent(
+            intent, IntentKind.MARKET_RETRY, trade_id, "_submit_market_retry")
 
         if alpaca_side != alpaca_OrderSide.SELL:
             self._log_execution_incident(

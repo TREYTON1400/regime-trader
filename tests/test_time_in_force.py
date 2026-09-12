@@ -58,6 +58,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
+from tests.conftest import entry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -275,21 +276,24 @@ class TestSubmitOrder:
     @pytest.mark.parametrize("pair", CRYPTO)
     def test_submit_order_uses_gtc_for_crypto(self, pair):
         ex, t = _exec(quote_obj=_quote(pair, 99.95, 100.05))
-        ex.submit_order(_signal(pair), _decision(MEASURED[pair] * 100))
+        ex.submit_order(_signal(pair), _decision(MEASURED[pair] * 100),
+            intent=entry_intent())
         assert len(t.submitted) == 1, "expected exactly one submission"
         assert t.submitted[0].time_in_force is TimeInForce.GTC
 
     @pytest.mark.parametrize("symbol", EQUITY)
     def test_submit_order_uses_day_for_equity(self, symbol):
         ex, t = _exec(quote_obj=_quote(symbol, 99.95, 100.05))
-        ex.submit_order(_signal(symbol), _decision(10.0))
+        ex.submit_order(_signal(symbol), _decision(10.0),
+            intent=entry_intent())
         assert len(t.submitted) == 1, "expected exactly one submission"
         assert t.submitted[0].time_in_force is TimeInForce.DAY
 
     def test_sell_side_also_branches(self):
         """SELL bypasses the B2 quote gate but still needs a legal TIF."""
         ex, t = _exec(quote_obj=_quote("BTC/USD", 99.95, 100.05))
-        ex.submit_order(_signal("BTC/USD", side="sell"), _decision(1.0))
+        ex.submit_order(_signal("BTC/USD", side="sell"), _decision(1.0),
+            intent=entry_intent())
         assert len(t.submitted) == 1
         assert t.submitted[0].time_in_force is TimeInForce.GTC
 
@@ -297,7 +301,8 @@ class TestSubmitOrder:
         """The TIF must be derived from the symbol actually submitted."""
         for pair in CRYPTO:
             ex, t = _exec(quote_obj=_quote(pair, 99.95, 100.05))
-            ex.submit_order(_signal(pair), _decision(MEASURED[pair] * 100))
+            ex.submit_order(_signal(pair), _decision(MEASURED[pair] * 100),
+                intent=entry_intent())
             req = t.submitted[0]
             assert req.symbol == pair
             assert req.time_in_force is OrderExecutor._time_in_force_for(

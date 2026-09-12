@@ -679,10 +679,30 @@ class TestF17RemainsOpen:
                        "def reconcile", "requests."):
             assert absent not in replay, absent
 
+        # NARROWED BY F17-5. `order_intent` now reaches the executor by
+        # design: the caller supplies the identity and `submit_order` adopts
+        # it. That is OWNERSHIP, not machinery -- nothing is encoded,
+        # journalled, permitted or sent -- so the assertions below state the
+        # boundary that actually still holds, rather than a substring ban
+        # the authorised work has outgrown.
         executor = (core / "order_executor.py").read_text()
         assert "client_order_id=" not in executor
+        assert "encode_client_order_id" not in executor
         assert "mutation_journal" not in executor
-        assert "order_intent" not in executor
+        assert "submission_permit" not in executor
+        assert "SubmissionPermitRegistry" not in executor
+        for absent in ("append_prepared", "append_transition",
+                       "open_journal_session", "resume_journal",
+                       "consume_before_send", "allow_create"):
+            assert absent not in executor, absent
+
+        # The decision layer holds an identity too, and is held to the same
+        # line: it may NAME a trade, never send or record that name.
+        orchestrator = (core / "orchestrator.py").read_text()
+        assert "client_order_id" not in orchestrator
+        assert "encode_client_order_id" not in orchestrator
+        assert "mutation_journal" not in orchestrator
+        assert "submission_permit" not in orchestrator
 
         writer = (core / "mutation_journal.py").read_text()
         for absent in ("submit_order", "get_order_by_client_id",
