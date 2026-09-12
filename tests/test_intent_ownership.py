@@ -46,6 +46,7 @@ import pytest
 from core.market_data import Quote
 from core.order_executor import OrderExecutor, OrderRecord, OrderStatus
 from core.order_intent import (
+    MAX_ORDINAL,
     IntentKind,
     OrderIntent,
     OrderIntentError,
@@ -271,6 +272,72 @@ class TestPrimaryEntryIdentity:
                         shapes.add(re.sub(r"\s+", " ", ast.unparse(n)))
         assert len(shapes) == 1, "equity and crypto diverged: %s" % shapes
 
+    def test_03b_each_site_passes_the_exact_variable_it_just_minted(self):
+        """
+        THE VALUE, NOT JUST THE KEYWORD -- closing a demonstrated gap.
+
+        `test_01` proves an `intent=` keyword is present and `test_02` counts
+        the mints, but neither reads the value. An independent review showed
+        that `intent=None` and `intent=<unrelated variable>` at the equity
+        site both passed the entire suite: the executor refuses them, so the
+        regression fails CLOSED (no order submitted), but nothing caught it.
+        Crypto was covered behaviourally; equity was not. This pins both, so
+        the two paths are guarded identically rather than one structurally
+        and one by luck of having a cheaper harness.
+
+        WHAT IT REQUIRES, precisely: in each decision function there is an
+        assignment `<name> = new_intent(...)`, and the `submit_order` call
+        passes `intent=<name>` as a bare `ast.Name` whose `id` is that same
+        target. An `ast.Constant` (None), a different name, or an inline
+        `new_intent(...)` call all fail -- the last one deliberately, because
+        a caller that re-mints at the call site no longer owns a variable it
+        can also journal, permit or reconcile against later.
+
+        Structure, not line numbers: the assertion walks the AST of each
+        function by name and would survive any amount of code motion.
+        """
+        tree = ast.parse(_source("core/orchestrator.py"))
+        checked = []
+        for fn in ast.walk(tree):
+            if not (isinstance(fn, ast.FunctionDef)
+                    and fn.name in ("_on_bar", "_on_crypto_bar")):
+                continue
+
+            minted = set()
+            for node in ast.walk(fn):
+                if (isinstance(node, ast.Assign)
+                        and isinstance(node.value, ast.Call)
+                        and isinstance(node.value.func, ast.Name)
+                        and node.value.func.id == "new_intent"):
+                    for target in node.targets:
+                        assert isinstance(target, ast.Name), (
+                            "%s: new_intent must bind a plain local name, got %s"
+                            % (fn.name, ast.unparse(target)))
+                        minted.add(target.id)
+            assert minted, "%s mints no intent into a local variable" % fn.name
+
+            calls = [n for n in ast.walk(fn)
+                     if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Attribute)
+                     and n.func.attr == "submit_order"]
+            assert calls, "%s makes no submit_order call" % fn.name
+            for call in calls:
+                kw = [k for k in call.keywords if k.arg == "intent"]
+                assert len(kw) == 1, (
+                    "%s: submit_order must pass exactly one intent= keyword"
+                    % fn.name)
+                value = kw[0].value
+                assert isinstance(value, ast.Name), (
+                    "%s: intent= must be the minted local variable, got %s"
+                    % (fn.name, ast.unparse(value)))
+                assert value.id in minted, (
+                    "%s: intent=%s is not a name bound by new_intent (bound: %s)"
+                    % (fn.name, value.id, sorted(minted)))
+                checked.append((fn.name, value.id))
+
+        assert len(checked) == 2, (
+            "expected exactly the equity and crypto sites, got %s" % checked)
+
     def test_04_the_mint_sits_inside_the_non_dry_run_branch(self):
         """
         A dry-run decision must mint NOTHING -- see TestDryRun for why.
@@ -437,6 +504,47 @@ class TestRequiredIntent:
         assert param.kind is inspect.Parameter.KEYWORD_ONLY
         assert param.default is inspect.Parameter.empty
 
+    def test_15b_entry_ordinal_1_is_accepted(self):
+        """Positive control for the ordinal guard: the real shape works."""
+        ex, trading = _exec()
+        intent = new_intent(OrderExecutor.generate_trade_id(),
+                            IntentKind.ENTRY, 1)
+        result = ex.submit_order(_signal(), _decision(), intent=intent)
+        assert result.trade_id == intent.trade_id
+        assert len(trading.submitted) == 1
+
+    @pytest.mark.parametrize("ordinal", [2, 3, MAX_ORDINAL])
+    def test_15c_a_second_entry_ordinal_is_refused(self, ordinal):
+        """
+        ONE ENTRY PER TRADE, enforced where it is consumed.
+
+        These ordinals are SCHEMA-VALID -- `new_intent` accepts every one of
+        them -- so they exercise the executor's own rule rather than the
+        identity module's bounds. Ordinal 0 is deliberately not used here:
+        `new_intent` already refuses it, so it would pass this test with the
+        executor guard deleted.
+
+        The broker-submission count is asserted because an implementation
+        that raised AFTER submitting would satisfy `pytest.raises` while
+        doing exactly the damage the guard prevents.
+        """
+        ex, trading = _exec()
+        bad = new_intent(OrderExecutor.generate_trade_id(),
+                         IntentKind.ENTRY, ordinal)
+        with pytest.raises(OrderIntentError):
+            ex.submit_order(_signal(), _decision(), intent=bad)
+        assert trading.submitted == []
+
+    def test_15d_the_ordinal_guard_is_not_a_schema_rule(self):
+        """
+        `new_intent` must still ACCEPT a higher ordinal: other kinds need
+        them -- REBALANCE_LEG distinguishes legs by ordinal -- so a global
+        rule would forbid a shape the identity module exists to express.
+        """
+        tid = OrderExecutor.generate_trade_id()
+        assert new_intent(tid, IntentKind.ENTRY, 2).ordinal == 2
+        assert new_intent(tid, IntentKind.REBALANCE_LEG, 7).ordinal == 7
+
 
 # ===========================================================================
 # 16-18  DECISION COUNTING
@@ -566,6 +674,44 @@ class TestRetryIdentity:
         assert len(ids) == 3, ids
         # Same trade, different orders: the trade half is shared.
         assert all(uuid.UUID(tid).hex in i for i in ids)
+
+    def test_24b_retry_ordinal_1_is_accepted_on_both_paths(self):
+        """Positive control: the derived shape production uses still works."""
+        from alpaca.trading.enums import OrderSide as AlpacaSide
+        ex, trading = self._timed_out()
+        ex._submit_bounded_retry(
+            _signal(), _record(), 10.0, "t1",
+            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
+        ex2, trading2 = self._timed_out()
+        ex2._submit_market_retry(
+            _signal(side="sell"), _record(), 10.0, AlpacaSide.SELL, "t1",
+            intent=retry_intent("t1", IntentKind.MARKET_RETRY))
+        assert len(trading.submitted) == 1
+        assert len(trading2.submitted) == 1
+
+    @pytest.mark.parametrize("ordinal", [2, 3, MAX_ORDINAL])
+    def test_24c_bounded_retry_refuses_a_higher_ordinal(self, ordinal):
+        """
+        NOT COVERED BY THE ONE-RETRY CAP. That cap decides from
+        `original_record.order_type` and never reads the ordinal, so a
+        hand-built `(parent, bq, 2)` passes every other precondition.
+        """
+        ex, trading = self._timed_out()
+        bad = OrderIntent("t1", IntentKind.BOUNDED_BUY_RETRY, ordinal)
+        with pytest.raises(OrderIntentError):
+            ex._submit_bounded_retry(_signal(), _record(), 10.0, "t1",
+                                     intent=bad)
+        assert trading.submitted == []
+
+    @pytest.mark.parametrize("ordinal", [2, 3, MAX_ORDINAL])
+    def test_24d_market_retry_refuses_a_higher_ordinal(self, ordinal):
+        from alpaca.trading.enums import OrderSide as AlpacaSide
+        ex, trading = self._timed_out()
+        bad = OrderIntent("t1", IntentKind.MARKET_RETRY, ordinal)
+        with pytest.raises(OrderIntentError):
+            ex._submit_market_retry(_signal(side="sell"), _record(), 10.0,
+                                    AlpacaSide.SELL, "t1", intent=bad)
+        assert trading.submitted == []
 
 
 # ===========================================================================

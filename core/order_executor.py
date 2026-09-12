@@ -1272,6 +1272,36 @@ class OrderExecutor:
                 f"{intent.kind!r}. Retry and close identities name "
                 f"different broker orders and must not enter here."
             )
+        # ONE ENTRY PER TRADE (audit F17-5). `new_intent` bounds the ordinal
+        # to 1..MAX_ORDINAL, which is a SCHEMA rule; that a trade has exactly
+        # one ENTRY is a SUBMISSION rule, and only this boundary owns it.
+        #
+        # WHY IT IS WORTH A CHECK WHILE THE ORDINAL IS STILL INVISIBLE. The
+        # ordinal reaches no broker request today, so `ENTRY/2` currently
+        # submits an order indistinguishable from `ENTRY/1`. The moment the
+        # identity is encoded onto a request, that stops being true: the two
+        # would encode to DIFFERENT venue identities and become two
+        # independently reconcilable orders under one trade the risk layer
+        # approved ONCE. Nothing downstream would refuse the second -- both
+        # are well-formed, both correlate, neither looks wrong. The guard is
+        # cheap now and unavailable to add quietly later.
+        #
+        # The identifier of the encoder is deliberately not spelled here:
+        # `tests/test_order_intent.py` and three journal test modules pin
+        # its ABSENCE from this file by substring, and prose naming it would
+        # fire those scope tripwires for no behavioural reason.
+        #
+        # DELIBERATELY NOT IN `new_intent`. Other kinds legitimately carry
+        # higher ordinals -- REBALANCE_LEG distinguishes legs by ordinal --
+        # so a global rule would forbid a shape the identity module exists
+        # to express.
+        if intent.ordinal != 1:
+            raise OrderIntentError(
+                f"submit_order requires ENTRY ordinal 1, got "
+                f"{intent.ordinal!r}. One logical decision opens one entry; "
+                f"a second ENTRY under the same trade would be a broker "
+                f"order the risk decision never authorised."
+            )
 
         trade_id = intent.trade_id
         shares = self._resolve_shares(signal, risk_decision)
@@ -2127,21 +2157,24 @@ class OrderExecutor:
         """
         Require *intent* to be a retry identity DERIVED from its parent.
 
-        Three things are checked and nothing else. The intent must be an
+        Four things are checked and nothing else. The intent must be an
         `OrderIntent`; its `kind` must be the one this retry path owns, so a
         bounded-retry identity can never be submitted down the market path
-        or the reverse; and its `trade_id` must equal the parent order's, so
-        the retry provably belongs to the trade it is retrying.
+        or the reverse; its `trade_id` must equal the parent order's, so the
+        retry provably belongs to the trade it is retrying; and its
+        `ordinal` must be 1, because a retry is never retried.
 
-        ORDINAL IS NOT CHECKED HERE. A retry is never retried (the one-retry
-        cap), so the ordinal is 1 on every reachable path today; asserting
-        it would pin a value this method does not own. `new_intent` has
-        already refused a zero, a negative, a bool and an oversized ordinal
-        before any intent reaches this point.
+        THE ORDINAL CHECK IS NOT REDUNDANT WITH THE ONE-RETRY CAP. That cap
+        refuses a second retry from `original_record.order_type` and never
+        reads the ordinal, so `(parent, bq, 2)` would pass every other check
+        here. `new_intent` only bounds the ordinal to 1..MAX_ORDINAL, which
+        is a schema rule; that this trade has at most one retry per kind is
+        a submission rule, and this is the boundary that owns it.
 
         Raises:
             OrderIntentError: the intent is missing, malformed, the wrong
-                kind, or names a different trade.
+                kind, names a different trade, or carries an ordinal other
+                than 1.
         """
         if not isinstance(intent, OrderIntent):
             raise OrderIntentError(
@@ -2161,6 +2194,22 @@ class OrderExecutor:
                 f"while retrying trade {parent_trade_id!r}. A retry must "
                 f"carry its parent's trade_id -- an unrelated one would "
                 f"sever the retry from the order it is retrying."
+            )
+        # ORDINAL 1, BECAUSE A RETRY IS NEVER RETRIED (audit F17-5). The
+        # one-retry cap already refuses a second retry, but it decides that
+        # from `original_record.order_type` and never consults the ordinal,
+        # so it does not cover this: a hand-built `(parent, bq, 2)` would
+        # pass every other check here. Once the identity is on the wire that
+        # is a second, separately reconcilable broker order under one trade.
+        #
+        # This pins the value the two derivation sites already hardcode, so
+        # the contract is enforced where it is CONSUMED rather than only
+        # where it happens to be produced.
+        if intent.ordinal != 1:
+            raise OrderIntentError(
+                f"{where} requires retry ordinal 1, got {intent.ordinal!r}. "
+                f"A retry is never retried, so there is no second retry "
+                f"under this trade for a higher ordinal to name."
             )
 
     @staticmethod
