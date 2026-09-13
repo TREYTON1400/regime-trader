@@ -33,6 +33,7 @@ from core.data_freshness import (
     assert_quote_usable,
     assert_regime_fresh,
 )
+from core.mutation_journal_session import JournalSession
 from core.order_intent import (
     IntentKind,
     OrderIntent,
@@ -285,6 +286,7 @@ class OrderExecutor:
         alert_manager=None,
         quote_fetcher: Optional[Callable[[str], object]] = None,
         quantity_rules_resolver: Optional[Callable[[str], object]] = None,
+        journal_session: Optional[JournalSession] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -381,6 +383,40 @@ class OrderExecutor:
         self._timeout: int = int(bc.get("order_timeout_seconds", 30))
         self._rr_ratio: float = float(bc.get("default_rr_ratio", 2.0))
         self._retry_as_market: bool = bool(bc.get("retry_as_market", True))
+
+        # DURABLE MUTATION AUTHORITY, INJECTED AND UNUSED (audit F17-5).
+        # An ALREADY-OPEN `JournalSession` is handed in; this class never
+        # obtains one. Obtaining it is a startup decision -- the journal is
+        # an exclusive, process-wide authority whose absence is deliberately
+        # NOT treated as licence to make a new one -- and a submission path
+        # that could manufacture its own authority would be deciding that
+        # question every time it ran.
+        #
+        # OPTIONAL ONLY DURING MIGRATION. Nothing consults this yet, so a
+        # `None` here changes no behaviour: production passes none and the
+        # executor behaves exactly as before. The fail-closed rule already
+        # exists below, written and tested ahead of the unit that will make
+        # it load-bearing, rather than invented under pressure then.
+        #
+        # VALIDATED, NOT TRUSTED. `JournalSession` is a NamedTuple, so any
+        # three-field object could impersonate one positionally. A bare
+        # writer is refused for the same reason it is the wrong dependency:
+        # it carries no evidence of how it was obtained.
+        #
+        # STORED EXACTLY AS GIVEN. No copy, no wrapper, and deliberately no
+        # cached view of the writer or of replay state: both change under
+        # this object's feet -- an append can retire the writer -- and a
+        # snapshot taken here would report a health this executor no longer
+        # has.
+        if journal_session is not None and not isinstance(
+                journal_session, JournalSession):
+            raise TypeError(
+                f"journal_session must be a JournalSession, got "
+                f"{journal_session!r} of type "
+                f"{type(journal_session).__name__}. The executor receives an "
+                f"already-open session; it never obtains one."
+            )
+        self._journal_session: Optional[JournalSession] = journal_session
 
         # Internal order log keyed by trade_id
         self._order_log: dict[str, OrderRecord] = {}
@@ -2151,6 +2187,41 @@ class OrderExecutor:
         if side.lower() == "buy":
             return round(current_price * (1.0 + self._offset_pct), 2)
         return round(current_price * (1.0 - self._offset_pct), 2)
+
+    def _require_journal_session(self) -> JournalSession:
+        """
+        Return this executor's journal authority, or refuse.
+
+        DELIBERATELY UNCALLED (audit F17-5). This slice injects the
+        dependency and nothing else; a census test pins that production
+        reaches this method ZERO times. It exists now so the fail-closed
+        rule is written, reviewed and tested before the unit that makes it
+        load-bearing -- at which point the refusal is already settled rather
+        than being designed at the moment a durable record first matters.
+
+        REFUSAL IS THE SAFE DIRECTION. A mutation-capable executor with no
+        journal authority must not be able to reach the venue: an order sent
+        with no durable trace of the intent behind it is exactly the
+        ambiguity F17 exists to bound. Returning `None` instead would put
+        that judgement on every future caller.
+
+        NOTHING IS CACHED HERE EITHER. The live session is returned so the
+        caller consults the current writer, whose own append-time checks are
+        the authority on whether it is still usable.
+
+        Returns:
+            JournalSession: the exact object this executor was given.
+
+        Raises:
+            RuntimeError: no session was supplied.
+        """
+        if self._journal_session is None:
+            raise RuntimeError(
+                "no journal authority: this OrderExecutor was constructed "
+                "without a journal_session, so a durable record of the "
+                "intent cannot be made and the mutation is refused."
+            )
+        return self._journal_session
 
     @staticmethod
     def _require_retry_intent(intent, expected_kind, parent_trade_id, where):

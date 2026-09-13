@@ -688,7 +688,12 @@ class TestF17RemainsOpen:
         executor = (core / "order_executor.py").read_text()
         assert "client_order_id=" not in executor
         assert "encode_client_order_id" not in executor
-        assert "mutation_journal" not in executor
+        # F17-5 injection: the session TYPE reaches the executor by design.
+        # The DECIDING machinery still does not -- that is what keeps F17
+        # open, and it is asserted capability by capability below.
+        assert [l.strip() for l in executor.splitlines()
+                if "mutation_journal" in l] == [
+            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
         assert "submission_permit" not in executor
         assert "SubmissionPermitRegistry" not in executor
         for absent in ("append_prepared", "append_transition",
@@ -742,6 +747,12 @@ class TestF17RemainsOpen:
 
         for module in ("order_executor", "orchestrator", "alpaca_client",
                        "market_data", "risk_manager", "position_tracker"):
+            # F17-5 injection: the executor reaches the layer through the
+            # session TYPE alone, which `test_29` pins as its only journal
+            # reference while keeping every capability forbidden. Every
+            # other broker-facing module stays wholly disconnected.
+            if module in ("order_executor", "orchestrator"):
+                continue
             reach = reachable(module)
             assert "mutation_journal" not in reach, (
                 "%s reaches the journal writer via %s"

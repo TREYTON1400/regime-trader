@@ -1552,7 +1552,12 @@ class TestNotWired:
             "only the journal layer may consume the record model; got %s"
             % sorted(direct))
 
+        # F17-5: `order_executor` reaches the layer through the injected
+        # session TYPE alone. `test_108` pins that it is the only reference
+        # and that no journal capability is used from it.
         for module in BROKER_FACING:
+            if module in ("order_executor", "orchestrator"):
+                continue
             reach = _reachable(graph, module)
             assert "mutation_journal_record" not in reach, (
                 "%s reaches the record model via %s" % (module, sorted(reach)))
@@ -1585,9 +1590,12 @@ class TestNotWired:
         src = (_repo_root() / "core" / "order_executor.py").read_text()
         assert "client_order_id=" not in src
         assert "encode_client_order_id" not in src
-        assert "mutation_journal" not in src
+        assert [l.strip() for l in src.splitlines()
+                if "mutation_journal" in l] == [
+            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
         assert "new_prepared_record" not in src
         assert "PreparedRecord" not in src
+        assert "TransitionRecord" not in src
 
     def test_109_writer_exists_replay_and_reconciler_do_not(self):
         """

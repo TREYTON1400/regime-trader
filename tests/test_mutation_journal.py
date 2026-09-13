@@ -1335,9 +1335,11 @@ class TestApiAndWiring:
 
         assert consumers("mutation_journal_replay") == {
             "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
-        # THE LEAF. Nothing consumes the session, so nothing reaches the
-        # writer through it.
-        assert consumers("mutation_journal_session") == set(), \
+        # THE LEAF MOVED AGAIN, BY ONE MODULE. F17-5 injects the session
+        # TYPE into the executor, so the session has exactly one consumer
+        # and no more. Pinning the exact set is what keeps a second, less
+        # deliberate consumer from arriving unnoticed.
+        assert consumers("mutation_journal_session") == {"order_executor"}, \
             sorted(consumers("mutation_journal_session"))
 
         for module in ("mutation_journal_replay", "mutation_journal_session"):
@@ -1348,6 +1350,15 @@ class TestApiAndWiring:
 
     #: F17-5 gave these two the identity, and only these two.
     IDENTITY_OWNERS = ("order_executor", "orchestrator")
+
+    #: F17-5 journal-session injection gave exactly one module the session
+    #: TYPE. It holds an injected authority; it never obtains or uses one.
+    SESSION_HOLDERS = ("order_executor",)
+
+    #: ...and the modules that therefore reach the layer transitively: the
+    #: holder itself plus its only importer. No third module may appear
+    #: here without a deliberate scope decision.
+    SESSION_REACHERS = ("order_executor", "orchestrator")
 
     def test_75b_broker_facing_modules_reach_no_journal_layer(self):
         """
@@ -1367,14 +1378,37 @@ class TestApiAndWiring:
             layers = ["mutation_journal", "mutation_journal_record"]
             if module not in self.IDENTITY_OWNERS:
                 layers.append("order_intent")
+            if module in self.SESSION_REACHERS:
+            # F17-5: the executor holds the injected session TYPE, so it
+            # and its ONLY importer -- the orchestrator -- reach the layer
+            # transitively. Neither uses a journal capability, and the
+            # orchestrator's own source names nothing from the layer at all
+            # (pinned by test_48c). Every other broker-facing module stays
+            # wholly disconnected, which is the property that matters.
+                layers = ["order_intent"] if module not in self.IDENTITY_OWNERS else []
             for layer in layers:
                 assert layer not in reach, (
                     "%s reaches %s via %s" % (module, layer, sorted(reach)))
 
     def test_76_order_executor_untouched(self):
+        """
+        NARROWED BY F17-5 JOURNAL-SESSION INJECTION. `order_executor` now
+        imports the `JournalSession` TYPE so an already-open session can be
+        injected into its constructor. HOLDING an authority is not USING
+        one: the executor never obtains a session, never reads replay, and
+        never appends. The blanket ban is therefore replaced by a check that
+        pins the ONE authorized line and keeps every capability forbidden.
+        """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        assert "mutation_journal" not in src
+        assert [l.strip() for l in src.splitlines()
+                if "mutation_journal" in l] == [
+            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
         assert "client_order_id=" not in src
+        for forbidden in ("open_journal_session", "allow_create",
+                          "append_prepared", "append_transition",
+                          "resume_journal", "MutationJournalWriter",
+                          "new_prepared_record", "PreparedRecord"):
+            assert forbidden not in src, forbidden
 
     def test_77_f17_remains_open(self):
         src = (_repo_root() / "core" / "alpaca_client.py").read_text()

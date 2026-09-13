@@ -1,4 +1,5 @@
 """tests/conftest.py — Shared fixtures and markers for the full test suite."""
+import contextlib
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -103,6 +104,48 @@ def retry_intent(trade_id, kind):
     from core.order_intent import OrderIntent
 
     return OrderIntent(trade_id, kind, 1)
+
+
+# ---------------------------------------------------------------------------
+# Journal-session factory (audit F17-5)
+#
+# TEST AUTHORITY, NOT PRODUCTION AUTHORITY. `allow_create=True` appears here
+# because the test owns the temporary path it is creating under -- a fresh
+# `tmp_path` that provably held no journal a moment earlier. Production may
+# not reason that way: absence there is equally consistent with a journal
+# that was deleted or rotated away, which is why obtaining one is a startup
+# decision and why `OrderExecutor` never makes it.
+#
+# POSITIVE PATHS ONLY. Nothing that proves a MISSING session fails closed may
+# route through this helper -- it would supply the very thing those tests
+# exist to withhold. Negative cases construct their inputs directly, the same
+# discipline `entry_intent`/`retry_intent` follow.
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def journal_session(tmp_path, *, account_id="acct-test-0001"):
+    """
+    One real, open `JournalSession` under *tmp_path*, closed on exit.
+
+    A context manager rather than a bare factory because the session holds
+    an exclusive `flock` for its lifetime: a leaked one would refuse the
+    next session in the same process, turning an unrelated later test red
+    for a reason that has nothing to do with what it asserts.
+    """
+    from core.mutation_journal import JournalMode
+    from core.mutation_journal_session import open_journal_session
+
+    session = open_journal_session(
+        mode=JournalMode.PAPER,
+        account_id=account_id,
+        base=str(tmp_path),
+        path=str(tmp_path / "mj" / "paper" / "journal.jsonl"),
+        allow_create=True,
+    )
+    try:
+        yield session
+    finally:
+        session.close()
 
 
 # ---------------------------------------------------------------------------

@@ -983,10 +983,17 @@ class TestNoPrematureWiring:
                 mods.add(node.module)
             elif isinstance(node, ast.Import):
                 mods.update(a.name for a in node.names)
+        # F17-5 injection: `order_executor` may import the session TYPE and
+        # nothing else from the journal layer. Every other module, and every
+        # other journal module, stays forbidden.
+        permitted = ({"core.mutation_journal_session"}
+                     if path == "core/order_executor.py" else set())
         for bad in ("core.mutation_journal", "core.mutation_journal_record",
                     "core.mutation_journal_replay",
                     "core.mutation_journal_session",
                     "core.submission_permit"):
+            if bad in permitted:
+                continue
             assert bad not in mods, "%s imports %s" % (path, bad)
 
     def test_35_the_deferred_surfaces_were_not_touched(self):

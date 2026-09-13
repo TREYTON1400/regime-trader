@@ -1270,7 +1270,9 @@ class TestNoWiring:
                     mod = node.names[0].name
                 if mod and "mutation_journal_session" in mod:
                     consumers.append(path.name)
-        assert consumers == [], consumers
+        # F17-5: exactly one consumer, and it takes the TYPE only. Pinning
+        # the exact list keeps a second consumer from arriving unnoticed.
+        assert consumers == ["order_executor.py"], consumers
 
     def test_80_order_executor_untouched(self):
         """
@@ -1282,9 +1284,12 @@ class TestNoWiring:
         reach a broker request.
         """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        for forbidden in ("mutation_journal", "client_order_id=",
-                          "encode_client_order_id", "resume_journal",
-                          "ReplayResult"):
+        assert [l.strip() for l in src.splitlines()
+                if "mutation_journal" in l] == [
+            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
+        for forbidden in ("client_order_id=", "encode_client_order_id",
+                          "resume_journal", "ReplayResult",
+                          "IntentReplayState", ".replay"):
             assert forbidden not in src, forbidden
 
     def test_81_no_reconciler_or_symbol_lock(self):

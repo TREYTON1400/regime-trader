@@ -788,6 +788,16 @@ class TestNotWired:
     #: deliberate scope decision, not a fix for a failing test.
     IDENTITY_OWNING_PRODUCTION = {"orchestrator", "order_executor"}
 
+    #: F17-5 journal-session injection authorised exactly one module to
+    #: name the `JournalSession` TYPE, so an already-open session can be
+    #: handed to it. It obtains nothing and appends nothing.
+    SESSION_HOLDING_PRODUCTION = {"order_executor"}
+
+    #: The holder plus its only importer, which therefore reaches the layer
+    #: transitively. `test_48c` pins that the orchestrator's own source
+    #: names nothing from the journal layer.
+    SESSION_REACHING_PRODUCTION = {"order_executor", "orchestrator"}
+
     def test_48_no_wired_production_module_reaches_order_intent(self):
         """
         The identity must not reach any module beyond the ones that own it
@@ -840,7 +850,17 @@ class TestNotWired:
             assert "client_order_id=" not in src, module
             assert "encode_client_order_id" not in src, module
             assert "SubmissionPermitRegistry" not in src, module
-            assert "mutation_journal" not in src, module
+            # F17-5 injection: the session TYPE line is authorized in the
+            # executor and nowhere else. Every other module keeps the
+            # blanket ban, and the capabilities stay forbidden everywhere.
+            allowed = (["from core.mutation_journal_session import JournalSession"]
+                       if module in self.SESSION_HOLDING_PRODUCTION else [])
+            assert [l.strip() for l in src.splitlines()
+                    if "mutation_journal" in l] == allowed, module
+            for forbidden in ("open_journal_session", "allow_create",
+                              "append_prepared", "append_transition",
+                              "resume_journal"):
+                assert forbidden not in src, (module, forbidden)
 
     def test_48b_broker_facing_modules_reach_no_journal_layer(self):
         """
@@ -849,6 +869,11 @@ class TestNotWired:
         """
         graph = _core_import_graph()
         for module in BROKER_FACING:
+            # F17-5: `order_executor` reaches the layer through the injected
+            # session TYPE alone; `test_48c` pins that it is the only
+            # reference and that no capability is used.
+            if module in self.SESSION_REACHING_PRODUCTION:
+                continue
             reach = _reachable(graph, module)
             for layer in ("mutation_journal", "mutation_journal_record"):
                 assert layer not in reach, (
@@ -908,7 +933,12 @@ class TestNotWired:
             return {n for n, deps in graph.items() if target in deps}
         assert consumers("mutation_journal_replay") == {
             "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
-        assert consumers("mutation_journal_session") == set(), \
+        # F17-5: the session now has exactly one consumer -- the executor,
+        # which takes the TYPE only. Pinned exactly, so a second consumer
+        # cannot arrive unnoticed.
+        assert consumers("mutation_journal_session") == {"order_executor"}, \
+            sorted(consumers("mutation_journal_session"))
+        assert consumers("mutation_journal_session") == {"order_executor"}, \
             sorted(consumers("mutation_journal_session"))
 
     def test_51_f17_remains_open(self):

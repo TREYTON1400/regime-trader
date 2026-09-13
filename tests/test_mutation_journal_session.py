@@ -1054,7 +1054,10 @@ class TestNoWiring:
                     mod = node.names[0].name
                 if mod and "mutation_journal_session" in mod:
                     importers.append(path.name)
-        assert importers == [], importers
+        # F17-5: exactly one production importer, taking the TYPE only so an
+        # already-open session can be injected. `test_59` pins that no
+        # session CAPABILITY is used from it.
+        assert importers == ["order_executor.py"], importers
 
     def test_56_entry_points_do_not_import_the_session(self):
         """AA: main.py and streamlit_app.py too, not just core/."""
@@ -1093,9 +1096,15 @@ class TestNoWiring:
         reach a broker request.
         """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        for forbidden in ("mutation_journal", "client_order_id=",
-                          "encode_client_order_id", "open_journal_session",
-                          "JournalSession", "allow_create"):
+        assert [l.strip() for l in src.splitlines()
+                if "mutation_journal" in l] == [
+            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
+        # The TYPE is authorized; obtaining an authority is not. These are
+        # the capabilities that would turn injection into wiring.
+        for forbidden in ("client_order_id=", "encode_client_order_id",
+                          "open_journal_session", "allow_create",
+                          "JournalOrigin", "append_prepared",
+                          "append_transition", ".writer"):
             assert forbidden not in src, forbidden
 
 
