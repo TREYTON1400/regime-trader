@@ -765,8 +765,13 @@ class TestNotWired:
     #:
     #: `mutation_journal_replay` (F17-3c) MUST import it too: it reconstructs
     #: intent state from stored client order ids. It is equally unwired.
+    #: `submission_boundary` (F17-5) MUST import it: it takes an
+    #: `OrderIntent` and hands it to `new_prepared_record`, which derives the
+    #: identity. It mints none and encodes none, and has zero production
+    #: callers.
     PURE_UNWIRED_IMPORTERS = {"mutation_journal_record", "mutation_journal",
-                              "mutation_journal_replay"}
+                              "mutation_journal_replay",
+                              "submission_boundary"}
 
     #: The TWO modules F17-5 deliberately authorised to own and carry the
     #: identity, and no others.
@@ -933,12 +938,12 @@ class TestNotWired:
             return {n for n, deps in graph.items() if target in deps}
         assert consumers("mutation_journal_replay") == {
             "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
-        # F17-5: the session now has exactly one consumer -- the executor,
-        # which takes the TYPE only. Pinned exactly, so a second consumer
-        # cannot arrive unnoticed.
-        assert consumers("mutation_journal_session") == {"order_executor"}, \
-            sorted(consumers("mutation_journal_session"))
-        assert consumers("mutation_journal_session") == {"order_executor"}, \
+        # F17-5: the session has exactly two consumers -- the executor,
+        # which takes the TYPE only, and the unwired submission boundary,
+        # which appends through it. Pinned exactly, so a third cannot arrive
+        # unnoticed.
+        assert consumers("mutation_journal_session") == {
+            "order_executor", "submission_boundary"}, \
             sorted(consumers("mutation_journal_session"))
 
     def test_51_f17_remains_open(self):

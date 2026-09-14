@@ -398,11 +398,19 @@ class TestConcurrency:
 # ---------------------------------------------------------------------------
 
 class TestUnwired:
+    #: F17-5's unwired submission boundary is the one module authorised to
+    #: hold a registry, because it is the one that grants and consumes. It
+    #: CONSTRUCTS none -- a private registry would know nothing of what the
+    #: process had already sent -- and has zero production callers, both
+    #: pinned in tests/test_submission_boundary.py.
+    PERMIT_HOLDING_PRODUCTION = ("submission_permit.py",
+                                 "submission_boundary.py")
+
     def test_24_no_production_module_imports_the_registry(self):
         root = Path(__file__).resolve().parents[1]
         offenders = []
         for path in (root / "core").rglob("*.py"):
-            if path.name == "submission_permit.py":
+            if path.name in self.PERMIT_HOLDING_PRODUCTION:
                 continue
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom) and node.module \

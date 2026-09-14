@@ -1548,9 +1548,15 @@ class TestNotWired:
         graph = _core_import_graph()
         direct = {name for name, deps in graph.items()
                   if "mutation_journal_record" in deps}
-        assert direct == {"mutation_journal", "mutation_journal_replay"}, (
-            "only the journal layer may consume the record model; got %s"
-            % sorted(direct))
+        # F17-5 ADDS EXACTLY ONE, AND IT IS NOT BROKER-FACING. The unwired
+        # submission boundary builds the records it appends, so it must name
+        # the model. It reaches no broker: it takes an opaque mutation
+        # callable and imports no client, which `test_59` in
+        # tests/test_submission_boundary.py pins directly.
+        assert direct == {"mutation_journal", "mutation_journal_replay",
+                          "submission_boundary"}, (
+            "only the journal layer and the submission boundary may consume "
+            "the record model; got %s" % sorted(direct))
 
         # F17-5: `order_executor` reaches the layer through the injected
         # session TYPE alone. `test_108` pins that it is the only reference

@@ -1335,11 +1335,13 @@ class TestApiAndWiring:
 
         assert consumers("mutation_journal_replay") == {
             "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
-        # THE LEAF MOVED AGAIN, BY ONE MODULE. F17-5 injects the session
-        # TYPE into the executor, so the session has exactly one consumer
-        # and no more. Pinning the exact set is what keeps a second, less
-        # deliberate consumer from arriving unnoticed.
-        assert consumers("mutation_journal_session") == {"order_executor"}, \
+        # THE LEAF MOVED AGAIN, BY ONE MODULE AT A TIME. F17-5 injected the
+        # session TYPE into the executor; the unwired submission boundary is
+        # the second and last authorised consumer, and it is the one that
+        # actually APPENDS. Pinning the exact set is what keeps a third,
+        # less deliberate consumer from arriving unnoticed.
+        assert consumers("mutation_journal_session") == {
+            "order_executor", "submission_boundary"}, \
             sorted(consumers("mutation_journal_session"))
 
         for module in ("mutation_journal_replay", "mutation_journal_session"):

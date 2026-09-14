@@ -1054,10 +1054,13 @@ class TestNoWiring:
                     mod = node.names[0].name
                 if mod and "mutation_journal_session" in mod:
                     importers.append(path.name)
-        # F17-5: exactly one production importer, taking the TYPE only so an
-        # already-open session can be injected. `test_59` pins that no
-        # session CAPABILITY is used from it.
-        assert importers == ["order_executor.py"], importers
+        # F17-5: exactly two production importers, both unwired.
+        # `order_executor` takes the TYPE only -- `test_59` pins that no
+        # session CAPABILITY is used from it. `submission_boundary` is the
+        # first module authorised to USE one, and has zero production
+        # callers of its own.
+        assert importers == ["order_executor.py",
+                             "submission_boundary.py"], importers
 
     def test_56_entry_points_do_not_import_the_session(self):
         """AA: main.py and streamlit_app.py too, not just core/."""
