@@ -1283,14 +1283,33 @@ class TestSurfaceAndUnwired:
                           "SubmissionPermitError", "MutationJournalError"):
             assert forbidden not in names, forbidden
 
-    def test_56_no_production_module_imports_the_authority(self):
+    #: The ONLY production module permitted to import this one, and it is a
+    #: closed list of exactly one name -- not a pattern, not a prefix, not a
+    #: category. `core/mutation_lease.py` composes the authority to serialise
+    #: broker mutations, and it must name the class to check provenance with
+    #: `type(x) is MutationAuthority`; there is no import-free way to do that
+    #: which is not spoofable. Adding a second entry here is a decision about
+    #: the safety model and belongs in a review, which is why widening this
+    #: set is exactly what `test_56b` refuses to let happen quietly.
+    ALLOWED_AUTHORITY_IMPORTERS = frozenset({"mutation_lease.py"})
+
+    def test_56_only_the_allowlisted_module_imports_the_authority(self):
         """
-        LOAD-BEARING. The moment production imports this, the one-way model
-        becomes live without the wiring review that must accompany it.
+        LOAD-BEARING. The moment a RUNTIME module imports this, the one-way
+        model becomes live without the wiring review that must accompany it.
+
+        THE ALLOWLIST IS NOT A HOLE. An unwired sibling primitive importing
+        the TYPE is not wiring: `test_57` still proves no entry point or
+        runtime module references the authority, and `test_58` still proves
+        nothing in production constructs one. Those two are what keep the
+        model dormant. This test's job is narrower -- to make the set of
+        modules that may even name it an explicit, reviewed list.
         """
         offenders = []
         for path in sorted((_repo_root() / "core").glob("*.py")):
             if path.name == "mutation_authority.py":
+                continue
+            if path.name in self.ALLOWED_AUTHORITY_IMPORTERS:
                 continue
             for node in ast.walk(ast.parse(path.read_text())):
                 mod = None
@@ -1302,6 +1321,62 @@ class TestSurfaceAndUnwired:
                     offenders.append("%s:%d" % (path.name, node.lineno))
         assert offenders == [], offenders
 
+    def test_56a_the_allowlisted_importer_does_not_become_a_wiring_tunnel(
+            self):
+        """
+        THE EXEMPTION IS BOUNDED BY WHAT THE EXEMPTED MODULE MAY DO.
+
+        A module allowed to import the authority could, unchecked, import an
+        `OrderExecutor` too and quietly become the wiring this suite exists
+        to prevent -- the tripwire would still pass, because it only asks
+        who imports the AUTHORITY. So the allowlisted module is held to the
+        boundary that earned it the exemption: it may name the type, and it
+        may not reach a broker owner or construct an authority.
+        """
+        for name in sorted(self.ALLOWED_AUTHORITY_IMPORTERS):
+            path = _repo_root() / "core" / name
+            assert path.exists(), "allowlisted importer is missing: %s" % name
+            tree = ast.parse(path.read_text())
+
+            imported = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    imported.add(node.module or "")
+                elif isinstance(node, ast.Import):
+                    imported.update(a.name for a in node.names)
+
+            for forbidden in ("order_executor", "alpaca_client",
+                              "orchestrator", "submission_boundary",
+                              "submission_permit", "mutation_journal",
+                              "main", "streamlit_app"):
+                assert not any(forbidden in m for m in imported), (
+                    "%s imports %s -- the exemption is being used to wire "
+                    "the authority into a runtime owner" % (name, forbidden))
+
+            constructions = [
+                node.lineno for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "MutationAuthority"
+            ]
+            assert constructions == [], (
+                "%s constructs a MutationAuthority at %s -- an allowlisted "
+                "importer may name the type, never manufacture authority"
+                % (name, constructions))
+
+    def test_56b_the_allowlist_is_exactly_one_named_module(self):
+        """
+        A WIDENED ALLOWLIST IS ITSELF THE REGRESSION. Replacing the exact
+        name with a pattern -- "any mutation_* module", "any core module" --
+        would silently re-admit everything this tripwire refuses. The set is
+        pinned by value so growing it cannot pass unnoticed.
+        """
+        assert self.ALLOWED_AUTHORITY_IMPORTERS == frozenset(
+            {"mutation_lease.py"}), self.ALLOWED_AUTHORITY_IMPORTERS
+        for entry in self.ALLOWED_AUTHORITY_IMPORTERS:
+            assert entry.endswith(".py")
+            assert "*" not in entry and "?" not in entry, "no globbing"
+
     def test_57_no_entry_point_or_runtime_module_references_it(self):
         for rel in ("main.py", "streamlit_app.py", "core/order_executor.py",
                     "core/alpaca_client.py", "core/orchestrator.py",
@@ -1311,6 +1386,47 @@ class TestSurfaceAndUnwired:
             for forbidden in ("mutation_authority", "MutationAuthority",
                               "MutationHaltError"):
                 assert forbidden not in src, (rel, forbidden)
+
+    def test_57a_the_runtime_census_cannot_be_emptied(self):
+        """
+        A VACUOUS TEST PASSES SILENTLY, AND THAT IS THE FAILURE MODE.
+
+        `test_57` iterates two literal tuples. Emptying either -- the module
+        list or the forbidden-token list -- leaves a test that still runs,
+        still reports green, and proves nothing. A mutation census confirmed
+        it: replacing the token tuple with `()` was invisible to the whole
+        suite.
+
+        So the census's own inputs are pinned by value here. This test is
+        the reason `test_57` cannot be quietly gutted while the narrowed
+        importer allowlist keeps passing.
+        """
+        source = _source("tests/test_mutation_authority.py")
+        tree = ast.parse(source)
+        target = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name.startswith("test_57_")]
+        assert len(target) == 1, "test_57 is missing or duplicated"
+        fn = target[0]
+
+        tuples = [ast.literal_eval(n) for n in ast.walk(fn)
+                  if isinstance(n, ast.Tuple)
+                  and all(isinstance(e, ast.Constant) for e in n.elts)]
+        flat = {item for group in tuples for item in group}
+
+        for module in ("main.py", "streamlit_app.py",
+                       "core/order_executor.py", "core/alpaca_client.py",
+                       "core/orchestrator.py", "core/submission_boundary.py",
+                       "core/mutation_replay_gate.py"):
+            assert module in flat, (
+                "test_57 no longer covers %s" % module)
+        for token in ("mutation_authority", "MutationAuthority",
+                      "MutationHaltError"):
+            assert token in flat, (
+                "test_57 no longer forbids %s" % token)
+
+        assert not any(group == () for group in tuples), \
+            "test_57 contains an empty tuple; it would iterate nothing"
 
     def test_58_no_production_construction_site_exists(self):
         offenders = []
