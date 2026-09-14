@@ -47,6 +47,7 @@ import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from core.alpaca_client import (
     SDK_RETRY_CODES,
@@ -219,6 +220,14 @@ def _build_alpaca_client(monkeypatch, trading_obj=None):
             MockTC.return_value._retry_codes = [429, 504]
             MockTC.return_value.get_account.return_value = MagicMock(
                 trading_blocked=False, account_blocked=False)
+        # F17-5: model the real REST transport seam. A double without it is
+        # refused by `_install_request_timeout` BEFORE the retry-code guard
+        # this file exists to test, which would shadow every assertion here.
+        # Deliberately malformed doubles opt out by pre-setting _session.
+        target = MockTC.return_value
+        if not hasattr(target, "_session") or isinstance(
+                getattr(target, "_session"), MagicMock):
+            target._session = requests.Session()
         return AlpacaClient({"broker": {"paper_trading": True}})
 
 

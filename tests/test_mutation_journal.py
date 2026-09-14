@@ -32,6 +32,7 @@ import subprocess
 import threading
 
 import pytest
+import requests
 
 from core.mutation_journal_record import (
     JOURNAL_SCHEMA,
@@ -1443,6 +1444,10 @@ class TestAccountAccessor:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("core.alpaca_client.CryptoHistoricalDataClient"):
             MockTC.return_value._retry_codes = [429, 504]
+            # F17-5: a valid TradingClient double must carry the real REST
+            # transport, or `_install_request_timeout` refuses startup before
+            # this test reaches its own subject.
+            MockTC.return_value._session = requests.Session()
             acct = MagicMock(trading_blocked=blocked, account_blocked=False,
                              equity="100.0", status="ACTIVE")
             acct.id = account_id

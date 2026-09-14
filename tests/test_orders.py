@@ -7,6 +7,7 @@ import time
 from datetime import datetime, date
 from unittest.mock import MagicMock, patch, call, AsyncMock
 import pytest
+import requests
 
 from core.order_executor import (
     OrderExecutor, OrderStatus, OrderRecord, FillResult,
@@ -42,6 +43,26 @@ BASE_BROKER_CONFIG = {
         "paper_trading": True,
     }
 }
+
+
+def _valid_sdk_transport(MockTC):
+    """
+    Give a mocked `TradingClient` the transport shape production requires.
+
+    F17-5 bounds Alpaca REST calls by installing a timeout-bearing
+    `requests.Session` on `TradingClient._session`, and refuses startup if
+    that seam is missing or is not a `requests.Session`. A bare `MagicMock`
+    auto-creates `_session` as another `MagicMock`, which is exactly what the
+    guard is built to reject -- so a double that omits this no longer models
+    a valid client, and `AlpacaClient(...)` raises before the test reaches
+    its own subject.
+
+    This adds transport FIDELITY only. No request is ever issued: every
+    broker method on the double is still mocked, and the session's
+    `request()` is never called.
+    """
+    MockTC.return_value._session = requests.Session()
+    return MockTC
 
 
 def _make_account(**overrides) -> AccountInfo:
@@ -213,6 +234,7 @@ class TestAlpacaClientInit:
         monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             acct = MagicMock()
             acct.trading_blocked = False
             acct.account_blocked = False
@@ -241,6 +263,7 @@ class TestAlpacaClientInit:
         monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             acct = MagicMock(trading_blocked=False, account_blocked=False)
             MockTC.return_value.get_account.return_value = acct
             AlpacaClient({"broker": {"paper_trading": True}})
@@ -252,6 +275,7 @@ class TestAlpacaClientInit:
         monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             acct = MagicMock(trading_blocked=True, account_blocked=False)
             MockTC.return_value.get_account.return_value = acct
             with pytest.raises(RuntimeError, match="trading_blocked"):
@@ -280,6 +304,7 @@ class TestAlpacaClientInit:
              patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin:
+            _valid_sdk_transport(MockTC)
             # Live mode now requires an interactive TTY; pytest captures stdin.
             mock_stdin.isatty.return_value = True
             acct = MagicMock(trading_blocked=False, account_blocked=False)
@@ -297,6 +322,7 @@ class TestAlpacaClientMethods:
         monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             acct = MagicMock(
                 equity="100000", buying_power="400000",
                 portfolio_value="100000", cash="90000",
@@ -316,6 +342,7 @@ class TestAlpacaClientMethods:
         monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             acct = MagicMock(trading_blocked=False, account_blocked=False)
             MockTC.return_value.get_account.return_value = acct
             client = AlpacaClient({"broker": {"paper_trading": True}})
@@ -328,6 +355,7 @@ class TestAlpacaClientMethods:
         monkeypatch.delenv("ALPACA_PAPER", raising=False)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             acct = MagicMock(trading_blocked=False, account_blocked=False)
             clock = MagicMock(is_open=True, next_open=None,
                               next_close=None, timestamp=datetime.now())
@@ -753,6 +781,7 @@ class TestTradingModeResolution:
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("builtins.input") as mock_input:
+            _valid_sdk_transport(MockTC)
             self._healthy(MockTC)
             client = AlpacaClient({"broker": {"paper_trading": True}})
 
@@ -770,6 +799,7 @@ class TestTradingModeResolution:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input", return_value="nope") as mock_input:
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = True
             with pytest.raises(RuntimeError, match="not confirmed"):
                 AlpacaClient({"broker": {"paper_trading": False}})
@@ -785,6 +815,7 @@ class TestTradingModeResolution:
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("builtins.input") as mock_input:
+            _valid_sdk_transport(MockTC)
             with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
                 AlpacaClient({"broker": {"paper_trading": True}})
 
@@ -797,6 +828,7 @@ class TestTradingModeResolution:
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("builtins.input") as mock_input:
+            _valid_sdk_transport(MockTC)
             with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
                 AlpacaClient({"broker": {"paper_trading": False}})
 
@@ -810,6 +842,7 @@ class TestTradingModeResolution:
         self._env(monkeypatch, PAPER_KEY, bad)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             with pytest.raises(RuntimeError, match="ALPACA_PAPER"):
                 AlpacaClient({"broker": {"paper_trading": True}})
             MockTC.assert_not_called()
@@ -830,6 +863,7 @@ class TestTradingModeResolution:
         self._env(monkeypatch, PAPER_KEY, blank)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             self._healthy(MockTC)
             assert AlpacaClient({"broker": {"paper_trading": True}})._paper is True
 
@@ -840,6 +874,7 @@ class TestTradingModeResolution:
         self._env(monkeypatch, PAPER_KEY, truthy)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             self._healthy(MockTC)
             assert AlpacaClient({"broker": {"paper_trading": True}})._paper is True
 
@@ -849,6 +884,7 @@ class TestTradingModeResolution:
         self._env(monkeypatch, PAPER_KEY, falsy)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
                 AlpacaClient({"broker": {"paper_trading": True}})
             MockTC.assert_not_called()
@@ -858,6 +894,7 @@ class TestTradingModeResolution:
         self._env(monkeypatch, LIVE_KEY, truthy)
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             with pytest.raises(RuntimeError, match="Conflicting trading-mode"):
                 AlpacaClient({"broker": {"paper_trading": False}})
             MockTC.assert_not_called()
@@ -878,6 +915,7 @@ class TestKeyModeConsistency:
         self._env(monkeypatch, LIVE_KEY, "true")
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             with pytest.raises(RuntimeError, match="live key"):
                 AlpacaClient({"broker": {"paper_trading": True}})
             MockTC.assert_not_called()
@@ -888,6 +926,7 @@ class TestKeyModeConsistency:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input") as mock_input:
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = True
             with pytest.raises(RuntimeError, match="paper key"):
                 AlpacaClient({"broker": {"paper_trading": False}})
@@ -912,6 +951,7 @@ class TestKeyModeConsistency:
         self._env(monkeypatch, UNKNOWN_KEY, "true")
         with patch("core.alpaca_client.TradingClient") as MockTC, \
              patch("core.alpaca_client.StockHistoricalDataClient"):
+            _valid_sdk_transport(MockTC)
             MockTC.return_value.get_account.return_value = MagicMock(
                 trading_blocked=False, account_blocked=False
             )
@@ -941,6 +981,7 @@ class TestLiveConfirmationHardening:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input") as mock_input:
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = False
             with pytest.raises(RuntimeError, match="not a TTY"):
                 AlpacaClient({"broker": {"paper_trading": False}})
@@ -957,6 +998,7 @@ class TestLiveConfirmationHardening:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input", side_effect=boom):
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = True
             with pytest.raises(RuntimeError, match="not confirmed"):
                 AlpacaClient({"broker": {"paper_trading": False}})
@@ -980,6 +1022,7 @@ class TestLiveConfirmationHardening:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input", return_value=answer):
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = True
             with pytest.raises(RuntimeError, match="not confirmed"):
                 AlpacaClient({"broker": {"paper_trading": False}})
@@ -998,6 +1041,7 @@ class TestLiveConfirmationHardening:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input", return_value=padded):
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = True
             MockTC.return_value.get_account.return_value = MagicMock(
                 trading_blocked=False, account_blocked=False
@@ -1011,6 +1055,7 @@ class TestLiveConfirmationHardening:
              patch("core.alpaca_client.StockHistoricalDataClient"), \
              patch("sys.stdin") as mock_stdin, \
              patch("builtins.input", return_value=AlpacaClient.LIVE_CONFIRMATION):
+            _valid_sdk_transport(MockTC)
             mock_stdin.isatty.return_value = True
             MockTC.return_value.get_account.return_value = MagicMock(
                 trading_blocked=False, account_blocked=False

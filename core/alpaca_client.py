@@ -14,6 +14,7 @@ from enum import Enum
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import requests
 from dotenv import load_dotenv
 
 from alpaca.trading.client import TradingClient
@@ -261,6 +262,201 @@ SDK_RETRY_CODES_ATTR: str = "_retry_codes"
 
 
 # ---------------------------------------------------------------------------
+# REST transport timeout (audit F17-5)
+# ---------------------------------------------------------------------------
+#
+# WHY THIS EXISTS. alpaca-py issues every TradingClient REST call through one
+# line -- `self._session.request(method, url, **opts)` in
+# `alpaca/common/rest.py` -- and the `opts` it builds contains only headers,
+# `allow_redirects` and the payload. No timeout is ever passed, and
+# `requests` defaults to `timeout=None`, which blocks forever. Neither
+# `TradingClient.__init__` nor `RESTClient.__init__` accepts a timeout
+# parameter (verified against alpaca-py 0.43.4), so there is no public route
+# to this setting.
+#
+# THE CONSEQUENCE IS NOT A SLOW CALL, IT IS A WEDGED PROCESS. A venue that
+# accepts the connection and then stops responding leaves the socket open:
+# the OS will not intervene for two hours (macOS `net.inet.tcp.keepidle` is
+# 7200s). Once `MutationLeaseManager` is wired, a mutation is made while
+# holding the global execution lock, so one stalled request would block every
+# later submit, cancel, replace and liquidation -- including the shutdown and
+# circuit-breaker paths. The process could no longer REDUCE exposure, only
+# refuse to add more.
+#
+# A TIMEOUT DOES NOT RESOLVE THE OUTCOME, AND MUST NEVER BE READ AS DOING SO.
+# A read timeout means the response was lost, not that the order was. The
+# existing classification already treats it that way -- `_http_status`
+# returns None for a `requests` timeout, and the F17-5 mutation-outcome
+# layer maps a statusless failure to AMBIGUOUS -- and nothing here changes
+# that.
+
+#: Seconds allowed to establish the TCP/TLS connection.
+ALPACA_CONNECT_TIMEOUT_SECONDS: float = 5.0
+
+#: Seconds allowed between bytes once connected.
+ALPACA_READ_TIMEOUT_SECONDS: float = 30.0
+
+#: The `(connect, read)` pair handed to `requests`.
+#:
+#: THE BOUND IS REQUIRED; THESE FIGURES ARE PROVISIONAL. A finite timeout is
+#: the safety property -- without one a single stalled socket parks every
+#: future broker mutation. The specific numbers are NOT:
+#:
+#:   * broker-derived -- Alpaca publishes no latency guarantee, and none was
+#:     measured (this slice contacts no broker);
+#:   * an approved trading or risk threshold -- they gate how long one HTTP
+#:     call may stall. They size nothing and price nothing;
+#:   * ratified project policy.
+#:
+#: 5s is generous for a handshake and far below the ~60s `ETIMEDOUT` the
+#: audit logs record; 30s matches the 30-second bounds already in
+#: `config/settings.yaml` (`order_timeout_seconds`, `websocket_timeout_seconds`)
+#: and exceeds any plausible acknowledgement. The read bound errs LONG on
+#: purpose: a false timeout is not free, because it yields AMBIGUOUS and
+#: costs this process its mutation authority.
+#:
+#: DELIBERATELY NOT CONFIGURABLE. A settings key invites `null`, and an
+#: operator who writes that silently restores the hazard this exists to
+#: remove. Evidence may justify changing these values; that change should
+#: carry the evidence with it.
+ALPACA_REQUEST_TIMEOUT: tuple = (
+    ALPACA_CONNECT_TIMEOUT_SECONDS,
+    ALPACA_READ_TIMEOUT_SECONDS,
+)
+
+#: Ceilings enforced at install time.
+#:
+#: A BOUND THAT IS TOO LARGE IS NOT A BOUND. `read = 3600` is finite and
+#: operationally identical to no timeout at all, so the validator refuses it.
+#: This protects the safety property against a later well-meaning edit, not
+#: against an operator -- the values are constants, not settings.
+ALPACA_MAX_CONNECT_TIMEOUT_SECONDS: float = 30.0
+ALPACA_MAX_READ_TIMEOUT_SECONDS: float = 120.0
+
+#: The private alpaca-py attribute holding the `requests.Session`.
+#:
+#: PINNED AGAINST alpaca-py 0.43.4, for the same reason as
+#: `SDK_RETRY_CODES_ATTR`: no public timeout surface exists on either
+#: constructor. What is installed here is a PUBLIC `requests.Session`
+#: subclass using a documented `requests` extension point; only the
+#: attribute NAME is private. `_install_request_timeout` REFUSES STARTUP if
+#: the attribute is absent or no longer a `requests.Session`, so an SDK
+#: upgrade that moves the transport cannot silently restore unbounded calls.
+SDK_SESSION_ATTR: str = "_session"
+
+#: `requests.Session` state carried across the replacement.
+#:
+#: The 0.43.4 session is pristine at install time -- every attribute equals a
+#: fresh `Session()`, and auth is supplied PER REQUEST from
+#: `_get_default_headers()`, never stored on the session. Copying anyway is
+#: cheap insurance: if a later SDK does configure the session, this preserves
+#: it instead of silently discarding it.
+_SESSION_STATE_ATTRS: tuple = (
+    "headers", "auth", "proxies", "params", "verify", "cert",
+    "trust_env", "max_redirects", "stream",
+)
+
+
+def _validated_request_timeout(timeout: object) -> tuple:
+    """
+    Return a usable `(connect, read)` pair, or refuse.
+
+    REFUSES RATHER THAN COERCES, AND NEVER YIELDS None. Every rejected shape
+    here is one that would silently restore an unbounded request: `None` is
+    exactly what `requests` already defaults to, `0` disables the bound in
+    some stacks, and a value above the ceiling is a bound in name only.
+
+    `bool` is rejected explicitly because it is an `int` subclass, so
+    `timeout=True` would otherwise mean one second.
+
+    Args:
+        timeout: The candidate pair.
+
+    Returns:
+        tuple: `(connect, read)` as floats.
+
+    Raises:
+        TypeError: the shape or member types are unusable.
+        ValueError: a member is non-positive, non-finite, or over the ceiling.
+    """
+    if type(timeout) is not tuple:
+        raise TypeError(
+            f"Alpaca request timeout must be a (connect, read) tuple, got "
+            f"{timeout!r} of type {type(timeout).__name__}. A scalar or None "
+            f"would leave the connect phase or the whole request unbounded."
+        )
+    if len(timeout) != 2:
+        raise ValueError(
+            f"Alpaca request timeout must have exactly two members "
+            f"(connect, read), got {len(timeout)}: {timeout!r}."
+        )
+
+    ceilings = (ALPACA_MAX_CONNECT_TIMEOUT_SECONDS,
+                ALPACA_MAX_READ_TIMEOUT_SECONDS)
+    names = ("connect", "read")
+    validated = []
+
+    for value, name, ceiling in zip(timeout, names, ceilings):
+        if type(value) is bool:
+            raise TypeError(
+                f"Alpaca {name} timeout must be a number of seconds, got "
+                f"{value!r}. A bool would be read as 0 or 1 seconds."
+            )
+        if type(value) is not int and type(value) is not float:
+            raise TypeError(
+                f"Alpaca {name} timeout must be a float or an int, got "
+                f"{value!r} of type {type(value).__name__}."
+            )
+        number = float(value)
+        # NaN fails every comparison, so this rejects it without a separate
+        # test; `inf` is caught by the ceiling.
+        if not (number > 0.0):
+            raise ValueError(
+                f"Alpaca {name} timeout must be greater than zero, got "
+                f"{value!r}. Zero or a negative value would leave a stalled "
+                f"broker request unbounded."
+            )
+        if not (number <= ceiling):
+            raise ValueError(
+                f"Alpaca {name} timeout must not exceed {ceiling}s, got "
+                f"{value!r}. A bound that large is finite in name only and "
+                f"defeats the reason the timeout exists."
+            )
+        validated.append(number)
+
+    return (validated[0], validated[1])
+
+
+class _TimeoutSession(requests.Session):
+    """
+    A `requests.Session` that supplies a default timeout. Nothing else.
+
+    DELIBERATELY THE SMALLEST POSSIBLE SUBCLASS. It installs no adapter,
+    mounts no retry, rewrites no response, translates no exception and sleeps
+    nowhere. Anything more would be policy hidden below the application's own
+    retry and classification boundaries -- which is the exact shape of the
+    defect F17-1 had to remove from the SDK.
+
+    `setdefault`, NOT ASSIGNMENT. A caller that passes its own timeout keeps
+    it. The default exists because alpaca-py passes none; it is not a ceiling
+    on callers who know better.
+    """
+
+    def __init__(self, *, timeout: object) -> None:
+        super().__init__()
+        self._request_timeout: tuple = _validated_request_timeout(timeout)
+
+    @property
+    def request_timeout(self) -> tuple:
+        """The `(connect, read)` pair this session supplies. Read-only."""
+        return self._request_timeout
+
+    def request(self, method, url, **kwargs):      # noqa: D102 - see class
+        kwargs.setdefault("timeout", self._request_timeout)
+        return super().request(method, url, **kwargs)
+
+
+# ---------------------------------------------------------------------------
 # AlpacaClient
 # ---------------------------------------------------------------------------
 
@@ -354,6 +550,12 @@ class AlpacaClient:
         # before `_health_check`, so no request can precede it. Refuses
         # startup rather than trading with the hazard in place.
         self._constrain_sdk_retry_codes(self._trading)
+
+        # Audit F17-5. Bound the REST transport before the client is used.
+        # Independent of the retry constraint above -- that one stops the SDK
+        # resending a mutation, this one stops a mutation stalling forever --
+        # and neither depends on the other's seam.
+        self._install_request_timeout(self._trading)
 
         self._data = StockHistoricalDataClient(
             api_key=self._api_key,
@@ -692,6 +894,103 @@ class AlpacaClient:
                 "established one (audit F17-3b)."
             )
         return account_id
+
+    def _install_request_timeout(self, client: Any) -> None:
+        """
+        Bound *client*'s REST requests, or refuse to start (audit F17-5).
+
+        alpaca-py passes no timeout, so every TradingClient call can stall
+        forever on a venue that accepts the connection and stops answering.
+        Once the mutation lease is wired that stall would hold the global
+        execution lock, blocking every later mutation INCLUDING shutdown and
+        circuit-breaker liquidation. This installs a `requests.Session`
+        subclass that supplies a default timeout, and verifies it took.
+
+        REPLACEMENT IS LOSSLESS BY CONSTRUCTION. Against alpaca-py 0.43.4 the
+        session is pristine when this runs -- every attribute equals a fresh
+        `Session()`, and credentials are supplied per request by
+        `_get_default_headers()` rather than stored on the session. This does
+        not rely on that: it carries the meaningful session state across, so
+        a later SDK that does configure the session keeps its configuration
+        instead of silently losing it.
+
+        WHAT THIS DOES NOT DO. It does not make a timed-out mutation safe to
+        resend -- the outcome is UNKNOWN, which is why the F17-5 outcome
+        layer records it as AMBIGUOUS. It adds no retry, changes no
+        classification, and touches no stream client: the trading stream is
+        not a REST client and shares no session with this one.
+
+        Args:
+            client: A constructed alpaca-py REST client.
+
+        Raises:
+            RuntimeError: the session seam is absent, the transport is no
+                longer a `requests.Session`, or the install did not read back.
+            TypeError / ValueError: the configured timeout is unusable.
+        """
+        timeout = _validated_request_timeout(ALPACA_REQUEST_TIMEOUT)
+
+        if not hasattr(client, SDK_SESSION_ATTR):
+            raise RuntimeError(
+                "Refusing to start: alpaca-py no longer exposes "
+                f"{type(client).__name__}.{SDK_SESSION_ATTR}, so REST "
+                "requests cannot be bounded (audit F17-5). Neither client "
+                "constructor accepts a timeout, so without this seam every "
+                "broker mutation could stall indefinitely and -- once the "
+                "mutation lease is wired -- hold the global execution lock "
+                "against every later mutation, shutdown and liquidation "
+                "included. Re-establish the transport contract before "
+                "trading."
+            )
+
+        existing = getattr(client, SDK_SESSION_ATTR)
+        if not isinstance(existing, requests.Session):
+            raise RuntimeError(
+                "Refusing to start: alpaca-py's REST transport is "
+                f"{type(existing).__name__}, not a requests.Session, so the "
+                "timeout cannot be installed the reviewed way (audit "
+                "F17-5). An unbounded broker mutation can wedge every later "
+                "mutation once the lease is wired."
+            )
+
+        session = _TimeoutSession(timeout=timeout)
+
+        # Carry the existing configuration across. Pristine in 0.43.4;
+        # copied anyway so a future SDK cannot lose its own settings here.
+        for attr in _SESSION_STATE_ATTRS:
+            if hasattr(existing, attr):
+                setattr(session, attr, getattr(existing, attr))
+        session.cookies.update(existing.cookies)
+        for prefix, adapter in existing.adapters.items():
+            session.mount(prefix, adapter)
+        for event, callbacks in existing.hooks.items():
+            if callbacks:
+                session.hooks[event] = list(callbacks)
+
+        setattr(client, SDK_SESSION_ATTR, session)
+        readback = getattr(client, SDK_SESSION_ATTR, None)
+
+        if not isinstance(readback, _TimeoutSession):
+            raise RuntimeError(
+                "Refusing to start: the bounded REST session did not read "
+                f"back (got {type(readback).__name__}), so broker requests "
+                "may still be unbounded (audit F17-5)."
+            )
+        if readback.request_timeout != timeout:
+            raise RuntimeError(
+                "Refusing to start: the REST timeout did not read back as "
+                f"{timeout!r} (got {readback.request_timeout!r}), so the "
+                "transport bound is not the reviewed one (audit F17-5)."
+            )
+
+        self._logger.warning(
+            "Alpaca REST transport bounded to connect=%.1fs read=%.1fs "
+            "(audit F17-5): a stalled broker request now raises instead of "
+            "hanging, so it cannot hold a future mutation lease. A timeout "
+            "does NOT establish the outcome -- it stays AMBIGUOUS and "
+            "reconciliation-required. F17 remains OPEN.",
+            timeout[0], timeout[1],
+        )
 
     @staticmethod
     def _http_status(exc: BaseException) -> Optional[int]:
