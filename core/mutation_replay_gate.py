@@ -1,0 +1,177 @@
+"""
+mutation_replay_gate.py
+
+Whether an already-open journal leaves this process free to mutate, or owes
+reconciliation first (audit F17-5).
+
+ONE QUESTION, ASKED ONCE AT STARTUP. A resumed journal may carry intents
+whose outcome was never established -- an order PREPARED but never confirmed
+sent, an AMBIGUOUS response, an inconclusive lookup. Until those are
+resolved against the broker, this process does not know what exposure
+already exists, and every new submission would be sized from a position set
+it cannot see.
+
+    reconciliation obligations outstanding  ->  RECONCILIATION_REQUIRED
+    none outstanding                        ->  SAFE_TO_MUTATE
+
+WHY THE BLOCK IS ALL-OR-NOTHING. An unresolved intent is an ACCOUNT-level
+fact, not a per-symbol one: `RiskManager` sizes from equity and buying power
+and `CircuitBreaker` from realised P&L, so an order that may already have
+filled corrupts every later sizing decision, not just the one for its own
+symbol. A per-symbol or per-intent gate would also be a second policy that
+must stay consistent with the journal -- and the repository's own precedent,
+`trading_halted.lock`, halts everything and requires manual clearance.
+
+THE REPLAY LAYER IS THE AUTHORITY, NOT THIS MODULE. `ReplayResult` already
+computes `reconciliation` from `RECONCILIATION_STATES` while reconstructing
+intents, so this module reads that field rather than re-deriving it. The
+duplication it avoids is not typing: a second hard-coded state list here
+could silently disagree with the journal's own after a state-model change,
+and the two would then answer the same question differently. There is one
+list, and it lives where the states are defined.
+
+UNWIRED BY DESIGN (this slice). Nothing in production calls this; a census
+test pins ZERO production consumers. It is landed on its own so the policy
+-- which states block, and whether the block is global -- is settled and
+reviewed before startup depends on it.
+
+WHAT THIS IS NOT. Not first-run authority: whether a journal may be created
+at all is a startup decision this module never sees, and it takes no
+parameter that could express one. Not permission to submit: that is the
+`SubmissionPermitRegistry`'s, granted per identity after a durable PREPARED.
+Not a broker check: nothing here reads a venue, and an outstanding
+obligation is discharged by reconciliation, which does not exist yet. Not
+live-trading approval: a SAFE_TO_MUTATE verdict says the JOURNAL is clear
+and nothing else.
+
+A NOTE ON "SAFE". The name is scoped deliberately and narrowly. It answers
+"does the journal record unfinished business?" -- never "is trading
+approved", "is this account funded", "is the market open", or "is live
+enabled". Every one of those has its own gate elsewhere, and this verdict
+must never be read as standing in for any of them.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import NamedTuple, Tuple
+
+from core.mutation_journal_session import JournalSession
+
+__all__ = [
+    "ReplayEligibility",
+    "ReplayEligibilityVerdict",
+    "classify_replay_eligibility",
+]
+
+
+class ReplayEligibility(Enum):
+    """
+    What a journal's replayed state says about new mutations.
+
+    TWO MEMBERS, AND NO THIRD IS COMING. A "degraded" or "partial" member
+    would be a per-symbol or per-intent policy, and the reasons that is
+    wrong are in the module docstring. The VALUE is the stable token,
+    matching every other enum in this layer: if a verdict is ever logged,
+    `.value` is what may be written, never `.name` and never `str(...)`.
+    """
+
+    #: The journal records no outstanding reconciliation obligation.
+    SAFE_TO_MUTATE = "safe_to_mutate"
+    #: At least one intent's outcome was never established. New mutations
+    #: must wait until those are resolved against the broker.
+    RECONCILIATION_REQUIRED = "reconciliation_required"
+
+
+class ReplayEligibilityVerdict(NamedTuple):
+    """
+    The classification, and the identities that produced it.
+
+    IMMUTABLE, AND CARRYING NO AUTHORITY OF ITS OWN. It holds no session, no
+    writer, no replay object and no permit, so it cannot be used to append a
+    record, grant a permit, open a journal or reach a broker. It is evidence
+    about a journal, not a handle on one -- which is why a caller may pass
+    it around freely without passing along the ability to act.
+
+    `blocking_client_order_ids` is EXACTLY what replay reported, in replay's
+    own order, with no normalisation of any kind. These strings address real
+    broker orders: trimming, re-casing or re-encoding one would produce an
+    identity that looks similar and addresses nothing.
+    """
+
+    #: SAFE_TO_MUTATE or RECONCILIATION_REQUIRED.
+    eligibility: ReplayEligibility
+    #: The unresolved identities, empty iff SAFE_TO_MUTATE.
+    blocking_client_order_ids: Tuple[str, ...] = ()
+
+
+def classify_replay_eligibility(
+    session: JournalSession,
+) -> ReplayEligibilityVerdict:
+    """
+    Classify *session*'s replayed state. Reads only; changes nothing.
+
+    OBSERVATIONALLY PURE. No byte is written, no sequence advances, no lock
+    moves, no file is created and no broker is contacted. Calling this twice
+    returns the same verdict and leaves the journal exactly as it was.
+
+    PROVENANCE IS CHECKED, NOT ASSUMED. `JournalSession` is a NamedTuple, so
+    `isinstance` alone admits a hand-built one that `open_journal_session`
+    would never have returned -- a CREATED origin carrying a replay, say,
+    which would let a journal with real history be classified through the
+    empty-journal branch. `validate()` is what refuses that, and it is
+    called before any field is read.
+
+    THE WRITER'S STATE IS DELIBERATELY NOT CONSULTED. Whether the writer is
+    READY, POISONED or CLOSED is a different question from whether the
+    journal records unfinished business, and it is one the writer answers
+    for itself under the same lock as each append. Reading it here would be
+    a snapshot that is stale the moment it is taken.
+
+    Args:
+        session: An already-open, already-validated `JournalSession`. This
+            function neither opens nor closes one.
+
+    Returns:
+        ReplayEligibilityVerdict: SAFE_TO_MUTATE with no blocking ids, or
+        RECONCILIATION_REQUIRED with the exact identities replay reported.
+
+    Raises:
+        TypeError: *session* is not a `JournalSession`.
+        MutationJournalError: the session's origin and replay disagree, or
+            its writer is not a real journal writer.
+    """
+    if not isinstance(session, JournalSession):
+        raise TypeError(
+            f"session must be a JournalSession, got {session!r} of type "
+            f"{type(session).__name__}. This gate classifies an "
+            f"already-open session; it never obtains one."
+        )
+
+    # Refuses a forged session before any field of it is trusted.
+    session.validate()
+
+    replay = session.replay
+    if replay is None:
+        # A CREATED journal, which `validate()` has just confirmed is the
+        # only origin allowed to carry no replay. A journal this process
+        # just created has no history, so it can owe nothing.
+        return ReplayEligibilityVerdict(
+            eligibility=ReplayEligibility.SAFE_TO_MUTATE,
+            blocking_client_order_ids=(),
+        )
+
+    blocking = replay.reconciliation
+    if not blocking:
+        return ReplayEligibilityVerdict(
+            eligibility=ReplayEligibility.SAFE_TO_MUTATE,
+            blocking_client_order_ids=(),
+        )
+
+    # Passed through verbatim. Replay decided which intents owe a
+    # reconciliation; re-deciding that here would be a second opinion on a
+    # question already answered by the layer that read the bytes.
+    return ReplayEligibilityVerdict(
+        eligibility=ReplayEligibility.RECONCILIATION_REQUIRED,
+        blocking_client_order_ids=tuple(blocking),
+    )

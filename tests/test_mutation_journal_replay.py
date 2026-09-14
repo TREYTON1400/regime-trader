@@ -1270,11 +1270,12 @@ class TestNoWiring:
                     mod = node.names[0].name
                 if mod and "mutation_journal_session" in mod:
                     consumers.append(path.name)
-        # F17-5: exactly two consumers, both deliberate and both unwired --
-        # the executor takes the TYPE only, and the submission boundary
-        # appends through it. Pinning the exact list keeps a third from
-        # arriving unnoticed.
-        assert consumers == ["order_executor.py",
+        # F17-5: exactly three consumers, all deliberate and all unwired --
+        # the executor takes the TYPE only, the submission boundary appends
+        # through it, and the replay gate only READS `session.replay`.
+        # Pinning the exact list keeps a fourth from arriving unnoticed.
+        assert consumers == ["mutation_replay_gate.py",
+                             "order_executor.py",
                              "submission_boundary.py"], consumers
 
     def test_80_order_executor_untouched(self):

@@ -938,12 +938,13 @@ class TestNotWired:
             return {n for n, deps in graph.items() if target in deps}
         assert consumers("mutation_journal_replay") == {
             "mutation_journal_session"}, sorted(consumers("mutation_journal_replay"))
-        # F17-5: the session has exactly two consumers -- the executor,
-        # which takes the TYPE only, and the unwired submission boundary,
-        # which appends through it. Pinned exactly, so a third cannot arrive
-        # unnoticed.
+        # F17-5: the session has exactly three consumers -- the executor,
+        # which takes the TYPE only; the unwired submission boundary, which
+        # appends through it; and the unwired replay gate, which only reads
+        # `replay`. Pinned exactly, so a fourth cannot arrive unnoticed.
         assert consumers("mutation_journal_session") == {
-            "order_executor", "submission_boundary"}, \
+            "order_executor", "submission_boundary",
+            "mutation_replay_gate"}, \
             sorted(consumers("mutation_journal_session"))
 
     def test_51_f17_remains_open(self):

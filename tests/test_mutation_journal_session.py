@@ -1054,12 +1054,14 @@ class TestNoWiring:
                     mod = node.names[0].name
                 if mod and "mutation_journal_session" in mod:
                     importers.append(path.name)
-        # F17-5: exactly two production importers, both unwired.
+        # F17-5: exactly three production importers, all unwired.
         # `order_executor` takes the TYPE only -- `test_59` pins that no
         # session CAPABILITY is used from it. `submission_boundary` is the
-        # first module authorised to USE one, and has zero production
-        # callers of its own.
-        assert importers == ["order_executor.py",
+        # first module authorised to USE one. `mutation_replay_gate` only
+        # CLASSIFIES one: it reads `replay` and appends nothing. All three
+        # have zero production callers of their own.
+        assert importers == ["mutation_replay_gate.py",
+                             "order_executor.py",
                              "submission_boundary.py"], importers
 
     def test_56_entry_points_do_not_import_the_session(self):
