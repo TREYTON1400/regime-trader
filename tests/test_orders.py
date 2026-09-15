@@ -1064,3 +1064,184 @@ class TestLiveConfirmationHardening:
 
             assert client._paper is False
             assert MockTC.call_args.kwargs["paper"] is False
+
+
+# ---------------------------------------------------------------------------
+# F17 precursor: the public resolved-mode accessor
+#
+# WHY A DEDICATED CLASS. `TestTradingModeResolution` above owns the POLICY --
+# how config and `ALPACA_PAPER` combine into a decision. These tests own the
+# SURFACE: that the decision, once made, can be read from outside this class
+# without reaching for `_paper`, and that reading it changes nothing. Keeping
+# them apart means a policy change breaks the policy tests and an API change
+# breaks these, rather than a single failure meaning either.
+# ---------------------------------------------------------------------------
+
+def _client(monkeypatch, *, paper: bool, env=None):
+    """
+    Build an `AlpacaClient` through the established mocked path.
+
+    Mirrors `TestAlpacaClientInit` exactly -- patched SDK clients, a valid
+    transport seam, an unblocked account -- so these tests exercise the real
+    `__init__` resolution rather than a hand-set attribute. No socket is ever
+    opened: every SDK constructor is patched and `get_account` is a mock.
+    """
+    monkeypatch.setenv("ALPACA_API_KEY", PAPER_KEY if paper else LIVE_KEY)
+    monkeypatch.setenv("ALPACA_SECRET_KEY", TEST_SECRET)
+    if env is None:
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
+    else:
+        monkeypatch.setenv("ALPACA_PAPER", env)
+
+    stack = [patch("core.alpaca_client.TradingClient"),
+             patch("core.alpaca_client.StockHistoricalDataClient"),
+             patch("core.alpaca_client.CryptoHistoricalDataClient")]
+    entered = [c.__enter__() for c in stack]
+    MockTC = entered[0]
+    _valid_sdk_transport(MockTC)
+    acct = MagicMock(trading_blocked=False, account_blocked=False)
+    MockTC.return_value.get_account.return_value = acct
+    try:
+        if paper:
+            client = AlpacaClient({"broker": {"paper_trading": True}})
+        else:
+            with patch("builtins.input",
+                       return_value=AlpacaClient.LIVE_CONFIRMATION), \
+                 patch("sys.stdin") as mock_stdin:
+                mock_stdin.isatty.return_value = True
+                client = AlpacaClient({"broker": {"paper_trading": False}})
+        return client, MockTC
+    finally:
+        for c in reversed(stack):
+            c.__exit__(None, None, None)
+
+
+class TestResolvedModeAccessor:
+
+    def test_paper_client_reports_true(self, monkeypatch):
+        client, _ = _client(monkeypatch, paper=True)
+        assert client.is_paper is True
+
+    def test_live_client_reports_false(self, monkeypatch):
+        """
+        A LIVE-resolved client reports False. Built through the real
+        confirmation path with a patched TTY -- never a real live broker,
+        and never an interactively satisfied prompt.
+        """
+        client, _ = _client(monkeypatch, paper=False)
+        assert client.is_paper is False
+
+    def test_the_accessor_cannot_drift_from_the_resolution(self, monkeypatch):
+        """
+        PROVENANCE. The public surface returns the very value `__init__`
+        resolved -- not a recomputation that happens to agree today. This is
+        the one place a private read is warranted, because the claim IS
+        about the private value.
+        """
+        for paper in (True, False):
+            client, _ = _client(monkeypatch, paper=paper)
+            assert client.is_paper is client._paper
+
+    def test_the_env_override_is_visible_through_the_accessor(self, monkeypatch):
+        """
+        `ALPACA_PAPER` and `broker.paper_trading` are INDEPENDENT inputs, so
+        the accessor must report the resolution rather than the config key.
+        Config says paper and the environment agrees -- the interesting
+        disagreement case is refused at construction by
+        `_resolve_trading_mode` and is covered by its own tests.
+        """
+        client, _ = _client(monkeypatch, paper=True, env="true")
+        assert client.is_paper is True
+
+    def test_the_return_is_exactly_a_bool(self, monkeypatch):
+        """
+        EXACT TYPE, NOT TRUTHINESS. The startup bootstrap will use this as a
+        structural gate (`is True`), so a truthy string or an int would pass
+        a naive check while meaning something else entirely.
+        """
+        client, _ = _client(monkeypatch, paper=True)
+        assert type(client.is_paper) is bool
+
+    def test_it_is_read_only(self, monkeypatch):
+        """
+        No setter. Assignment must fail rather than silently rebind the
+        mode on a live client.
+        """
+        client, _ = _client(monkeypatch, paper=True)
+        assert type(client).is_paper.fset is None
+        with pytest.raises(AttributeError):
+            client.is_paper = False
+        assert client.is_paper is True
+
+    def test_it_does_not_re_resolve(self, monkeypatch):
+        """
+        LOAD-BEARING. A second derivation would be a second mode policy.
+        Both resolution helpers are replaced with detonators AFTER
+        construction; reading the property must not reach either.
+        """
+        client, _ = _client(monkeypatch, paper=True)
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("the accessor re-resolved the trading mode")
+
+        monkeypatch.setattr(AlpacaClient, "_parse_env_paper",
+                            classmethod(_boom))
+        monkeypatch.setattr(AlpacaClient, "_resolve_trading_mode",
+                            staticmethod(_boom))
+        assert client.is_paper is True
+
+    def test_it_ignores_the_environment_after_construction(self, monkeypatch):
+        """
+        The resolution is a fact about a moment. Changing `ALPACA_PAPER`
+        afterwards must not retroactively change what this client is.
+        """
+        client, _ = _client(monkeypatch, paper=True)
+        monkeypatch.setenv("ALPACA_PAPER", "false")
+        assert client.is_paper is True
+
+    def test_it_makes_no_broker_call(self, monkeypatch):
+        """
+        Reading a retained value must not touch the SDK. The health check's
+        own `get_account` happened during construction; the count must not
+        move afterwards.
+        """
+        client, MockTC = _client(monkeypatch, paper=True)
+        before = MockTC.return_value.get_account.call_count
+        for _ in range(5):
+            client.is_paper
+        assert MockTC.return_value.get_account.call_count == before
+        MockTC.return_value.get_positions.assert_not_called()
+
+    def test_an_unresolved_client_refuses_rather_than_defaulting(self):
+        """
+        Only reachable on a client whose `__init__` did not complete. Either
+        default would be a claim about where orders would go, so it raises --
+        matching `account_identity()`, which refuses the same way.
+        """
+        orphan = AlpacaClient.__new__(AlpacaClient)
+        with pytest.raises(RuntimeError, match="trading mode is unavailable"):
+            orphan.is_paper
+
+    def test_a_non_bool_mode_is_refused(self, monkeypatch):
+        """
+        The exact-type guarantee is enforced, not assumed: a truthy string
+        must not be reported as paper.
+        """
+        client, _ = _client(monkeypatch, paper=True)
+        monkeypatch.setattr(client, "_paper", "paper", raising=False)
+        with pytest.raises(RuntimeError, match="trading mode is unavailable"):
+            client.is_paper
+
+    def test_the_accessor_carries_no_authority_semantics(self):
+        """
+        STRUCTURAL. It reports client mode and nothing else -- no journal,
+        no runtime, no authority, no GO-LIVE state.
+        """
+        import inspect
+        src = inspect.getsource(AlpacaClient.is_paper.fget)
+        body = src.split('"""')[-1]
+        for forbidden in ("MutationRuntime", "MutationAuthority", "JournalMode",
+                          "open_journal_session", "allow_create",
+                          "provisioning", "OrderExecutor", "GO-LIVE",
+                          "environ", "getenv", "config"):
+            assert forbidden not in body, forbidden

@@ -872,6 +872,62 @@ class AlpacaClient:
             str(account.status),
         )
 
+    @property
+    def is_paper(self) -> bool:
+        """
+        Whether this client RESOLVED to paper trading. Read-only.
+
+        IT REPORTS, IT DOES NOT DECIDE. The answer was settled once in
+        `__init__` by `_resolve_trading_mode`, from two independent inputs --
+        `broker.paper_trading` and `ALPACA_PAPER` -- which that method
+        refuses to reconcile silently when they disagree. Nothing here
+        re-reads config, re-reads the environment, re-runs either helper,
+        inspects a base URL or an SDK client type, or contacts the broker.
+        A second derivation would be a second mode policy, free to drift
+        from the first after a change to either input.
+
+        WHY THIS EXISTS AT ALL. Audit F17 needs the resolved mode at two
+        places outside this class -- journal provisioning, and the startup
+        bootstrap that will follow -- and until now the only way to reach it
+        was `client._paper`. One private read was a defensible exception;
+        two would make private coupling the pattern rather than the
+        exception, and a renamed attribute would then break callers this
+        class cannot see.
+
+        WHY `is_paper` AND NOT `paper_trading`. `broker.paper_trading` is
+        the config KEY, an INPUT to the resolution. A property sharing that
+        name would read like the setting rather than the outcome, and the
+        two differ exactly when it matters most -- when `ALPACA_PAPER`
+        disagrees with the file. This name says what the client IS, not
+        what was asked for.
+
+        IT IS NOT AN AUTHORIZATION. `is_paper is False` means this client
+        talks to the live endpoint; it does not mean live trading is
+        approved, that a live journal exists, or that any mutation
+        authority has been granted. Those are separate questions owned
+        elsewhere, and GO-LIVE remains unapproved regardless of this value.
+
+        Returns:
+            bool: True for paper, False for live. Always exactly a `bool`,
+                so a caller may use it as a structural gate rather than as a
+                truthiness test.
+
+        Raises:
+            RuntimeError: the trading mode was never resolved -- reachable
+                only on a client whose `__init__` did not complete. Refused
+                rather than guessed, because either default would itself be
+                a claim about where orders would go.
+        """
+        resolved = getattr(self, "_paper", None)
+        if not isinstance(resolved, bool):
+            raise RuntimeError(
+                "trading mode is unavailable: this client did not finish "
+                "resolving one. Refusing to report a mode rather than "
+                "returning a default, because either default would be a "
+                "claim about where orders would go."
+            )
+        return resolved
+
     def account_identity(self) -> str:
         """
         The stable account identifier captured during the health check.
