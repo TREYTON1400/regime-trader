@@ -1318,8 +1318,17 @@ class TestApiAndWiring:
         """
         importers = {name for name, deps in _core_import_graph().items()
                      if "mutation_journal" in deps}
-        assert importers == {"mutation_journal_replay",
-                             "mutation_journal_session"}, sorted(importers)
+        # A THIRD PERMITTED IMPORTER, ADDED THE SAME WAY: ONE AT A TIME AND
+        # ONLY ONCE IT EXISTS. `mutation_journal_provisioning` imports the
+        # writer module for `JournalMode`, `default_journal_path` and
+        # `account_fingerprint` -- to resolve the path it will create and to
+        # check the binding afterwards. It never calls `create` itself; it
+        # goes through `open_journal_session` like every other caller. It is
+        # also unwired from anything that trades, which `test_75c` asserts.
+        expected = {"mutation_journal_replay", "mutation_journal_session"}
+        if tw.provisioning_module_exists():
+            expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
+        assert importers == expected, sorted(importers)
 
     def test_75c_the_journal_layer_ends_in_a_leaf(self):
         """
@@ -1355,6 +1364,15 @@ class TestApiAndWiring:
                     "mutation_replay_gate"}
         if tw.composition_root_exists():
             expected.add(pathlib.Path(tw.COMPOSITION_ROOT).stem)
+        # THE PROVISIONING MODULE IS A FIFTH, DELIBERATE CONSUMER -- but
+        # only once it exists. `core/mutation_journal_provisioning.py` is
+        # the one production module permitted to CREATE a journal, so it
+        # must name both the session factory and the writer's path and
+        # fingerprint helpers. Admitted conditionally, through the same
+        # authority `test_55` uses, so this census still pins the exact
+        # consumer set on either side of that module being authored.
+        if tw.provisioning_module_exists():
+            expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

@@ -1285,6 +1285,12 @@ class TestNoWiring:
                     "submission_boundary.py"]
         if tw.composition_root_exists():
             expected.append(tw.COMPOSITION_ROOT)
+        # THE PROVISIONING MODULE IS A FIFTH, DELIBERATE CONSUMER once it
+        # exists: creating the first journal is its purpose, so it must
+        # import the session factory. Admitted through the same authority,
+        # so this census still pins the exact leaf shape either side of it.
+        if tw.provisioning_module_exists():
+            expected.append(tw.PROVISIONING_MODULE)
         assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):

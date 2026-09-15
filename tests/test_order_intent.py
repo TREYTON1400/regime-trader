@@ -955,6 +955,15 @@ class TestNotWired:
                     "mutation_replay_gate"}
         if tw.composition_root_exists():
             expected.add(pathlib.Path(tw.COMPOSITION_ROOT).stem)
+        # THE PROVISIONING MODULE IS A FIFTH, DELIBERATE CONSUMER -- but
+        # only once it exists. `core/mutation_journal_provisioning.py` is
+        # the one production module permitted to CREATE a journal, so it
+        # must name both the session factory and the writer's path and
+        # fingerprint helpers. Admitted conditionally, through the same
+        # authority `test_55` uses, so this census still pins the exact
+        # consumer set on either side of that module being authored.
+        if tw.provisioning_module_exists():
+            expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

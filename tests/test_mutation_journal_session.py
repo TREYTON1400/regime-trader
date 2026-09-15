@@ -1080,6 +1080,14 @@ class TestNoWiring:
         expected = set(self.SESSION_IMPORTERS)
         if tw.composition_root_exists():
             expected.add(tw.COMPOSITION_ROOT)
+        # THE PROVISIONING MODULE IS A FIFTH, DELIBERATE CONSUMER once it
+        # exists: it imports the session module for `open_journal_session`
+        # and `JournalOrigin`, because creating the first journal is its
+        # entire purpose. Admitted through the same conditional authority
+        # the composition root uses, so the base list stays pinned by
+        # value in `test_55a` and this census still catches a SIXTH.
+        if tw.provisioning_module_exists():
+            expected.add(tw.PROVISIONING_MODULE)
         assert importers == sorted(expected), importers
 
     def test_55a_the_session_importer_list_is_pinned_by_value(self):

@@ -94,6 +94,29 @@ COMPOSITION_ROOT = "mutation_runtime.py"
 #: The same module, as a repository-relative path.
 COMPOSITION_ROOT_REL = "core/" + COMPOSITION_ROOT
 
+#: The ONE reviewed first-run provisioning module, on the same terms as the
+#: composition root above: a LITERAL, never discovered by scanning the tree.
+#:
+#: WHY IT NEEDS A NAME HERE AT ALL. It is a DELIBERATE consumer of both the
+#: journal writer and the journal session -- it must name `JournalMode`,
+#: `default_journal_path` and `account_fingerprint` to resolve a path and
+#: check a binding, and `open_journal_session` to create one. Several
+#: censuses in this layer pin the EXACT set of such consumers, and a fifth
+#: arriving unnoticed is precisely what they exist to catch. Admitting it
+#: CONDITIONALLY, from one constant, is what keeps those censuses honest
+#: about the leaf shape both before and after this module was authored,
+#: without any of them hard-coding the name.
+#:
+#: BEING NAMED HERE GRANTS NOTHING ELSE. It is not a composition root and it
+#: gains no exemption from category C: it may not be imported by ordinary
+#: startup, may not construct a mutation primitive, and may not reach a
+#: broker mutation. Those are asserted in
+#: `tests/test_mutation_journal_provisioning.py`, not here.
+PROVISIONING_MODULE = "mutation_journal_provisioning.py"
+
+#: The same module, as a repository-relative path.
+PROVISIONING_MODULE_REL = "core/" + PROVISIONING_MODULE
+
 #: Category C. Named individually so that editing any one of them fires a
 #: tripwire, rather than relying on a rule about where files live.
 RUNTIME_WIRING_MODULES = (
@@ -325,6 +348,23 @@ def composition_root_tree():
     if not composition_root_exists():
         return None
     return parse(composition_root_path())
+
+
+def provisioning_module_path() -> pathlib.Path:
+    """Where the provisioning module lives, whether or not it exists yet."""
+    return repo_root() / PROVISIONING_MODULE_REL
+
+
+def provisioning_module_exists() -> bool:
+    """
+    Whether the reviewed first-run provisioning module has been authored.
+
+    SAME DISCIPLINE AS `composition_root_exists`. The consumer censuses that
+    name it are pinned by value by meta-tests that do not depend on the file
+    being present, so this may only ADD a known consumer to a known set --
+    it can never be used to empty one.
+    """
+    return provisioning_module_path().is_file()
 
 
 # ---------------------------------------------------------------------------
