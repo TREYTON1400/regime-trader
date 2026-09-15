@@ -65,6 +65,7 @@ from core.mutation_journal_replay import (
     resume_journal,
 )
 from core.order_intent import IntentKind, new_intent
+from tests import f17_tripwire as tw
 
 ACCOUNT_A = "7b2f1e04-9a1c-4c1f-8a3e-5d9b2c6f1a77"
 ACCOUNT_B = "1c9d3a55-2b6e-4f80-9d11-8e7a4c2b0f31"
@@ -1274,9 +1275,17 @@ class TestNoWiring:
         # the executor takes the TYPE only, the submission boundary appends
         # through it, and the replay gate only READS `session.replay`.
         # Pinning the exact list keeps a fourth from arriving unnoticed.
-        assert consumers == ["mutation_replay_gate.py",
-                             "order_executor.py",
-                             "submission_boundary.py"], consumers
+        # THE COMPOSITION ROOT IS A FOURTH, DELIBERATE CONSUMER once it
+        # exists: it imports the session module to name `JournalSession`
+        # for its own exact-type provenance check. Admitted conditionally,
+        # through the same authority `test_55` uses, so this census still
+        # pins the three-consumer leaf shape while the root is absent.
+        expected = ["mutation_replay_gate.py",
+                    "order_executor.py",
+                    "submission_boundary.py"]
+        if tw.composition_root_exists():
+            expected.append(tw.COMPOSITION_ROOT)
+        assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):
         """

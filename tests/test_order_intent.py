@@ -39,6 +39,7 @@ from core.order_intent import (
     encode_client_order_id,
     new_intent,
 )
+from tests import f17_tripwire as tw
 
 # A fixed, canonical uuid4 text. Hardcoded rather than generated so every
 # assertion below is reproducible byte-for-byte across runs and machines.
@@ -942,9 +943,19 @@ class TestNotWired:
         # which takes the TYPE only; the unwired submission boundary, which
         # appends through it; and the unwired replay gate, which only reads
         # `replay`. Pinned exactly, so a fourth cannot arrive unnoticed.
-        assert consumers("mutation_journal_session") == {
-            "order_executor", "submission_boundary",
-            "mutation_replay_gate"}, \
+        # THE COMPOSITION ROOT IS A FOURTH, DELIBERATE CONSUMER -- but only
+        # once it exists. `core/mutation_runtime.py` imports the session
+        # module to name `JournalSession` for its own exact-type provenance
+        # check, which the pushed tripwire model both authorises and
+        # requires. Admitting it CONDITIONALLY is what keeps this census
+        # honest about the leaf shape before the root is written, and
+        # `tw.composition_root_exists()` is the one authority on that
+        # question -- the same one `test_55` already uses.
+        expected = {"order_executor", "submission_boundary",
+                    "mutation_replay_gate"}
+        if tw.composition_root_exists():
+            expected.add(pathlib.Path(tw.COMPOSITION_ROOT).stem)
+        assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 
     def test_51_f17_remains_open(self):

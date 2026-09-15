@@ -1,0 +1,243 @@
+"""
+mutation_runtime.py
+
+The one process-local composition root for the F17 mutation-safety stack.
+
+WHAT THIS OWNS. Exactly one thing: assembling already-reviewed primitives
+around ONE already-open `JournalSession`, and deciding -- by construction,
+not by caller discipline -- whether a mutation authority may exist at all.
+
+THE INVARIANT THIS CLASS EXISTS FOR.
+
+    A `MutationAuthority` exists IF AND ONLY IF the replay gate reported
+    SAFE_TO_MUTATE for the exact session that was injected.
+
+That is enforced structurally: the runtime classifies the session ITSELF
+rather than accepting a verdict, so no caller can present a forged one; and
+when reconciliation is owed it constructs no authority and therefore no
+lease manager, which makes mutation admission impossible rather than merely
+refused. There is no object to ask.
+
+EXACT TYPE, AND THIS IS THE THIRD LAYER OF IT. `classify_replay_eligibility`
+and `SubmissionBoundary` each independently require `type(x) is
+JournalSession`, because a SUBCLASS satisfies `isinstance` while being free
+to carry any origin its author chose -- a coherent `Forged(writer, CREATED,
+None)` passes `validate()` and turned an unresolved journal into
+SAFE_TO_MUTATE before those two boundaries were hardened. This constructor
+repeats the check rather than leaning on them: a container that trusted its
+collaborators to validate its own input would be relying on the order in
+which it happens to call them.
+
+WHAT THIS DOES NOT OWN, and every one of these is a later, separately
+reviewed slice. Journal bootstrap -- it neither resolves a path, nor opens,
+creates or resumes a journal, and `allow_create` is a question it never
+sees. Account identity and paper/live mode -- both already bound into the
+injected journal's own header, and re-deciding either here would be a second
+policy free to drift from the first. Reconciliation. Broker transport. The
+orchestrator and the order executor. Configuration and the environment.
+
+IT ADDS NO POLICY OF ITS OWN. In particular it does not read `origin`,
+`replay` or the blocking identities to form a second opinion about
+eligibility: `classify_replay_eligibility` is the sole authority on that
+question, and a container that re-derived the answer would be a second
+implementation of the policy, free to disagree with the first after a state
+model change.
+
+UNWIRED BY DESIGN (this slice). Nothing in production imports or constructs
+this; a census test pins ZERO production consumers. It is landed on its own
+so the composition -- and the iff invariant above -- is settled and reviewed
+before startup depends on it.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from core.mutation_authority import MutationAuthority
+from core.mutation_journal_session import JournalSession
+from core.mutation_lease import MutationLeaseManager
+from core.mutation_replay_gate import (
+    ReplayEligibility,
+    ReplayEligibilityVerdict,
+    classify_replay_eligibility,
+)
+from core.submission_boundary import SubmissionBoundary
+from core.submission_permit import SubmissionPermitRegistry
+
+__all__ = ["MutationRuntime"]
+
+
+class MutationRuntime:
+    """
+    One process's assembled mutation-safety stack, or the refusal of one.
+
+    PER INSTANCE, NEVER CLASS-LEVEL, matching every primitive it composes.
+    Two runtimes built over two sessions share nothing: separate registries,
+    separate boundaries, separate authorities. A module-level singleton would
+    make that false in tests and, worse, would survive re-instantiation in
+    production.
+
+    ONE EPOCH, AND NO WAY TO START A SECOND. The authority and the lease
+    manager are created once, in `__init__`, or never. There is no re-grant,
+    no rearm, no reclassify-and-resume: once an authority is revoked, this
+    process is done mutating, and recovery is a restart whose fresh replay
+    either clears or does not. Adding a second epoch here would need the
+    runtime to swap objects that an injected consumer may still hold.
+
+    THE OBJECTS ARE EXPOSED READ-ONLY because later wiring needs to reach
+    them, not because anything may replace them. There is deliberately no
+    setter, no `grant`, no `reconcile`, and no wrapper around
+    `SubmissionBoundary.submit` -- the outcome of a mutation is trading
+    semantics this container does not know and must not learn.
+    """
+
+    def __init__(self, *, session: JournalSession) -> None:
+        """
+        Compose the safety stack around *session*, or refuse to.
+
+        THE ORDER IS THE SAFETY PROPERTY:
+
+            exact-type check -> classify -> registry -> boundary
+                             -> [authority -> lease manager] iff SAFE
+
+        The type check is first so a substitute session never reaches the
+        classifier, never becomes a boundary's journal authority, and never
+        influences whether an authority is built. The authority is LAST so
+        it cannot come into existence over a half-assembled stack: if the
+        registry or the boundary raises, no authority was ever granted.
+
+        OWNERSHIP TRANSFERS ONLY ON SUCCESS. Until this method returns, the
+        session belongs to the caller and is neither closed nor altered --
+        a rejected subclass in particular is left exactly as it arrived. A
+        constructor that tidied up after itself would be closing a resource
+        its caller still owns and may still need.
+
+        Args:
+            session: An already-open `JournalSession`, obtained by the
+                caller. Keyword-only, required. Never opened here.
+
+        Raises:
+            TypeError: *session* is not EXACTLY a `JournalSession`.
+            MutationJournalError: the session's origin and replay disagree
+                (raised by the gate's own `validate()`).
+        """
+        if type(session) is not JournalSession:
+            raise TypeError(
+                f"session must be exactly a JournalSession, got {session!r} "
+                f"of type {type(session).__name__}. The runtime composes an "
+                f"already-open session; it never obtains one, and a subclass "
+                f"is not one -- it can carry any origin its author chose."
+            )
+
+        # THE VERDICT IS COMPUTED HERE, NOT ACCEPTED. There is deliberately
+        # no `replay_verdict` parameter: a caller able to supply one could
+        # supply SAFE_TO_MUTATE, and the iff invariant would become caller
+        # discipline instead of a property of construction.
+        verdict: ReplayEligibilityVerdict = classify_replay_eligibility(session)
+
+        registry = SubmissionPermitRegistry()
+        boundary = SubmissionBoundary(session, registry)
+
+        authority: Optional[MutationAuthority] = None
+        lease_manager: Optional[MutationLeaseManager] = None
+        if verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE:
+            # THE VERDICT IS THE EVIDENCE. It is the narrowest non-circular
+            # value that actually justified the grant, and it carries no
+            # session, writer or permit -- so passing it grants nothing.
+            authority = MutationAuthority(evidence=verdict)
+            lease_manager = MutationLeaseManager(authority=authority)
+
+        self._session: JournalSession = session
+        self._replay_verdict: ReplayEligibilityVerdict = verdict
+        self._permit_registry: SubmissionPermitRegistry = registry
+        self._submission_boundary: SubmissionBoundary = boundary
+        self._mutation_authority: Optional[MutationAuthority] = authority
+        self._mutation_lease_manager: Optional[MutationLeaseManager] = (
+            lease_manager)
+        self._closed: bool = False
+
+    # -- composed objects, read-only -------------------------------------
+
+    @property
+    def session(self) -> JournalSession:
+        """The exact session given, never a copy and never a substitute."""
+        return self._session
+
+    @property
+    def replay_verdict(self) -> ReplayEligibilityVerdict:
+        """
+        The gate's verdict for this session, as computed at construction.
+
+        STARTUP EVIDENCE, NOT A LIVE READ. It is not recomputed per access:
+        replay state cannot change under a process that holds the journal,
+        and re-asking would add a journal dependency to every property read.
+        """
+        return self._replay_verdict
+
+    @property
+    def permit_registry(self) -> SubmissionPermitRegistry:
+        """The process's one registry for this runtime. Never re-created."""
+        return self._permit_registry
+
+    @property
+    def submission_boundary(self) -> SubmissionBoundary:
+        """
+        The one boundary, holding this runtime's exact session and registry.
+
+        That pairing is the reason the boundary is built here rather than by
+        a caller: a boundary given a different session would write durable
+        bytes through a writer this runtime never classified, and one given
+        a private registry would know nothing of what the process has
+        already sent.
+        """
+        return self._submission_boundary
+
+    @property
+    def mutation_authority(self) -> Optional[MutationAuthority]:
+        """
+        This runtime's authority, or None when replay owes reconciliation.
+
+        `None` MEANS NEVER GRANTED, not "granted and revoked". A runtime
+        built over an unresolved journal has no authority object at all, so
+        there is nothing for a caller to ask and nothing to mistake for a
+        revoked-but-present one.
+        """
+        return self._mutation_authority
+
+    @property
+    def mutation_lease_manager(self) -> Optional[MutationLeaseManager]:
+        """
+        The lease manager over this runtime's authority, or None.
+
+        It is `None` exactly when `mutation_authority` is: a manager cannot
+        exist without an authority to ask, and its absence is what makes
+        mutation admission structurally impossible rather than merely
+        refused.
+        """
+        return self._mutation_lease_manager
+
+    # -- lifetime ---------------------------------------------------------
+
+    def close(self) -> None:
+        """
+        Release the journal this runtime took ownership of. Idempotent.
+
+        IT DOES NOT WAIT FOR A LEASE, and that is deliberate rather than an
+        oversight. A mutation already in flight is bounded only by the
+        broker transport timeout; making shutdown block behind it would add
+        a second unbounded wait to the exact path that needs to end. The
+        caller must stop mutation-producing work before closing -- this is a
+        resource-release call, not a quiescence barrier.
+
+        IT GRANTS NOTHING AND REVOKES NOTHING. Closing cleanly is not
+        evidence about anything: crash-correctness comes from each append
+        being durably fsynced before it is considered written, so replay
+        after a kill -9 is exactly as authoritative as replay after this.
+        Nothing here writes a marker saying otherwise.
+
+        No broker is contacted, no reconciliation is attempted, and nothing
+        is opened or created.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._session.close()

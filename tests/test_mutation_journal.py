@@ -71,6 +71,7 @@ from core.mutation_journal import (
     frame_record,
     payload_checksum,
 )
+from tests import f17_tripwire as tw
 
 import datetime as dt
 
@@ -1342,9 +1343,19 @@ class TestApiAndWiring:
         # replay and writes nothing. All three are unwired. Pinning the
         # exact set is what keeps a fourth, less deliberate consumer from
         # arriving unnoticed.
-        assert consumers("mutation_journal_session") == {
-            "order_executor", "submission_boundary",
-            "mutation_replay_gate"}, \
+        # THE COMPOSITION ROOT IS A FOURTH, DELIBERATE CONSUMER -- but only
+        # once it exists. `core/mutation_runtime.py` imports the session
+        # module to name `JournalSession` for its own exact-type provenance
+        # check, which the pushed tripwire model both authorises and
+        # requires. Admitting it CONDITIONALLY is what keeps this census
+        # honest about the leaf shape before the root is written, and
+        # `tw.composition_root_exists()` is the one authority on that
+        # question -- the same one `test_55` already uses.
+        expected = {"order_executor", "submission_boundary",
+                    "mutation_replay_gate"}
+        if tw.composition_root_exists():
+            expected.add(pathlib.Path(tw.COMPOSITION_ROOT).stem)
+        assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 
         for module in ("mutation_journal_replay", "mutation_journal_session"):
