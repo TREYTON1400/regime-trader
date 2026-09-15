@@ -117,6 +117,29 @@ PROVISIONING_MODULE = "mutation_journal_provisioning.py"
 #: The same module, as a repository-relative path.
 PROVISIONING_MODULE_REL = "core/" + PROVISIONING_MODULE
 
+#: The ONE reviewed startup-bootstrap helper, on the same terms as the two
+#: modules above: a LITERAL, never discovered by scanning.
+#:
+#: WHY IT NEEDS A NAME HERE. It is the FIRST sanctioned consumer of the
+#: composition root. `MutationRuntime` cannot obtain its own session -- that
+#: is the whole point of the category-B contract -- so something must open an
+#: existing journal and hand one over, and that something is necessarily a
+#: module that imports and constructs `MutationRuntime`. Until now the
+#: censuses said ZERO consumers; admitting exactly one, by name and only once
+#: it exists, is the same deliberate widening `COMPOSITION_ROOT` itself was.
+#:
+#: WHAT IT DOES NOT BUY. Being named here admits the bootstrap helper as a
+#: consumer of the runtime and of the journal session. It grants nothing
+#: else: the helper may not be imported by ordinary startup, may not create a
+#: journal, may not construct a mutation primitive directly, may not classify
+#: replay, and may not reach a broker mutation. Those remain asserted in
+#: `tests/test_mutation_bootstrap.py`, and the census of the helper's OWN
+#: consumers stays at zero until a reviewed wiring slice changes it.
+BOOTSTRAP_MODULE = "mutation_bootstrap.py"
+
+#: The same module, as a repository-relative path.
+BOOTSTRAP_MODULE_REL = "core/" + BOOTSTRAP_MODULE
+
 #: Category C. Named individually so that editing any one of them fires a
 #: tripwire, rather than relying on a rule about where files live.
 RUNTIME_WIRING_MODULES = (
@@ -365,6 +388,22 @@ def provisioning_module_exists() -> bool:
     it can never be used to empty one.
     """
     return provisioning_module_path().is_file()
+
+
+def bootstrap_module_path() -> pathlib.Path:
+    """Where the bootstrap helper lives, whether or not it exists yet."""
+    return repo_root() / BOOTSTRAP_MODULE_REL
+
+
+def bootstrap_module_exists() -> bool:
+    """
+    Whether the reviewed startup-bootstrap helper has been authored.
+
+    SAME DISCIPLINE AS THE TWO ABOVE: it may only ADD one known module to a
+    known set, never empty one, and every base set it widens stays pinned by
+    value by a meta-test that does not depend on this file being present.
+    """
+    return bootstrap_module_path().is_file()
 
 
 # ---------------------------------------------------------------------------

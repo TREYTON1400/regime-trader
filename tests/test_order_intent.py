@@ -964,6 +964,8 @@ class TestNotWired:
         # consumer set on either side of that module being authored.
         if tw.provisioning_module_exists():
             expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
+        if tw.bootstrap_module_exists():
+            expected.add(pathlib.Path(tw.BOOTSTRAP_MODULE).stem)
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

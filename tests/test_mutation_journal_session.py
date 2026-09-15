@@ -1088,6 +1088,12 @@ class TestNoWiring:
         # value in `test_55a` and this census still catches a SIXTH.
         if tw.provisioning_module_exists():
             expected.add(tw.PROVISIONING_MODULE)
+        # The bootstrap helper imports the session module for
+        # `open_journal_session` and `JournalOrigin`: opening the existing
+        # journal is its purpose. Same conditional authority, so a seventh
+        # importer still fires this census.
+        if tw.bootstrap_module_exists():
+            expected.add(tw.BOOTSTRAP_MODULE)
         assert importers == sorted(expected), importers
 
     def test_55a_the_session_importer_list_is_pinned_by_value(self):

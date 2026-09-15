@@ -32,6 +32,8 @@ import subprocess
 import sys
 
 import pytest
+
+from tests import f17_tripwire as tw
 import yaml
 
 from core.mutation_journal import (
@@ -1163,9 +1165,14 @@ class TestAllowCreateCensus:
             values = self._sites(rel)
             if values:
                 setters[rel] = values
-        assert setters == {
-            "core/mutation_journal_provisioning.py": ["True", "False"],
-        }, setters
+        # The bootstrap helper supplies `False` ONCE, once it exists: it
+        # opens an existing journal and may never create one. Provisioning
+        # remains the only production `True`, which is the claim this
+        # census actually makes.
+        expected = {"core/mutation_journal_provisioning.py": ["True", "False"]}
+        if tw.bootstrap_module_exists():
+            expected["core/" + tw.BOOTSTRAP_MODULE] = ["False"]
+        assert setters == expected, setters
 
     def test_65_no_entry_point_passes_allow_create(self):
         for rel in ("main.py", "streamlit_app.py"):

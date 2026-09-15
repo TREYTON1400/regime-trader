@@ -1893,11 +1893,18 @@ class TestCompositionRoot:
         module can import one, and the census still sweeps every production
         path rather than short-circuiting.
         """
-        importers = tw.offending_importers(
-            "mutation_runtime", {tw.COMPOSITION_ROOT})
+        # THE BOOTSTRAP HELPER IS THE ONE SANCTIONED CONSUMER, and only
+        # once it exists. `MutationRuntime` deliberately cannot obtain its
+        # own session, so something must open an existing journal and hand
+        # one over; that module necessarily imports and constructs the
+        # runtime. Admitted by name through the shared authority, so a
+        # SECOND consumer still fires this census.
+        allowed = {tw.COMPOSITION_ROOT}
+        if tw.bootstrap_module_exists():
+            allowed.add(tw.BOOTSTRAP_MODULE)
+        importers = tw.offending_importers("mutation_runtime", allowed)
         assert importers == [], importers
-        namers = tw.offending_references(
-            {tw.COMPOSITION_ROOT}, "MutationRuntime")
+        namers = tw.offending_references(allowed, "MutationRuntime")
         assert namers == [], namers
 
     def test_68_no_production_construction_site_for_the_runtime(self):
@@ -1906,8 +1913,14 @@ class TestCompositionRoot:
         instantiated its own container would be a production construction
         site wearing a different hat.
         """
+        # THE BOOTSTRAP HELPER IS THE ONE SANCTIONED CONSTRUCTION SITE once
+        # it exists -- composing the runtime is its entire purpose. The
+        # composition root itself is still forbidden from instantiating one.
+        allowed = set()
+        if tw.bootstrap_module_exists():
+            allowed.add(tw.BOOTSTRAP_MODULE)
         offenders = tw.offending_construction_sites(
-            frozenset(), "MutationRuntime")
+            frozenset(allowed), "MutationRuntime")
         assert offenders == [], offenders
 
     def test_69_the_named_runtime_wiring_modules_are_clean(self):

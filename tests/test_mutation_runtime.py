@@ -37,6 +37,8 @@ import pathlib
 
 import pytest
 
+from tests import f17_tripwire as tw
+
 import core.mutation_runtime as mutation_runtime
 from core.mutation_journal import JournalMode, MutationJournalWriter
 from core.mutation_journal_record import (
@@ -799,8 +801,14 @@ class TestStructure:
         paths = sorted((root / "core").glob("*.py"))
         paths += [root / "main.py", root / "streamlit_app.py"]
         offenders = []
+        # The bootstrap helper is the one sanctioned consumer once it
+        # exists; everything else must still be zero. Skipped by name
+        # through the shared authority rather than by a pattern.
+        sanctioned = {"mutation_runtime.py"}
+        if tw.bootstrap_module_exists():
+            sanctioned.add(tw.BOOTSTRAP_MODULE)
         for path in paths:
-            if not path.exists() or path.name == "mutation_runtime.py":
+            if not path.exists() or path.name in sanctioned:
                 continue
             tree = ast.parse(path.read_text())
             for node in ast.walk(tree):

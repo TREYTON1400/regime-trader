@@ -1328,6 +1328,11 @@ class TestApiAndWiring:
         expected = {"mutation_journal_replay", "mutation_journal_session"}
         if tw.provisioning_module_exists():
             expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
+        # A FOURTH PERMITTED IMPORTER, added the same way. The bootstrap
+        # helper names `JournalMode` and `default_journal_path` to resolve
+        # the journal it opens; it never calls `create`.
+        if tw.bootstrap_module_exists():
+            expected.add(pathlib.Path(tw.BOOTSTRAP_MODULE).stem)
         assert importers == expected, sorted(importers)
 
     def test_75c_the_journal_layer_ends_in_a_leaf(self):
@@ -1373,6 +1378,8 @@ class TestApiAndWiring:
         # consumer set on either side of that module being authored.
         if tw.provisioning_module_exists():
             expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
+        if tw.bootstrap_module_exists():
+            expected.add(pathlib.Path(tw.BOOTSTRAP_MODULE).stem)
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

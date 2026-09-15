@@ -1291,6 +1291,8 @@ class TestNoWiring:
         # so this census still pins the exact leaf shape either side of it.
         if tw.provisioning_module_exists():
             expected.append(tw.PROVISIONING_MODULE)
+        if tw.bootstrap_module_exists():
+            expected.append(tw.BOOTSTRAP_MODULE)
         assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):
