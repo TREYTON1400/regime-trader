@@ -115,12 +115,27 @@ def classify_replay_eligibility(
     moves, no file is created and no broker is contacted. Calling this twice
     returns the same verdict and leaves the journal exactly as it was.
 
-    PROVENANCE IS CHECKED, NOT ASSUMED. `JournalSession` is a NamedTuple, so
-    `isinstance` alone admits a hand-built one that `open_journal_session`
-    would never have returned -- a CREATED origin carrying a replay, say,
-    which would let a journal with real history be classified through the
+    PROVENANCE IS CHECKED, NOT ASSUMED, AND THE CHECK IS EXACT-TYPE.
+    `JournalSession` is a NamedTuple, so a hand-built one that
+    `open_journal_session` would never have returned -- a CREATED origin
+    carrying a replay, say -- must not be classified through the
     empty-journal branch. `validate()` is what refuses that, and it is
     called before any field is read.
+
+    WHY `type(...) is` AND NOT `isinstance`. An independent review showed
+    what `isinstance` costs here: a SUBCLASS satisfies it, and a subclass is
+    free to carry any origin its author likes. Given a genuine session whose
+    journal owes reconciliation,
+
+        class Forged(JournalSession): pass
+        classify_replay_eligibility(Forged(session.writer, CREATED, None))
+
+    returned SAFE_TO_MUTATE -- `validate()` sees a coherent CREATED session
+    and passes, because the object really is internally consistent; it is
+    simply not the session that was opened. No factory was called, so no
+    amount of guarding the constructors could have caught it. `type(...) is`
+    cannot be satisfied by a subclass at all, which closes the entire family
+    -- however the substitute type was spelled or bound.
 
     THE WRITER'S STATE IS DELIBERATELY NOT CONSULTED. Whether the writer is
     READY, POISONED or CLOSED is a different question from whether the
@@ -137,15 +152,18 @@ def classify_replay_eligibility(
         RECONCILIATION_REQUIRED with the exact identities replay reported.
 
     Raises:
-        TypeError: *session* is not a `JournalSession`.
+        TypeError: *session* is not EXACTLY a `JournalSession`. A subclass
+            is refused: it can satisfy every structural check while
+            carrying an origin the real session never had.
         MutationJournalError: the session's origin and replay disagree, or
             its writer is not a real journal writer.
     """
-    if not isinstance(session, JournalSession):
+    if type(session) is not JournalSession:
         raise TypeError(
-            f"session must be a JournalSession, got {session!r} of type "
-            f"{type(session).__name__}. This gate classifies an "
-            f"already-open session; it never obtains one."
+            f"session must be exactly a JournalSession, got {session!r} of "
+            f"type {type(session).__name__}. This gate classifies an "
+            f"already-open session; it never obtains one, and a subclass is "
+            f"not one -- it can carry any origin its author chose."
         )
 
     # Refuses a forged session before any field of it is trusted.

@@ -386,6 +386,81 @@ class TestProvenance:
                 SubmissionBoundary(forged, SubmissionPermitRegistry())
             assert session.writer.next_seq == before, "no record was written"
 
+    def test_08a_a_direct_subclass_is_refused_by_type(self, tmp_path):
+        """
+        `validate()` CANNOT BE WHAT REFUSES A SUBCLASS, which is why the
+        type check has to be exact.
+
+        `test_07` builds a NamedTuple whose origin and replay disagree, and
+        `validate()` catches it. A subclass needs no such inconsistency: it
+        can be built CREATED with `replay=None` -- perfectly coherent, and
+        `validate()` returns it happily. The only thing that distinguishes
+        it from the session the journal handed out is its TYPE.
+        """
+        with journal_session(tmp_path) as session:
+            class ForgedJournalSession(JournalSession):
+                pass
+
+            forged = ForgedJournalSession(session.writer,
+                                          JournalOrigin.CREATED, None)
+            assert isinstance(forged, JournalSession), (
+                "isinstance accepts the subclass -- that is the point")
+            assert forged.validate() is forged, (
+                "the subclass is coherent; validate() cannot refuse it")
+
+            with pytest.raises(TypeError) as excinfo:
+                SubmissionBoundary(forged, SubmissionPermitRegistry())
+            assert "exactly a JournalSession" in str(excinfo.value)
+
+    def test_08b_an_alias_bound_subclass_is_refused(self, tmp_path):
+        """
+        THE BINDING SPELLING IS IRRELEVANT AT RUNTIME. A tuple-unpack alias
+        defeats static base-resolution; `type(...) is` never looks at how
+        the base was named, so the whole family is refused by one rule.
+        """
+        with journal_session(tmp_path) as session:
+            (_Base,) = (JournalSession,)
+
+            class AliasForged(_Base):
+                pass
+
+            forged = AliasForged(session.writer, JournalOrigin.CREATED, None)
+            assert isinstance(forged, JournalSession)
+            with pytest.raises(TypeError):
+                SubmissionBoundary(forged, SubmissionPermitRegistry())
+
+    def test_08c_a_refused_subclass_is_never_retained(self, tmp_path):
+        """
+        REJECTION HAPPENS BEFORE THE SESSION IS STORED OR USED. The type
+        check is the first statement in `__init__`, so a refused subclass
+        never becomes `self._session` and never reaches the writer -- no
+        record is appended and the sequence does not move.
+        """
+        with journal_session(tmp_path) as session:
+            before = session.writer.next_seq
+
+            class ForgedJournalSession(JournalSession):
+                pass
+
+            forged = ForgedJournalSession(session.writer,
+                                          JournalOrigin.CREATED, None)
+            with pytest.raises(TypeError):
+                SubmissionBoundary(forged, SubmissionPermitRegistry())
+            assert session.writer.next_seq == before, "no record was written"
+
+    def test_08d_the_exact_session_is_still_accepted(self, tmp_path):
+        """
+        THE OTHER DIRECTION. Tightening provenance must not narrow the
+        accepted case: the genuine session is still taken, and taken
+        BY IDENTITY, not by copy.
+        """
+        with journal_session(tmp_path) as session:
+            registry = SubmissionPermitRegistry()
+            boundary = SubmissionBoundary(session, registry)
+            assert boundary.session is session
+            assert boundary.registry is registry
+            assert type(boundary.session) is JournalSession
+
     def test_09_validate_is_called_in_the_constructor(self):
         """Structural: `validate` is called, and inside `__init__`."""
         assert "validate" in _called()

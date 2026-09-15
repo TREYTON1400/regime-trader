@@ -396,12 +396,28 @@ class SubmissionBoundary:
         Take an already-open session and an existing registry.
 
         PROVENANCE IS CHECKED, NOT ASSUMED (closing the F17-5 injection
-        slice's deferred finding). `JournalSession` is a NamedTuple, so
-        `isinstance` alone admits a hand-built `JournalSession(writer,
-        CREATED, replay)` that `open_journal_session` would never have
-        returned. `validate()` is what rejects it, and this boundary is the
-        first consumer for which that matters: it is about to write durable
-        bytes through the writer that session carries.
+        slice's deferred finding). `JournalSession` is a NamedTuple, so a
+        hand-built `JournalSession(writer, CREATED, replay)` that
+        `open_journal_session` would never have returned must not become
+        this object's journal authority. `validate()` is what rejects it,
+        and this boundary is the first consumer for which that matters: it
+        is about to write durable bytes through the writer that session
+        carries.
+
+        THE SESSION CHECK IS EXACT-TYPE, NOT `isinstance`. A subclass
+        satisfies `isinstance` while being free to carry any origin and
+        replay its author chose, and `validate()` passes it because such an
+        object really is internally consistent -- it is simply not the
+        session that was opened. An independent review demonstrated the
+        same substitution defeating the replay gate outright. `type(...) is`
+        cannot be satisfied by a subclass, so this boundary and the gate now
+        refuse the substitute independently: two provenance checks, neither
+        relying on the other.
+
+        THE REGISTRY CHECK IS DELIBERATELY LEFT AS `isinstance`. That is a
+        different type with a different threat model -- a permit registry
+        carries no journal authority and cannot forge a replay verdict --
+        and tightening it is not this slice's business.
 
         WHAT IS DELIBERATELY NOT CHECKED. The writer's state. It can change
         between any check here and the append, and `_append_payload` calls
@@ -420,11 +436,12 @@ class SubmissionBoundary:
             TypeError: either dependency is of the wrong type.
             MutationJournalError: the session's origin and replay disagree.
         """
-        if not isinstance(session, JournalSession):
+        if type(session) is not JournalSession:
             raise TypeError(
-                f"session must be a JournalSession, got {session!r} of type "
-                f"{type(session).__name__}. The boundary receives an "
-                f"already-open session; it never obtains one."
+                f"session must be exactly a JournalSession, got {session!r} "
+                f"of type {type(session).__name__}. The boundary receives an "
+                f"already-open session; it never obtains one, and a subclass "
+                f"is not one -- it can carry any origin its author chose."
             )
         if not isinstance(registry, SubmissionPermitRegistry):
             raise TypeError(

@@ -541,6 +541,100 @@ class TestInputContract:
         finally:
             session.close()
 
+    def test_19a_a_direct_subclass_is_refused_by_type(self, tmp_path):
+        """
+        A SUBCLASS IS NOT THE SESSION THAT WAS OPENED, and `isinstance`
+        cannot tell the difference. Unlike `test_19`'s forged NamedTuple --
+        which `validate()` catches because its origin and replay disagree --
+        a subclass instance can be built INTERNALLY CONSISTENT: CREATED
+        origin, `replay=None`, nothing for `validate()` to object to. It
+        simply is not the object the journal handed out.
+
+        So the refusal has to come from the TYPE CHECK, before any field is
+        read, and this test pins that distinction: `isinstance` still says
+        yes, and the gate says no anyway.
+        """
+        _create(tmp_path).close()
+        session = _resume(tmp_path)
+        try:
+            class ForgedJournalSession(JournalSession):
+                pass
+
+            forged = ForgedJournalSession(session.writer,
+                                          JournalOrigin.CREATED, None)
+            assert isinstance(forged, JournalSession), (
+                "isinstance accepts the subclass -- that is the whole point")
+            assert forged.validate() is forged, (
+                "the subclass is internally consistent; validate() cannot "
+                "be what refuses it")
+
+            with pytest.raises(TypeError) as excinfo:
+                classify_replay_eligibility(forged)
+            assert "exactly a JournalSession" in str(excinfo.value)
+        finally:
+            session.close()
+
+    def test_19b_an_alias_bound_subclass_is_refused(self, tmp_path):
+        """
+        THE BINDING SPELLING IS IRRELEVANT AT RUNTIME. A tripwire review
+        found that a subclass could be declared through a tuple-unpack
+        alias that static base-resolution does not read:
+
+            (_Base,) = (JournalSession,)
+            class Forged(_Base): pass
+
+        `type(...) is` never looks at how the base was named, so the whole
+        family -- assignment, tuple-unpack, starred, walrus, `for`-target --
+        is refused by one rule. This test exists to pin that the fix is a
+        RUNTIME property, not a second static enumeration.
+        """
+        _create(tmp_path).close()
+        session = _resume(tmp_path)
+        try:
+            (_Base,) = (JournalSession,)
+
+            class AliasForged(_Base):
+                pass
+
+            forged = AliasForged(session.writer, JournalOrigin.CREATED, None)
+            assert isinstance(forged, JournalSession)
+            with pytest.raises(TypeError):
+                classify_replay_eligibility(forged)
+        finally:
+            session.close()
+
+    def test_19c_a_subclass_cannot_forge_safe_to_mutate(self, tmp_path):
+        """
+        THE SEMANTIC REGRESSION, AGAINST A REAL UNRESOLVED JOURNAL.
+
+        This is the behaviour the exact-type check exists to stop, and it
+        was demonstrated working before the fix: a journal carrying one
+        unresolved PREPARED intent classifies RECONCILIATION_REQUIRED, but
+        a subclass wrapping that same writer with a CREATED origin returned
+        SAFE_TO_MUTATE -- which downstream would have produced an ALLOWED
+        MutationAuthority over a journal that owes reconciliation.
+
+        The assertion is deliberately two-sided: the genuine session must
+        still report the blocking identity, and the substitute must RAISE
+        rather than return any verdict at all.
+        """
+        record = _write_history(tmp_path, lambda w: _prepare(w, TRADES[0]))
+        session = _resume(tmp_path)
+        try:
+            honest = classify_replay_eligibility(session)
+            assert honest.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+            assert honest.blocking_client_order_ids == (record.client_order_id,)
+
+            class ForgedJournalSession(JournalSession):
+                pass
+
+            forged = ForgedJournalSession(session.writer,
+                                          JournalOrigin.CREATED, None)
+            with pytest.raises(TypeError):
+                classify_replay_eligibility(forged)
+        finally:
+            session.close()
+
     def test_20_a_resumed_session_without_replay_is_refused(self, tmp_path):
         _create(tmp_path).close()
         session = _resume(tmp_path)
