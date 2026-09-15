@@ -56,6 +56,8 @@ from core.mutation_replay_gate import (
 )
 from core.order_intent import IntentKind, new_intent
 
+from tests import f17_tripwire as tw
+
 
 # ---------------------------------------------------------------------------
 # Offline guard
@@ -704,23 +706,26 @@ class TestStructuralBoundaries:
 
 class TestUnwired:
 
-    def test_33_no_production_module_imports_the_gate(self):
+    #: The gate defines the policy; the one reviewed composition root is the
+    #: only production module that may ask it. Startup does not yet ask it,
+    #: and that is what `test_35` and the composition-root dormancy tests in
+    #: `tests/test_mutation_authority.py` keep true.
+    GATE_IMPORTERS = frozenset({"mutation_replay_gate.py",
+                                tw.COMPOSITION_ROOT})
+
+    #: The only production module that may CALL the classifier.
+    GATE_CALL_SITES = frozenset({tw.COMPOSITION_ROOT})
+
+    def test_33_only_the_composition_root_imports_the_gate(self):
         """
-        LOAD-BEARING. The moment production imports this, the policy becomes
-        live without the startup review that must accompany it.
+        NARROWED, NOT DELETED. The moment a RUNTIME module imports this, the
+        policy becomes live without the startup review that must accompany
+        it -- and every runtime module is still refused. What changed is
+        that the container which classifies its own injected session is now
+        a reviewed, named exception rather than an unrepresentable one.
         """
-        offenders = []
-        for path in sorted((_repo_root() / "core").glob("*.py")):
-            if path.name == "mutation_replay_gate.py":
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                mod = None
-                if isinstance(node, ast.ImportFrom):
-                    mod = node.module
-                elif isinstance(node, ast.Import):
-                    mod = node.names[0].name
-                if mod and "mutation_replay_gate" in mod:
-                    offenders.append("%s:%d" % (path.name, node.lineno))
+        offenders = tw.offending_importers(
+            "mutation_replay_gate", self.GATE_IMPORTERS)
         assert offenders == [], offenders
 
     def test_34_no_entry_point_imports_the_gate(self):
@@ -737,17 +742,31 @@ class TestUnwired:
                               "ReplayEligibility"):
                 assert forbidden not in src, (rel, forbidden)
 
-    def test_36_no_production_call_site_exists(self):
-        offenders = []
-        for path in sorted((_repo_root() / "core").glob("*.py")):
-            if path.name == "mutation_replay_gate.py":
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                if (isinstance(node, ast.Call)
-                        and isinstance(node.func, ast.Name)
-                        and node.func.id == "classify_replay_eligibility"):
-                    offenders.append("%s:%d" % (path.name, node.lineno))
+    def test_36_only_the_composition_root_classifies(self):
+        """
+        THE CONTAINER CLASSIFIES ITS OWN INJECTED SESSION, and nothing else
+        classifies at all. That placement is the whole safety argument for
+        the container: if a CALLER could pass a verdict in, a caller could
+        forge SAFE_TO_MUTATE, and the invariant "an authority exists iff
+        replay said SAFE_TO_MUTATE" would be caller discipline rather than a
+        property of construction.
+
+        Matching the qualified call form too, so `_g.classify_replay_
+        eligibility(...)` cannot slip past a walk that reads `ast.Name`.
+        """
+        offenders = tw.offending_construction_sites(
+            self.GATE_CALL_SITES, "classify_replay_eligibility")
         assert offenders == [], offenders
+
+    def test_36a_the_gate_allowlists_are_pinned_by_value(self):
+        assert self.GATE_IMPORTERS == frozenset(
+            {"mutation_replay_gate.py", "mutation_runtime.py"}), \
+            self.GATE_IMPORTERS
+        assert self.GATE_CALL_SITES == frozenset(
+            {"mutation_runtime.py"}), self.GATE_CALL_SITES
+        for entry in self.GATE_IMPORTERS | self.GATE_CALL_SITES:
+            assert entry.endswith(".py")
+            assert "*" not in entry and "?" not in entry, "no globbing"
 
 
 # ===========================================================================

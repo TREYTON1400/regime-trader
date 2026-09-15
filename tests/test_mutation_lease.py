@@ -34,6 +34,7 @@ from core.mutation_lease import (
     MutationLeaseError,
     MutationLeaseManager,
 )
+from tests import f17_tripwire as tw
 
 
 MODULE = "core/mutation_lease.py"
@@ -1204,49 +1205,59 @@ class TestOrderingAndSurface:
         assert not issubclass(MutationLeaseError, MutationHaltError)
         assert not issubclass(MutationHaltError, MutationLeaseError)
 
-    def test_52_no_production_module_imports_the_lease(self):
+    #: The only production modules that may so much as NAME this module's
+    #: types. `mutation_lease.py` defines them; `mutation_runtime.py` is the
+    #: one reviewed composition root, which must name `MutationLeaseManager`
+    #: to construct it and to annotate the field that holds it.
+    LEASE_NAMING_MODULES = frozenset({"mutation_lease.py",
+                                      tw.COMPOSITION_ROOT})
+
+    #: The only production module that may CONSTRUCT a lease manager.
+    LEASE_CONSTRUCTION_SITES = frozenset({tw.COMPOSITION_ROOT})
+
+    def test_52_only_the_composition_root_names_the_lease(self):
         """
-        ZERO PRODUCTION CALLERS. Wiring is a separately authorised unit;
-        this fails the moment the module is imported anywhere in production.
+        NARROWED, NOT DELETED. The old rule was "no production module names
+        these types at all", which is why it caught a bare type annotation
+        as readily as a construction -- deliberate breadth, since naming a
+        type is how a module starts depending on it. That breadth is kept;
+        only the allowlist changed, from nothing to the one reviewed
+        composition root. Every other production module, including every
+        runtime owner, is still refused.
+
+        THE NAME WALK MATCHES QUALIFIED FORMS. `_m.MutationLeaseManager`
+        after `import core.mutation_lease as _m` is an `ast.Attribute`, and
+        the previous walk checked `ast.Name` only -- so the aliased form was
+        an open door through a test whose entire purpose was to close it.
         """
-        root = _repo_root()
-        offenders = []
-        targets = {"mutation_lease", "MutationLeaseManager",
-                   "MutationLeaseError", "MutationLease"}
-        paths = list((root / "core").rglob("*.py"))
-        paths += [root / "main.py", root / "streamlit_app.py"]
-        for path in paths:
-            if not path.exists() or path.name == "mutation_lease.py":
-                continue
-            tree = ast.parse(path.read_text())
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    if node.module and "mutation_lease" in node.module:
-                        offenders.append("%s:%d" % (path.name, node.lineno))
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if "mutation_lease" in alias.name:
-                            offenders.append("%s:%d" % (path.name,
-                                                        node.lineno))
-                elif isinstance(node, ast.Name) and node.id in targets:
-                    offenders.append("%s:%d" % (path.name, node.lineno))
+        targets = ("MutationLeaseManager", "MutationLeaseError",
+                   "MutationLease")
+        offenders = tw.offending_importers(
+            "mutation_lease", self.LEASE_NAMING_MODULES)
+        offenders += tw.offending_references(
+            self.LEASE_NAMING_MODULES, *targets)
+        assert sorted(offenders) == [], sorted(offenders)
+
+    def test_53_only_the_composition_root_constructs_a_lease_manager(self):
+        offenders = tw.offending_construction_sites(
+            self.LEASE_CONSTRUCTION_SITES, "MutationLeaseManager")
         assert offenders == [], offenders
 
-    def test_53_no_production_construction_site_exists(self):
-        root = _repo_root()
-        offenders = []
-        paths = list((root / "core").rglob("*.py"))
-        paths += [root / "main.py", root / "streamlit_app.py"]
-        for path in paths:
-            if not path.exists() or path.name == "mutation_lease.py":
-                continue
-            tree = ast.parse(path.read_text())
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Call)
-                        and isinstance(node.func, ast.Name)
-                        and node.func.id == "MutationLeaseManager"):
-                    offenders.append("%s:%d" % (path.name, node.lineno))
-        assert offenders == [], offenders
+    def test_53a_the_lease_allowlists_are_pinned_by_value(self):
+        """
+        A WIDENED ALLOWLIST IS ITSELF THE REGRESSION. Replacing either exact
+        name with a pattern would re-admit every module these two censuses
+        refuse, and would do it by letting a new file grant itself the
+        exemption.
+        """
+        assert self.LEASE_NAMING_MODULES == frozenset(
+            {"mutation_lease.py", "mutation_runtime.py"}), \
+            self.LEASE_NAMING_MODULES
+        assert self.LEASE_CONSTRUCTION_SITES == frozenset(
+            {"mutation_runtime.py"}), self.LEASE_CONSTRUCTION_SITES
+        for entry in self.LEASE_NAMING_MODULES | self.LEASE_CONSTRUCTION_SITES:
+            assert entry.endswith(".py")
+            assert "*" not in entry and "?" not in entry, "no globbing"
 
     def test_54_mutation_authority_is_untouched_by_this_slice(self):
         """

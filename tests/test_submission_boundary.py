@@ -59,6 +59,7 @@ from core.submission_permit import (
     SubmissionPermitRegistry,
 )
 from tests.conftest import journal_session
+from tests import f17_tripwire as tw
 
 
 # ---------------------------------------------------------------------------
@@ -1187,24 +1188,25 @@ class TestNoReconciliation:
 
 class TestUnwired:
 
-    def test_64_no_production_module_imports_the_boundary(self):
+    #: The boundary defines the ordering contract; the one reviewed
+    #: composition root is the only production module that may hold one.
+    BOUNDARY_IMPORTERS = frozenset({"submission_boundary.py",
+                                    tw.COMPOSITION_ROOT})
+
+    #: The only production module that may CONSTRUCT a boundary -- which is
+    #: how the boundary is guaranteed to receive the same session and the
+    #: same registry the container itself owns.
+    BOUNDARY_CONSTRUCTION_SITES = frozenset({tw.COMPOSITION_ROOT})
+
+    def test_64_only_the_composition_root_imports_the_boundary(self):
         """
-        LOAD-BEARING. The moment production imports this module, the slice
-        stops being unwired and the ordering contract becomes live without
-        review.
+        NARROWED, NOT DELETED. The moment a RUNTIME module imports this, the
+        ordering contract becomes live without review -- and every runtime
+        module is still refused. Only the reviewed container, which has no
+        callers of its own, may hold one.
         """
-        offenders = []
-        for path in sorted((_repo_root() / "core").glob("*.py")):
-            if path.name == "submission_boundary.py":
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                mod = None
-                if isinstance(node, ast.ImportFrom):
-                    mod = node.module
-                elif isinstance(node, ast.Import):
-                    mod = node.names[0].name
-                if mod and "submission_boundary" in mod:
-                    offenders.append("%s:%d" % (path.name, node.lineno))
+        offenders = tw.offending_importers(
+            "submission_boundary", self.BOUNDARY_IMPORTERS)
         assert offenders == [], offenders
 
     def test_65_no_entry_point_imports_the_boundary(self):
@@ -1222,15 +1224,27 @@ class TestUnwired:
         assert "submission_boundary" not in _referenced(
             "core/order_executor.py")
 
-    def test_67_no_production_construction_site_exists(self):
-        offenders = []
-        for path in sorted((_repo_root() / "core").glob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text())):
-                if (isinstance(node, ast.Call)
-                        and isinstance(node.func, ast.Name)
-                        and node.func.id in ("SubmissionBoundary",)):
-                    offenders.append("%s:%d" % (path.name, node.lineno))
+    def test_67_only_the_composition_root_constructs_a_boundary(self):
+        """
+        THE SWEEP STILL INCLUDES `submission_boundary.py` ITSELF. It never
+        constructed one and must not start: a module that builds its own
+        boundary has decided which session and which registry that boundary
+        gets, and those are exactly the two things the container exists to
+        keep identical to its own.
+        """
+        offenders = tw.offending_construction_sites(
+            self.BOUNDARY_CONSTRUCTION_SITES, "SubmissionBoundary")
         assert offenders == [], offenders
+
+    def test_67a_the_boundary_allowlists_are_pinned_by_value(self):
+        assert self.BOUNDARY_IMPORTERS == frozenset(
+            {"submission_boundary.py", "mutation_runtime.py"}), \
+            self.BOUNDARY_IMPORTERS
+        assert self.BOUNDARY_CONSTRUCTION_SITES == frozenset(
+            {"mutation_runtime.py"}), self.BOUNDARY_CONSTRUCTION_SITES
+        for entry in self.BOUNDARY_IMPORTERS | self.BOUNDARY_CONSTRUCTION_SITES:
+            assert entry.endswith(".py")
+            assert "*" not in entry and "?" not in entry, "no globbing"
 
 
 # ===========================================================================

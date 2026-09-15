@@ -71,6 +71,8 @@ from core.mutation_journal_session import (
 )
 from core.order_intent import IntentKind, new_intent
 
+from tests import f17_tripwire as tw
+
 ACCOUNT_A = "7b2f1e04-9a1c-4c1f-8a3e-5d9b2c6f1a77"
 ACCOUNT_B = "1c9d3a55-2b6e-4f80-9d11-8e7a4c2b0f31"
 TRADE_A = "81753ae0-5dbc-4db3-97f9-1769a59f0b61"
@@ -1039,30 +1041,63 @@ class TestSideEffectsAndPaths:
 
 class TestNoWiring:
 
+    #: The production importers of the session TYPE, pinned by value.
+    #: `order_executor` takes the TYPE only -- `test_59` pins that no
+    #: session CAPABILITY is used from it. `submission_boundary` is the
+    #: first module authorised to USE one. `mutation_replay_gate` only
+    #: CLASSIFIES one: it reads `replay` and appends nothing. All three have
+    #: zero production callers of their own.
+    SESSION_IMPORTERS = ("mutation_replay_gate.py",
+                         "order_executor.py",
+                         "submission_boundary.py")
+
     def test_55_no_production_module_imports_the_session(self):
-        """AA"""
+        """
+        AA. Exact-list, not allowlist: this census catches an importer being
+        REMOVED as readily as one being added, and that is worth keeping.
+
+        THE COMPOSITION ROOT JOINS THE LIST ONLY ONCE IT EXISTS, so the
+        expected value is computed rather than hard-coded -- otherwise this
+        test would have to fail today, before the reviewed module has been
+        authored. The base list is still pinned by value in `test_55a`, so
+        the interval cannot be used to empty it.
+
+        HOLDING THE TYPE IS NOT AUTHORITY TO OBTAIN ONE. The composition
+        root may receive and hold a `JournalSession`; it may not open,
+        create or resume one. That is a separate, stricter tripwire, and it
+        lives with the rest of the composition-root contract in
+        `tests/test_mutation_authority.py::TestCompositionRoot`.
+        """
         core = _repo_root() / "core"
         importers = []
         for path in sorted(core.glob("*.py")):
             if path.name == "mutation_journal_session.py":
                 continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                mod = None
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    mod = node.module
-                elif isinstance(node, ast.Import):
-                    mod = node.names[0].name
-                if mod and "mutation_journal_session" in mod:
-                    importers.append(path.name)
-        # F17-5: exactly three production importers, all unwired.
-        # `order_executor` takes the TYPE only -- `test_59` pins that no
-        # session CAPABILITY is used from it. `submission_boundary` is the
-        # first module authorised to USE one. `mutation_replay_gate` only
-        # CLASSIFIES one: it reads `replay` and appends nothing. All three
-        # have zero production callers of their own.
-        assert importers == ["mutation_replay_gate.py",
-                             "order_executor.py",
-                             "submission_boundary.py"], importers
+            if tw.imports_module(ast.parse(path.read_text()),
+                                 "mutation_journal_session"):
+                importers.append(path.name)
+
+        expected = set(self.SESSION_IMPORTERS)
+        if tw.composition_root_exists():
+            expected.add(tw.COMPOSITION_ROOT)
+        assert importers == sorted(expected), importers
+
+    def test_55a_the_session_importer_list_is_pinned_by_value(self):
+        """
+        EMPTYING THE LIST WOULD LEAVE A TEST THAT STILL RUNS AND PROVES
+        NOTHING -- `importers == sorted(set())` would then demand that no
+        production module imports the session at all, which is a different
+        policy that happens to be checkable. Pinning the base by value is
+        what makes `test_55` a statement about a reviewed set.
+        """
+        assert self.SESSION_IMPORTERS == ("mutation_replay_gate.py",
+                                          "order_executor.py",
+                                          "submission_boundary.py"), \
+            self.SESSION_IMPORTERS
+        assert tw.COMPOSITION_ROOT not in self.SESSION_IMPORTERS
+        for entry in self.SESSION_IMPORTERS:
+            assert entry.endswith(".py")
+            assert "*" not in entry and "?" not in entry, "no globbing"
 
     def test_56_entry_points_do_not_import_the_session(self):
         """AA: main.py and streamlit_app.py too, not just core/."""

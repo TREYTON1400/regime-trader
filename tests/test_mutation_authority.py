@@ -46,6 +46,7 @@ from core.mutation_authority import (
     MutationAuthorityState,
     MutationHaltError,
 )
+from tests import f17_tripwire as tw
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +107,29 @@ def _code_only(relpath=MODULE):
                 if not node.body:
                     node.body.append(ast.Pass())
     return ast.unparse(ast.fix_missing_locations(tree))
+
+
+def _strip_docstring(fn):
+    """
+    One function's source with its docstring removed.
+
+    THE SAME HAZARD, TWICE OVER. These meta-tests prove a guard still DOES
+    something by looking for matcher names in its source -- and the guard's
+    own docstring explains what it does, naming those same matchers. An
+    unparse that keeps the docstring therefore reports green over a body
+    that has been emptied. That happened once already in this layer; a
+    later review found the pattern had crept back into `test_74b`. It is
+    stripped in one place now so it cannot creep back a third time.
+    """
+    stripped = ast.FunctionDef(
+        name=fn.name, args=fn.args, decorator_list=[], returns=None,
+        body=list(fn.body), type_comment=None)
+    first = stripped.body[0] if stripped.body else None
+    if (isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)):
+        stripped.body.pop(0)
+    return ast.unparse(ast.fix_missing_locations(stripped))
 
 
 def _referenced(relpath=MODULE):
@@ -1283,43 +1307,51 @@ class TestSurfaceAndUnwired:
                           "SubmissionPermitError", "MutationJournalError"):
             assert forbidden not in names, forbidden
 
-    #: The ONLY production module permitted to import this one, and it is a
-    #: closed list of exactly one name -- not a pattern, not a prefix, not a
-    #: category. `core/mutation_lease.py` composes the authority to serialise
-    #: broker mutations, and it must name the class to check provenance with
-    #: `type(x) is MutationAuthority`; there is no import-free way to do that
-    #: which is not spoofable. Adding a second entry here is a decision about
-    #: the safety model and belongs in a review, which is why widening this
-    #: set is exactly what `test_56b` refuses to let happen quietly.
-    ALLOWED_AUTHORITY_IMPORTERS = frozenset({"mutation_lease.py"})
+    #: CATEGORY A-ADJACENT: may NAME the type, may never manufacture one.
+    #: `core/mutation_lease.py` composes serialisation AROUND an injected
+    #: authority, and it must name the class to check provenance with
+    #: `type(x) is MutationAuthority` -- there is no import-free way to do
+    #: that which is not spoofable. Its permissions stop there, and
+    #: `test_56a` is what holds them there.
+    AUTHORITY_TYPE_ONLY_IMPORTERS = frozenset({"mutation_lease.py"})
+
+    #: CATEGORY B: the ONE reviewed unwired composition root, which may both
+    #: name the type and construct one, because assembling the safety stack
+    #: is the whole of its job. Kept as a SEPARATE set rather than folded
+    #: into the one above, because merging them would silently hand
+    #: `mutation_lease.py` the right to manufacture authority -- the exact
+    #: permission `test_56a` exists to deny it.
+    AUTHORITY_COMPOSITION_IMPORTERS = frozenset({tw.COMPOSITION_ROOT})
+
+    #: Production modules that may CONSTRUCT a `MutationAuthority`. Exactly
+    #: the composition root, and nothing else -- narrower than deleting the
+    #: census, not wider.
+    AUTHORITY_CONSTRUCTION_SITES = frozenset({tw.COMPOSITION_ROOT})
 
     def test_56_only_the_allowlisted_module_imports_the_authority(self):
         """
         LOAD-BEARING. The moment a RUNTIME module imports this, the one-way
         model becomes live without the wiring review that must accompany it.
 
-        THE ALLOWLIST IS NOT A HOLE. An unwired sibling primitive importing
-        the TYPE is not wiring: `test_57` still proves no entry point or
-        runtime module references the authority, and `test_58` still proves
-        nothing in production constructs one. Those two are what keep the
-        model dormant. This test's job is narrower -- to make the set of
-        modules that may even name it an explicit, reviewed list.
+        THE ALLOWLIST IS NOT A HOLE, AND IT IS NOW TWO CATEGORIES. An
+        unwired sibling primitive naming the TYPE is not wiring, and neither
+        is the reviewed composition root assembling the stack: `test_57`
+        still proves no entry point or runtime module references the
+        authority, `test_58` still proves only the composition root may
+        construct one, and the composition-root tests below still prove
+        nothing calls IT. Those are what keep the model dormant. This test's
+        job is narrower -- to make the set of modules that may even name it
+        an explicit, reviewed list.
+
+        THE IMPORT WALK MATCHES ALIASES. `import core.mutation_authority as
+        _m` names the module just as much as `from core.mutation_authority
+        import ...` does, and the previous walk read only `node.names[0]`
+        for the `Import` form, so a second alias on one line was invisible.
         """
-        offenders = []
-        for path in sorted((_repo_root() / "core").glob("*.py")):
-            if path.name == "mutation_authority.py":
-                continue
-            if path.name in self.ALLOWED_AUTHORITY_IMPORTERS:
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                mod = None
-                if isinstance(node, ast.ImportFrom):
-                    mod = node.module
-                elif isinstance(node, ast.Import):
-                    mod = node.names[0].name
-                if mod and "mutation_authority" in mod:
-                    offenders.append("%s:%d" % (path.name, node.lineno))
-        assert offenders == [], offenders
+        allowed = (self.AUTHORITY_TYPE_ONLY_IMPORTERS
+                   | self.AUTHORITY_COMPOSITION_IMPORTERS
+                   | {"mutation_authority.py"})
+        assert tw.offending_importers("mutation_authority", allowed) == []
 
     def test_56a_the_allowlisted_importer_does_not_become_a_wiring_tunnel(
             self):
@@ -1332,8 +1364,16 @@ class TestSurfaceAndUnwired:
         who imports the AUTHORITY. So the allowlisted module is held to the
         boundary that earned it the exemption: it may name the type, and it
         may not reach a broker owner or construct an authority.
+
+        THIS APPLIES TO THE TYPE-ONLY SET ONLY, AND DELIBERATELY SO. The
+        composition root's whole purpose is to import the boundary and the
+        permit registry and to construct an authority, so holding it to
+        these rules would forbid the architecture that was reviewed. It is
+        held to its OWN, stricter-in-other-directions contract in
+        `TestCompositionRoot` below -- no broker, no journal bootstrap, no
+        network, and zero callers.
         """
-        for name in sorted(self.ALLOWED_AUTHORITY_IMPORTERS):
+        for name in sorted(self.AUTHORITY_TYPE_ONLY_IMPORTERS):
             path = _repo_root() / "core" / name
             assert path.exists(), "allowlisted importer is missing: %s" % name
             tree = ast.parse(path.read_text())
@@ -1348,32 +1388,40 @@ class TestSurfaceAndUnwired:
             for forbidden in ("order_executor", "alpaca_client",
                               "orchestrator", "submission_boundary",
                               "submission_permit", "mutation_journal",
+                              "mutation_runtime",
                               "main", "streamlit_app"):
                 assert not any(forbidden in m for m in imported), (
                     "%s imports %s -- the exemption is being used to wire "
                     "the authority into a runtime owner" % (name, forbidden))
 
-            constructions = [
-                node.lineno for node in ast.walk(tree)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "MutationAuthority"
-            ]
+            constructions = tw.construction_sites(tree, "MutationAuthority")
             assert constructions == [], (
-                "%s constructs a MutationAuthority at %s -- an allowlisted "
+                "%s constructs a MutationAuthority at %s -- a type-only "
                 "importer may name the type, never manufacture authority"
                 % (name, constructions))
 
-    def test_56b_the_allowlist_is_exactly_one_named_module(self):
+    def test_56b_the_allowlist_is_exactly_one_named_module_per_category(self):
         """
-        A WIDENED ALLOWLIST IS ITSELF THE REGRESSION. Replacing the exact
-        name with a pattern -- "any mutation_* module", "any core module" --
-        would silently re-admit everything this tripwire refuses. The set is
-        pinned by value so growing it cannot pass unnoticed.
+        A WIDENED ALLOWLIST IS ITSELF THE REGRESSION. Replacing an exact
+        name with a pattern -- "any mutation_* module", "any core module",
+        "anything ending in _runtime.py" -- would silently re-admit
+        everything these tripwires refuse, and would do it by letting a NEW
+        file grant itself the exemption. Both sets are pinned by value, and
+        their disjointness is pinned too: merging them is how the type-only
+        importer would quietly acquire the right to construct.
         """
-        assert self.ALLOWED_AUTHORITY_IMPORTERS == frozenset(
-            {"mutation_lease.py"}), self.ALLOWED_AUTHORITY_IMPORTERS
-        for entry in self.ALLOWED_AUTHORITY_IMPORTERS:
+        assert self.AUTHORITY_TYPE_ONLY_IMPORTERS == frozenset(
+            {"mutation_lease.py"}), self.AUTHORITY_TYPE_ONLY_IMPORTERS
+        assert self.AUTHORITY_COMPOSITION_IMPORTERS == frozenset(
+            {"mutation_runtime.py"}), self.AUTHORITY_COMPOSITION_IMPORTERS
+        assert self.AUTHORITY_CONSTRUCTION_SITES == frozenset(
+            {"mutation_runtime.py"}), self.AUTHORITY_CONSTRUCTION_SITES
+        assert not (self.AUTHORITY_TYPE_ONLY_IMPORTERS
+                    & self.AUTHORITY_COMPOSITION_IMPORTERS), (
+            "a module cannot be both type-only and a composition root")
+        for entry in (self.AUTHORITY_TYPE_ONLY_IMPORTERS
+                      | self.AUTHORITY_COMPOSITION_IMPORTERS
+                      | self.AUTHORITY_CONSTRUCTION_SITES):
             assert entry.endswith(".py")
             assert "*" not in entry and "?" not in entry, "no globbing"
 
@@ -1428,16 +1476,23 @@ class TestSurfaceAndUnwired:
         assert not any(group == () for group in tuples), \
             "test_57 contains an empty tuple; it would iterate nothing"
 
-    def test_58_no_production_construction_site_exists(self):
-        offenders = []
-        for path in sorted((_repo_root() / "core").glob("*.py")):
-            if path.name == "mutation_authority.py":
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                if (isinstance(node, ast.Call)
-                        and isinstance(node.func, ast.Name)
-                        and node.func.id == "MutationAuthority"):
-                    offenders.append("%s:%d" % (path.name, node.lineno))
+    def test_58_only_the_composition_root_constructs_an_authority(self):
+        """
+        NARROWED, NOT DELETED. The old rule was "nowhere in production", and
+        the new one is "exactly `core/mutation_runtime.py`, and nowhere
+        else". That is a stronger statement than removing the census would
+        have been: every runtime module this suite has ever guarded is still
+        guarded, and the one module now permitted to construct is held to
+        `TestCompositionRoot`'s contract and proved to have no callers.
+
+        THE CALL WALK MATCHES QUALIFIED FORMS. `_m.MutationAuthority(...)`
+        after `import core.mutation_authority as _m` is an `ast.Attribute`,
+        not an `ast.Name`, and the previous walk saw only the latter -- so
+        two lines of perfectly ordinary Python would have manufactured
+        authority anywhere in `core/` while this test reported green.
+        """
+        offenders = tw.offending_construction_sites(
+            self.AUTHORITY_CONSTRUCTION_SITES, "MutationAuthority")
         assert offenders == [], offenders
 
     def test_59_no_module_level_singleton_instance(self):
@@ -1446,3 +1501,1114 @@ class TestSurfaceAndUnwired:
         for name in dir(mod):
             value = getattr(mod, name)
             assert not isinstance(value, MutationAuthority), name
+
+
+# ===========================================================================
+# 60-73  THE UNWIRED COMPOSITION ROOT
+# ===========================================================================
+
+class TestCompositionRoot:
+    """
+    What `core/mutation_runtime.py` may be, and what must still be true of
+    everything around it.
+
+    THE CATEGORY IS NEW; THE GUARANTEE IS NOT. Before this model existed,
+    dormancy was proved by "no core module composes these primitives". That
+    sentence is now false by design, so it is replaced -- not dropped -- by
+    a pair of stronger ones: exactly one reviewed module composes them, and
+    NOTHING CALLS THAT MODULE. `test_68` and `test_69` are that replacement,
+    and they are the load-bearing tests in this class. If either ever went
+    vacuous, the composition root would have become wiring while every other
+    test in this file still reported green.
+
+    THE CONTRACT IS TWO-SIDED. The tests above bound what may reach IN to
+    the composition root (only it may construct an authority). The tests
+    here bound what it may reach OUT to: no broker, no network, no journal
+    bootstrap, no filesystem creation, no mode policy. Permission to
+    assemble the safety stack is not permission to acquire its inputs.
+
+    ABSENT IS NOT GREEN. The module does not exist yet, so the tests that
+    inspect it SKIP rather than pass -- a pass would be a claim about a file
+    that was never read. The policy those tests will apply is pinned by
+    value in `test_73`, which does not depend on the file existing, so the
+    model cannot be quietly emptied during the interval.
+    """
+
+    #: The complete project import surface. An EXACT dotted set, not a
+    #: substring rule: `"mutation_journal" in "core.mutation_journal_
+    #: session"` is true, and those are two primitives with two different
+    #: permissions -- holding a session type is not authority to open one.
+    ALLOWED_PROJECT_IMPORTS = frozenset({
+        "core.mutation_authority",
+        "core.mutation_journal_session",
+        "core.mutation_lease",
+        "core.mutation_replay_gate",
+        "core.submission_boundary",
+        "core.submission_permit",
+    })
+
+    #: Named individually as well, so emptying the allowed set above cannot
+    #: silently admit these. The two rules overlap on purpose.
+    FORBIDDEN_PROJECT_MODULES = (
+        "alpaca_client", "order_executor", "orchestrator", "market_data",
+        "risk_manager", "strategy", "position_tracker", "config",
+        "mutation_journal", "mutation_journal_replay",
+    )
+
+    #: Transport. The composition root assembles objects; it never speaks.
+    FORBIDDEN_TOP_LEVEL_IMPORTS = (
+        "requests", "httpx", "socket", "urllib", "urllib3", "http",
+        "alpaca", "alpaca_trade_api", "websockets", "aiohttp", "ssl",
+    )
+
+    #: Journal BOOTSTRAP, which is a separate authority slice. Receiving an
+    #: open `JournalSession` must never imply the right to obtain one.
+    FORBIDDEN_JOURNAL_APIS = (
+        "open_journal_session", "default_journal_path", "resolve_paths",
+        "resume_journal", "MutationJournalWriter",
+    )
+
+    #: Broker surface, by name. None of these may be so much as mentioned.
+    FORBIDDEN_BROKER_OPS = (
+        "AlpacaClient", "TradingClient", "submit_order", "cancel_order",
+        "cancel_order_by_id", "cancel_orders", "replace_order",
+        "replace_order_by_id", "close_position", "close_all_positions",
+        "get_account", "account_identity",
+        "lookup_order_by_client_order_id",
+    )
+
+    #: Mode and environment policy, which the injected journal already
+    #: carries in its own header fingerprint.
+    FORBIDDEN_MODE_POLICY = (
+        "ALPACA_PAPER", "LIVE_CONFIRMATION", "paper_trading", "dry_run",
+        "environ", "getenv", "load_dotenv",
+    )
+
+    #: Filesystem creation and mutation, by CALL name. `close` is
+    #: deliberately absent: closing the session it owns is the one lifecycle
+    #: duty it has.
+    #:
+    #: WHAT THIS GUARANTEES, PRECISELY: no journal, bootstrap marker or other
+    #: PERSISTENT file is created or written through these names. It is NOT a
+    #: claim that the module cannot touch the filesystem at all -- an
+    #: independent review showed `tempfile.NamedTemporaryFile()` passes, and
+    #: that is left alone deliberately. A scratch file is not a journal and
+    #: cannot become one without a name from `FORBIDDEN_SESSION_FACTORIES` or
+    #: `FORBIDDEN_JOURNAL_APIS`, both of which are closed. Claiming a total
+    #: filesystem sandbox here would be a safety claim this list cannot back.
+    FORBIDDEN_FILESYSTEM_CALLS = (
+        "open", "mkdir", "makedirs", "unlink", "remove", "rename",
+        "fdopen", "touch", "write_text", "write_bytes",
+    )
+
+    # -- the module's own contract, once it exists ----------------------
+
+    def _tree(self):
+        tree = tw.composition_root_tree()
+        if tree is None:
+            pytest.skip(
+                "%s does not exist yet; its policy is pinned by test_73"
+                % tw.COMPOSITION_ROOT_REL)
+        return tree
+
+    def test_60_only_approved_primitive_modules_are_imported(self):
+        """The composition root composes primitives and nothing else."""
+        tree = self._tree()
+        assert self.ALLOWED_PROJECT_IMPORTS, "the allowed set was emptied"
+        extra = tw.imported_core_modules(tree) - self.ALLOWED_PROJECT_IMPORTS
+        assert extra == set(), (
+            "%s imports unapproved project modules: %s"
+            % (tw.COMPOSITION_ROOT, sorted(extra)))
+
+    def test_61_no_runtime_or_broker_module_is_imported(self):
+        """
+        THE TUNNEL TEST, IN ITS COMPOSITION-ROOT FORM. A module permitted to
+        assemble the safety stack could, unchecked, import an
+        `OrderExecutor` and become the wiring this whole suite exists to
+        defer. Naming these individually means emptying
+        `ALLOWED_PROJECT_IMPORTS` does not quietly admit them.
+        """
+        tree = self._tree()
+        assert self.FORBIDDEN_PROJECT_MODULES != (), "the list was emptied"
+        for forbidden in self.FORBIDDEN_PROJECT_MODULES:
+            assert tw.imports_module(tree, forbidden) == [], (
+                "%s imports %s" % (tw.COMPOSITION_ROOT, forbidden))
+
+    def test_62_no_network_dependency(self):
+        """Construction and close make zero network calls; so does import."""
+        tree = self._tree()
+        assert self.FORBIDDEN_TOP_LEVEL_IMPORTS != (), "the list was emptied"
+        tops = tw.imported_top_levels(tree)
+        for forbidden in self.FORBIDDEN_TOP_LEVEL_IMPORTS:
+            assert forbidden not in tops, (
+                "%s imports %s" % (tw.COMPOSITION_ROOT, forbidden))
+
+    def test_63_no_journal_bootstrap_authority(self):
+        """
+        HOLDING A SESSION TYPE IS NOT AUTHORITY TO OPEN ONE, and this is the
+        test that keeps those two apart. `allow_create` policy -- whether a
+        missing journal may be created at all -- is a later, separately
+        reviewed slice, and permitting the `JournalSession` IMPORT here must
+        not smuggle it in early.
+        """
+        tree = self._tree()
+        assert self.FORBIDDEN_JOURNAL_APIS != (), "the list was emptied"
+        offenders = tw.referenced_names(tree, *self.FORBIDDEN_JOURNAL_APIS)
+        assert offenders == [], (
+            "%s names a journal bootstrap API at %s"
+            % (tw.COMPOSITION_ROOT, offenders))
+
+    def test_63a_no_journal_session_may_be_fabricated(self):
+        """
+        THE BLOCKING FINDING FROM INDEPENDENT REVIEW, CLOSED.
+
+        `core.mutation_journal_session` is the one journal module this root
+        MUST import, because it needs the `JournalSession` TYPE. Left
+        unbounded, that single permission was enough to defeat the container
+        outright: given a genuine session whose replay carries an unresolved
+        PREPARED intent,
+
+            classify_replay_eligibility(JournalSession.created(session.writer))
+
+        returns SAFE_TO_MUTATE. A fabricated CREATED session carries
+        `replay=None`, the gate reads that as "a journal with no history"
+        -- which is TRUE of a real created journal and a lie about this one
+        -- and an ALLOWED `MutationAuthority` is constructed over a journal
+        that owes reconciliation. One line, no forbidden import, and every
+        other tripwire in this file still green. The review demonstrated it
+        against a real journal, not on paper.
+
+        CALLS ONLY, WHICH IS THE WHOLE CRAFT OF THIS TEST. The root must keep
+        naming `JournalSession` -- in the `session:` annotation and in
+        `type(session) is JournalSession` -- so a name-level ban would forbid
+        the architecture instead of the forgery. `construction_sites` matches
+        `ast.Call` alone, so naming stays legal and MAKING stays illegal, in
+        every direct, aliased and fully-qualified form.
+        """
+        tree = self._tree()
+        assert tw.FORBIDDEN_SESSION_FACTORIES != (), "the list was emptied"
+        assert tw.FORBIDDEN_SESSION_MUTATOR_METHODS != (), "the list was emptied"
+        assert tw.FORBIDDEN_RECONSTRUCTION_IMPORTS != (), "the list was emptied"
+
+        # 1. NAME-ROOTED factories: JournalSession(...), .created, .resumed,
+        #    and the writer-level equivalents, in every aliased form.
+        offenders = tw.construction_sites(
+            tree, *tw.FORBIDDEN_SESSION_FACTORIES)
+
+        # 2. ATTRIBUTE-ONLY rebuilders, on ANY receiver. This is the half the
+        #    first correction missed: `session._replace(...)` names no class
+        #    at all, so nothing rooted in `JournalSession` could ever see it.
+        offenders += tw.construction_sites(
+            tree, *tw.FORBIDDEN_SESSION_MUTATOR_METHODS)
+
+        # 3. CALLING THE RESULT OF A CALL: `type(session)(...)` reaches the
+        #    constructor through the type object, naming neither the class
+        #    nor a method.
+        offenders += tw.indirect_construction_sites(tree)
+
+        # 4. Modules that exist to reproduce objects.
+        for module in tw.FORBIDDEN_RECONSTRUCTION_IMPORTS:
+            offenders += tw.imports_module(tree, module)
+
+        assert sorted(offenders) == [], (
+            "%s fabricates a JournalSession at %s -- the replay verdict must "
+            "come from the EXACT injected session, never a substitute"
+            % (tw.COMPOSITION_ROOT, sorted(offenders)))
+
+    def test_63b_no_dynamic_import_or_reflection(self):
+        """
+        A STRING-RESOLVED DEPENDENCY DEFEATS EVERY IMPORT CENSUS AT ONCE.
+
+        `importlib.import_module("core.alpaca_client")` and
+        `__import__(...)` both reach a broker module without an `Import` node
+        for any census to see, and `getattr(module, "MutationAuthority")()`
+        constructs without a `Call` this file can match. No static AST rule
+        can follow a name computed at run time -- so the answer is not to
+        chase it but to refuse the tools outright.
+
+        THAT REFUSAL IS CHEAP HERE, AND ONLY HERE. This module's dependency
+        graph is six imports long, fully enumerated in
+        `ALLOWED_PROJECT_IMPORTS`, and assembled once at construction. It has
+        no plugin surface, no configuration-driven backend and no optional
+        dependency, so `getattr` and friends buy it nothing. The ban is
+        scoped to the composition root alone; nothing else in the repository
+        is held to it, because elsewhere the trade-off is different.
+        """
+        tree = self._tree()
+        assert tw.FORBIDDEN_DYNAMIC_IMPORT_NAMES != (), "the list was emptied"
+        offenders = tw.referenced_names(
+            tree, *tw.FORBIDDEN_DYNAMIC_IMPORT_NAMES)
+        assert offenders == [], (
+            "%s uses dynamic import or reflection at %s"
+            % (tw.COMPOSITION_ROOT, offenders))
+
+    def test_63c_no_star_import(self):
+        """
+        A SAFETY COMPOSITION MODULE IMPORTS WHAT IT USES, BY NAME.
+
+        `from core.mutation_authority import *` is caught by the import
+        census, so this is not closing an evasion -- it is refusing a habit.
+        A star import binds whatever the source happens to export TODAY, so
+        the root's dependency surface would change silently when a primitive
+        adds a name, and a reviewer reading the import block would no longer
+        be able to see what the module actually depends on.
+        """
+        tree = self._tree()
+        stars = [n.lineno for n in ast.walk(tree)
+                 if isinstance(n, ast.ImportFrom)
+                 and any(a.name == "*" for a in n.names)]
+        assert stars == [], (
+            "%s uses a star import at %s -- imports here are explicit"
+            % (tw.COMPOSITION_ROOT, stars))
+
+    def test_63d_no_journal_session_subclass_or_dynamic_class(self):
+        """
+        A SUBSTITUTE TYPE, NOT A SUBSTITUTE OBJECT -- and that is why every
+        guard above missed it.
+
+        `classify_replay_eligibility` checks provenance with `isinstance`,
+        so a SUBCLASS of `JournalSession` is accepted as one. An independent
+        re-review demonstrated the consequence against a real journal
+        carrying an unresolved PREPARED intent:
+
+            class F(JournalSession): pass
+            classify_replay_eligibility(F(session.writer, CREATED, None))
+            -> SAFE_TO_MUTATE
+
+        No factory is called. `F` is a NEW TYPE that inherits one, so the
+        complete factory census in `test_63a` could not see it: a class base
+        is an `ast.Name` or `ast.Attribute`, never an `ast.Call`.
+
+        DEFINING THE SUBCLASS IS THE OFFENCE, NOT INSTANTIATING IT. The
+        check is on the `ClassDef`, so the substitute type is refused before
+        anything can be built from it -- and the root has no legitimate use
+        for one. A repository-wide census found no `JournalSession` subclass
+        in `core/`, `tests/` or the entry points, so nothing in use is
+        affected.
+
+        DYNAMIC CLASS CREATION IS REFUSED TOO, because `type("F",
+        (JournalSession,), {})` produces the same subclass with no
+        `ClassDef` at all. The one-argument `type(session)` form stays
+        legal: it is the exact-provenance check the root is required to
+        perform.
+        """
+        tree = self._tree()
+        assert tw.FORBIDDEN_BASE_TYPES != (), "the list was emptied"
+
+        subclasses = tw.subclass_sites(tree, *tw.FORBIDDEN_BASE_TYPES)
+        assert subclasses == [], (
+            "%s subclasses %s at %s -- a subclass satisfies the replay "
+            "gate's isinstance check and can carry a forged origin/replay"
+            % (tw.COMPOSITION_ROOT, list(tw.FORBIDDEN_BASE_TYPES),
+               subclasses))
+
+        dynamic = tw.dynamic_class_factory_sites(tree)
+        assert dynamic == [], (
+            "%s creates a class at run time at %s -- that is a subclass the "
+            "ClassDef scan cannot see" % (tw.COMPOSITION_ROOT, dynamic))
+
+    def test_63e_only_the_container_class_is_defined(self):
+        """
+        THE CLASS-DEFINITION AXIS, SWITCHED FROM ENUMERATION TO ALLOWLIST.
+
+        `test_63d` above asks "is this base a JournalSession?" and resolves
+        aliases to find out. Four reviews walked that enumeration forward --
+        direct base, import alias, module alias, package alias, one-hop
+        assignment, two-hop assignment -- and the last one found
+
+            (_B,) = (JournalSession,)
+            class _Forged(_B): pass
+
+        which binds the alias through a tuple target the resolver does not
+        read. Extending it again would buy one more form and leave starred
+        targets, `for` targets, walrus and `globals()` untouched. An
+        enumeration of binding syntax has no last entry.
+
+        SO THE QUESTION CHANGES. The composition root assembles six reviewed
+        primitives and needs exactly one class; it has no helper types, no
+        local value types and no private exceptions. "Is this base a
+        JournalSession?" needs dataflow. "Is this class MutationRuntime?"
+        needs a name -- and refusing every other name closes every subclass
+        binding form at once, including the ones not yet invented.
+
+        NESTED CLASSES COUNT. `ast.walk` descends into class bodies, so a
+        helper tucked inside the container is caught like any other: a
+        nested class is still a new type, and a new type is still something
+        the replay gate's `isinstance` might accept.
+
+        THIS DOES NOT REPLACE `test_63d`. That guard states the semantic
+        intent -- no JournalSession subclass, ever -- and would still object
+        if this allowlist were widened to admit a second class. Dynamic
+        creation stays with `test_63d` too, since `type("F", (JS,), {})`
+        produces no `ClassDef` for this census to see.
+        """
+        tree = self._tree()
+        assert tw.COMPOSITION_ROOT_ALLOWED_CLASSES != (), "the set was emptied"
+
+        defined = tw.class_definition_names(tree)
+        assert defined == list(tw.COMPOSITION_ROOT_ALLOWED_CLASSES), (
+            "%s defines %s; the composition root may define exactly %s and "
+            "nothing else -- a second class is a substitute type waiting to "
+            "happen, whatever it inherits from"
+            % (tw.COMPOSITION_ROOT, defined,
+               list(tw.COMPOSITION_ROOT_ALLOWED_CLASSES)))
+
+    def test_64_no_broker_operation_is_named(self):
+        tree = self._tree()
+        assert self.FORBIDDEN_BROKER_OPS != (), "the list was emptied"
+        offenders = tw.referenced_names(tree, *self.FORBIDDEN_BROKER_OPS)
+        assert offenders == [], (
+            "%s names a broker operation at %s"
+            % (tw.COMPOSITION_ROOT, offenders))
+
+    def test_65_no_mode_or_environment_policy(self):
+        """Mode and account binding live in the injected journal's header."""
+        tree = self._tree()
+        assert self.FORBIDDEN_MODE_POLICY != (), "the list was emptied"
+        offenders = tw.referenced_names(tree, *self.FORBIDDEN_MODE_POLICY)
+        assert offenders == [], (
+            "%s reads mode or environment policy at %s"
+            % (tw.COMPOSITION_ROOT, offenders))
+
+    def test_66_no_filesystem_creation(self):
+        tree = self._tree()
+        assert self.FORBIDDEN_FILESYSTEM_CALLS != (), "the list was emptied"
+        called = tw.called_names(tree)
+        offenders = sorted(called & frozenset(self.FORBIDDEN_FILESYSTEM_CALLS))
+        assert offenders == [], (
+            "%s performs filesystem work: %s"
+            % (tw.COMPOSITION_ROOT, offenders))
+
+    # -- dormancy: the replacement for the old "nobody composes" proof ---
+
+    def test_67_no_production_module_consumes_the_composition_root(self):
+        """
+        LOAD-BEARING, AND THE REASON THE CATEGORY IS SAFE. Composition is
+        permitted; being CALLED is not. The moment any production module
+        imports `mutation_runtime` or names `MutationRuntime`, the safety
+        stack stops being dormant and becomes live without the wiring review
+        that must accompany it.
+
+        This is absence-safe by construction: with no composition root, no
+        module can import one, and the census still sweeps every production
+        path rather than short-circuiting.
+        """
+        importers = tw.offending_importers(
+            "mutation_runtime", {tw.COMPOSITION_ROOT})
+        assert importers == [], importers
+        namers = tw.offending_references(
+            {tw.COMPOSITION_ROOT}, "MutationRuntime")
+        assert namers == [], namers
+
+    def test_68_no_production_construction_site_for_the_runtime(self):
+        """
+        Zero, INCLUDING inside the composition root itself -- a module that
+        instantiated its own container would be a production construction
+        site wearing a different hat.
+        """
+        offenders = tw.offending_construction_sites(
+            frozenset(), "MutationRuntime")
+        assert offenders == [], offenders
+
+    def test_69_the_named_runtime_wiring_modules_are_clean(self):
+        """
+        Named explicitly, so a later edit to any one of them fires here
+        rather than relying on a rule about where files live.
+        """
+        assert tw.RUNTIME_WIRING_MODULES != (), "the census was emptied"
+        for rel in tw.RUNTIME_WIRING_MODULES:
+            src = _source(rel)
+            for forbidden in ("mutation_runtime", "MutationRuntime"):
+                assert forbidden not in src, (rel, forbidden)
+
+    def test_70_no_runtime_wiring_module_touches_the_safety_stack(self):
+        """
+        THE CATEGORY C FLOOR, RESTATED IN ONE PLACE. Each primitive suite
+        pins its own version of this; stating it here too means a reviewer
+        reading the composition-root model can see, without leaving the
+        file, that admitting category B admitted nothing for category C.
+        """
+        assert tw.RUNTIME_WIRING_MODULES != (), "the census was emptied"
+        for rel in tw.RUNTIME_WIRING_MODULES:
+            tree = ast.parse(_source(rel))
+            for primitive in ("mutation_authority", "mutation_lease",
+                              "submission_boundary", "submission_permit",
+                              "mutation_replay_gate", "mutation_runtime"):
+                assert tw.imports_module(tree, primitive) == [], (
+                    rel, primitive)
+            constructions = tw.construction_sites(
+                tree, "MutationAuthority", "MutationLeaseManager",
+                "SubmissionBoundary", "SubmissionPermitRegistry",
+                "MutationRuntime")
+            assert constructions == [], (rel, constructions)
+
+    # -- meta -----------------------------------------------------------
+
+    def test_71_the_composition_root_is_one_pinned_literal(self):
+        """
+        NO WILDCARD, AND NO DISCOVERY. `endswith("_runtime.py")` or "any
+        core module that imports two primitives" would let a NEW file grant
+        itself the exemption, which is the one thing a reviewed category
+        must never do. The name is pinned by value here, and pinned again
+        as an `ast.Constant` in the helper's own source below.
+        """
+        assert tw.COMPOSITION_ROOT == "mutation_runtime.py"
+        assert tw.COMPOSITION_ROOT_REL == "core/mutation_runtime.py"
+        assert "*" not in tw.COMPOSITION_ROOT
+        assert "?" not in tw.COMPOSITION_ROOT
+
+        tree = ast.parse(_source("tests/f17_tripwire.py"))
+        assigned = [n for n in ast.walk(tree)
+                    if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name)
+                            and t.id == "COMPOSITION_ROOT" for t in n.targets)]
+        assert len(assigned) == 1, "COMPOSITION_ROOT is not assigned once"
+        assert isinstance(assigned[0].value, ast.Constant), (
+            "COMPOSITION_ROOT is computed rather than pinned -- a discovered "
+            "root is a root that can grant itself the exemption")
+        assert assigned[0].value.value == "mutation_runtime.py"
+
+    def test_72_the_runtime_wiring_census_cannot_be_emptied(self):
+        """
+        A VACUOUS CENSUS PASSES SILENTLY, AND THAT IS THE FAILURE MODE.
+        `test_69` and `test_70` iterate a shared tuple; emptying it leaves
+        two tests that still run, still report green, and prove nothing.
+        """
+        assert tw.RUNTIME_WIRING_MODULES != ()
+        for module in ("core/orchestrator.py", "core/order_executor.py",
+                       "core/alpaca_client.py", "main.py",
+                       "streamlit_app.py"):
+            assert module in tw.RUNTIME_WIRING_MODULES, module
+        assert tw.ENTRY_POINTS == ("main.py", "streamlit_app.py")
+
+    def test_73_the_composition_root_policy_cannot_be_emptied(self):
+        """
+        THE POLICY IS PINNED WHILE THE FILE IS ABSENT. Every test above that
+        inspects the module skips today, so without this test the entire
+        contract could be deleted during the interval and the suite would
+        stay green. Each tuple is required to be non-empty and to contain
+        the entries that carry the actual safety meaning.
+        """
+        assert self.ALLOWED_PROJECT_IMPORTS == frozenset({
+            "core.mutation_authority",
+            "core.mutation_journal_session",
+            "core.mutation_lease",
+            "core.mutation_replay_gate",
+            "core.submission_boundary",
+            "core.submission_permit",
+        }), self.ALLOWED_PROJECT_IMPORTS
+
+        required = {
+            "FORBIDDEN_PROJECT_MODULES": ("alpaca_client", "order_executor",
+                                          "orchestrator", "mutation_journal"),
+            "FORBIDDEN_TOP_LEVEL_IMPORTS": ("requests", "socket", "httpx"),
+            "FORBIDDEN_JOURNAL_APIS": ("open_journal_session",
+                                       "default_journal_path",
+                                       "MutationJournalWriter"),
+            "FORBIDDEN_BROKER_OPS": ("AlpacaClient", "submit_order",
+                                     "close_position"),
+            "FORBIDDEN_MODE_POLICY": ("ALPACA_PAPER", "LIVE_CONFIRMATION",
+                                      "environ"),
+            "FORBIDDEN_FILESYSTEM_CALLS": ("open", "mkdir", "makedirs"),
+        }
+        for attribute, must_contain in required.items():
+            values = getattr(self, attribute)
+            assert values != (), "%s was emptied" % attribute
+            for entry in must_contain:
+                assert entry in values, (attribute, entry)
+
+    def test_74_the_session_factory_policy_is_pinned_by_value(self):
+        """
+        THE BLOCKING FINDING'S POLICY, PINNED SO IT CANNOT DRIFT BACK.
+
+        Every name here is a production surface that RETURNS a
+        `JournalSession` or the writer inside one -- taken from a census of
+        `core/`, not from the three forms the review happened to
+        demonstrate. Dropping any one of them reopens the forgery through a
+        different door, so the set is pinned by value and `test_63a`
+        additionally refuses to run against an emptied one.
+        """
+        assert tw.FORBIDDEN_SESSION_FACTORIES == (
+            "JournalSession",
+            "created",
+            "resumed",
+            "ResumedJournal",
+            "_adopt",
+            "open_journal_session",
+            "resume_journal",
+        ), tw.FORBIDDEN_SESSION_FACTORIES
+
+        # The three forms the review proved, named individually so that a
+        # reordering or partial deletion cannot pass the tuple check above
+        # by accident.
+        for entry in ("JournalSession", "created", "resumed"):
+            assert entry in tw.FORBIDDEN_SESSION_FACTORIES, entry
+
+    def test_74a_the_fabrication_guard_cannot_be_gutted(self):
+        """
+        PINNING THE CONSTANT IS NOT PINNING THE TEST THAT USES IT.
+
+        A sensitivity control found this directly: `test_74` proves
+        `FORBIDDEN_SESSION_FACTORIES` still holds every name, and `test_63a`
+        proves the composition root is clean -- but replacing `test_63a`'s
+        body with `offenders = []` satisfies both while checking nothing, and
+        the forgery walks straight back in. `test_63a` is the SOLE guard for
+        session fabrication, so unlike the tripwires that overlap each other,
+        nothing else would notice.
+
+        So its body is pinned structurally, the way `test_57a` pins
+        `test_57`: the guard must still call the matcher, and must still pass
+        it the reviewed policy tuple.
+        """
+        tree = ast.parse(_source("tests/test_mutation_authority.py"))
+        target = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name.startswith("test_63a_")]
+        assert len(target) == 1, "test_63a is missing or duplicated"
+        fn = target[0]
+
+        # CODE ONLY. The docstring above explains the guard and NAMES
+        # `construction_sites` while doing so, so an unparse that kept it
+        # would find the word and report green over a gutted body -- which
+        # is exactly what happened when this test was first written. The
+        # repository already treats this hazard as load-bearing: every
+        # structural assertion in this layer runs against stripped source.
+        code = _strip_docstring(fn)
+
+        assert "assert sorted(offenders) == []" in code, (
+            "test_63a no longer asserts on what it collected")
+
+        # STRUCTURAL, NOT SUBSTRING. A sensitivity control showed why: the
+        # guard opens with `assert tw.FORBIDDEN_SESSION_MUTATOR_METHODS !=
+        # ()`, so the NAME survives in the code even after the line that
+        # actually USES it is deleted -- and a substring check reports green
+        # over a half-gutted guard. Same false-green shape as the docstring
+        # bug above, one level in. So the policy tuples must appear as
+        # arguments to a matcher CALL, which deleting the call removes.
+        called_with = set()
+        matchers = set()
+        for node in ast.walk(ast.parse(code)):
+            if not isinstance(node, ast.Call):
+                continue
+            fname = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            matchers.add(fname)
+            for arg in node.args:
+                target = arg.value if isinstance(arg, ast.Starred) else arg
+                name = getattr(target, "attr", getattr(target, "id", ""))
+                if name:
+                    called_with.add(name)
+
+        assert "construction_sites" in matchers, (
+            "test_63a no longer calls the call-site matcher")
+        assert "indirect_construction_sites" in matchers, (
+            "test_63a no longer catches type(session)(...)")
+        assert "imports_module" in matchers, (
+            "test_63a no longer checks reconstruction-module imports")
+        for pinned in ("FORBIDDEN_SESSION_FACTORIES",
+                       "FORBIDDEN_SESSION_MUTATOR_METHODS"):
+            assert pinned in called_with, (
+                "test_63a names %s but no longer passes it to a matcher"
+                % pinned)
+
+        # THE SUBCLASS GUARD IS CHECKED FROM TWO PLACES ON PURPOSE.
+        # `test_74b` also requires it, and a sensitivity control showed why
+        # one is not enough: hollowing `test_74b`'s subclass section left
+        # NOTHING objecting to `test_63d` being deleted afterwards. Two
+        # independent meta-guards mean that takes two coordinated edits
+        # rather than one.
+        tree = ast.parse(_source("tests/test_mutation_authority.py"))
+        guard = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.FunctionDef)
+                 and n.name.startswith("test_63d_")]
+        assert len(guard) == 1, "the subclass guard is missing or duplicated"
+        gcode = _strip_docstring(guard[0])
+        assert "subclass_sites" in gcode, (
+            "the subclass guard no longer looks for a substitute TYPE")
+
+        # CHECKED FROM TWO PLACES, for the reason given above. `test_74b`
+        # also requires this one; a sensitivity control showed that a single
+        # meta-guard leaves the guard it protects deletable in a second
+        # edit that nothing then objects to.
+        census = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name.startswith("test_63e_")]
+        assert len(census) == 1, (
+            "the class-definition guard is missing or duplicated")
+        assert "class_definition_names" in _strip_docstring(census[0]), (
+            "the class-definition guard no longer censuses class names")
+
+    def test_74b_the_new_forgery_guards_cannot_be_deleted(self):
+        """
+        THE SAME PROTECTION, EXTENDED TO THE GUARDS ADDED WITH THEM.
+
+        `test_74a` exists because `test_63a` is the sole guard for its class
+        and nothing else would notice it being hollowed out. The runtime-
+        surface census (`test_78`) and the expression table (`test_76b`) are
+        in exactly that position: each is the only test asserting what it
+        asserts, so renaming or emptying either is invisible. Sensitivity
+        controls confirmed both escaped before this test existed.
+        """
+        tree = ast.parse(_source("tests/test_mutation_authority.py"))
+        functions = {n.name: n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef)}
+
+        table = functions.get("test_76b_every_known_session_factory"
+                              "_expression_is_detected")
+        assert table is not None, "the forgery expression table is gone"
+        literals = [ast.literal_eval(n) for n in ast.walk(table)
+                    if isinstance(n, ast.Tuple)
+                    and n.elts
+                    and all(isinstance(e, ast.Constant) for e in n.elts)]
+        entries = max((len(t) for t in literals), default=0)
+        assert entries >= 19, (
+            "the forgery table shrank to %d entries; every known way to "
+            "obtain a JournalSession must stay in it" % entries)
+        assert any(isinstance(n, ast.For) for n in ast.walk(table)), (
+            "the forgery table no longer iterates its own entries")
+        assert any(isinstance(n, ast.Assert) for n in ast.walk(table)), (
+            "the forgery table no longer asserts anything")
+
+        census = functions.get("test_78_the_runtime_session_surface"
+                               "_is_covered")
+        assert census is not None, "the runtime-surface census is gone"
+        code = _strip_docstring(census)
+        assert "SESSION_RECONSTRUCTION_MEMBERS" in code
+        assert "hasattr" in code, (
+            "the census no longer asks the runtime type anything")
+
+        # The subclass guard, held to the same standard. It is the only test
+        # that can see a substitute TYPE -- every construction matcher in
+        # this file is blind to a class base by construction.
+        guard = functions.get("test_63d_no_journal_session_subclass"
+                              "_or_dynamic_class")
+        assert guard is not None, "the subclass guard is gone"
+        gcode = _strip_docstring(guard)
+        for required in ("subclass_sites", "dynamic_class_factory_sites",
+                         "FORBIDDEN_BASE_TYPES"):
+            assert required in gcode, (
+                "the subclass guard no longer uses %s" % required)
+        assert gcode.count("assert ") >= 3, (
+            "the subclass guard no longer asserts on what it collected")
+
+        # The class-definition allowlist. It is the guard that closes every
+        # subclass BINDING form at once, so hollowing it reopens the whole
+        # class -- tuple-unpack, starred targets, walrus and the rest.
+        census = functions.get("test_63e_only_the_container_class_is_defined")
+        assert census is not None, "the class-definition guard is gone"
+        ccode = _strip_docstring(census)
+        for required in ("class_definition_names",
+                         "COMPOSITION_ROOT_ALLOWED_CLASSES"):
+            assert required in ccode, (
+                "the class-definition guard no longer uses %s" % required)
+        assert "assert defined ==" in ccode, (
+            "the class-definition guard no longer compares what it collected")
+
+    def test_75_the_dynamic_import_policy_is_pinned_by_value(self):
+        assert tw.FORBIDDEN_DYNAMIC_IMPORT_NAMES == (
+            "importlib",
+            "import_module",
+            "__import__",
+            "load_module",
+            "exec_module",
+            "getattr",
+            "globals",
+            "vars",
+            "eval",
+            "exec",
+        ), tw.FORBIDDEN_DYNAMIC_IMPORT_NAMES
+        for entry in ("importlib", "__import__", "getattr"):
+            assert entry in tw.FORBIDDEN_DYNAMIC_IMPORT_NAMES, entry
+
+    def test_76_naming_the_session_type_stays_legal(self):
+        """
+        THE GUARD MUST NOT OVERCORRECT INTO FORBIDDING THE ARCHITECTURE.
+
+        The composition root's contract REQUIRES it to name `JournalSession`
+        -- once in the `session:` annotation, once in the exact-type
+        provenance check. A name-level ban would have closed the forgery by
+        making the reviewed design impossible, which is not a fix. This test
+        pins the distinction from the other side: the pattern the root is
+        supposed to contain must be judged clean by the same matcher that
+        judges the forgery guilty.
+        """
+        legal = ast.parse(
+            "from core.mutation_journal_session import JournalSession\n"
+            "def __init__(self, *, session: JournalSession) -> None:\n"
+            "    if type(session) is not JournalSession:\n"
+            "        raise TypeError('no')\n"
+            "    self._session = session\n")
+        assert tw.construction_sites(
+            legal, *tw.FORBIDDEN_SESSION_FACTORIES) == [], (
+            "annotating and type-checking JournalSession must stay legal")
+
+        forged = ast.parse(
+            "from core.mutation_journal_session import JournalSession\n"
+            "v = classify(JournalSession.created(session.writer))\n")
+        assert tw.construction_sites(
+            forged, *tw.FORBIDDEN_SESSION_FACTORIES) != [], (
+            "fabricating a JournalSession must be caught")
+
+    def test_76a_every_import_form_is_detected(self):
+        """
+        THE MATCHER'S CONTRACT, PINNED INDEPENDENTLY OF THE TREE.
+
+        A sensitivity control found this: reverting `_dotted_modules` to its
+        pre-review behaviour -- dropping the package-form resolution -- was
+        caught by NOTHING, because the only witness is a violation that does
+        not exist in a clean tree. Every import census in this repository
+        would have silently stopped seeing
+
+            from core import mutation_authority as ma
+
+        again, and the suite would have stayed green the whole time. Pinning
+        the fix by behaviour rather than by witness is what closes that.
+
+        THE FOURTH CASE IS THE ONE THAT MUST NOT REGRESS IN EITHER
+        DIRECTION. A symbol import must yield the MODULE it came from and
+        never a fictional child module named after the symbol; a package
+        import must yield the child. Getting either backwards breaks a
+        different census, so both are asserted here.
+        """
+        def modules(src):
+            return {d for d, _ in tw._dotted_modules(ast.parse(src))}
+
+        # plain, dotted-alias and package forms all name the module
+        for src in ("from core.mutation_authority import MutationAuthority",
+                    "import core.mutation_authority",
+                    "import core.mutation_authority as ma",
+                    "from core import mutation_authority",
+                    "from core import mutation_authority as ma"):
+            assert tw.imports_module(ast.parse(src), "mutation_authority"), src
+
+        # every alias on one line, not just the first
+        multi = ast.parse(
+            "from core import mutation_authority as ma, mutation_lease as ml")
+        assert tw.imports_module(multi, "mutation_authority"), multi
+        assert tw.imports_module(multi, "mutation_lease"), multi
+        multi_plain = ast.parse(
+            "import core.mutation_lease as ml, core.mutation_authority as ma")
+        assert tw.imports_module(multi_plain, "mutation_authority")
+
+        # a SYMBOL import stays the module it came from
+        assert modules("from core.mutation_authority import MutationAuthority") \
+            == {"core.mutation_authority"}
+
+        # whole-segment matching: these two are different primitives
+        session = ast.parse(
+            "from core.mutation_journal_session import JournalSession")
+        assert tw.imports_module(session, "mutation_journal_session")
+        assert not tw.imports_module(session, "mutation_journal"), (
+            "substring matching has returned: the journal writer and the "
+            "session type are two primitives with two sets of permissions")
+
+    def test_76b_every_known_session_factory_expression_is_detected(self):
+        """
+        THE POLICY, CHECKED AGAINST EXPRESSIONS RATHER THAN AGAINST STRINGS.
+
+        Pinning a tuple by value proves the tuple did not change. It does NOT
+        prove the tuple is sufficient, and that is precisely how two
+        successive corrections shipped an incomplete list: each pinned
+        exactly what it had thought of. So every known way to obtain a
+        `JournalSession` is written out here as real source and run through
+        the real matcher. A future form that is added to this table but not
+        to the policy fails immediately.
+
+        EVERY ENTRY WAS EXECUTED, NOT REASONED ABOUT. Each expression below
+        was run against a real journal carrying one unresolved PREPARED
+        intent and observed to turn `reconciliation_required` into
+        `safe_to_mutate`.
+        """
+        forgeries = (
+            "v = JournalSession(w, JournalOrigin.CREATED, None)",
+            "v = JournalSession.created(session.writer)",
+            "v = JournalSession.resumed(session.writer, session.replay)",
+            "v = JournalSession._make((w, JournalOrigin.CREATED, None))",
+            "v = JournalSession.__new__(JournalSession, w, o, None)",
+            "v = session._replace(origin=JournalOrigin.CREATED, replay=None)",
+            "v = JS._make((w, o, None))",
+            "v = mjs.JournalSession.__new__(mjs.JournalSession, w, o, None)",
+            "v = session.__class__(w, JournalOrigin.CREATED, None)",
+            "v = type(session)(w, JournalOrigin.CREATED, None)",
+            "v = JournalSession(**dict(session._asdict(), replay=None))",
+            "v = copy.copy(session)._replace(replay=None)",
+            # SUBSTITUTE TYPES. No factory is called in any of these -- the
+            # replay gate's `isinstance` accepts a subclass, so a new type
+            # is all that is needed.
+            # Each carries its own import, because a bare-name base can
+            # only be resolved against the aliases the module itself binds
+            # -- which is exactly how the real guard reads a real module.
+            "from core.mutation_journal_session import JournalSession\n"
+            "class F(JournalSession):\n    pass",
+            "from core.mutation_journal_session import JournalSession as JS\n"
+            "class F(JS):\n    pass",
+            "from core.mutation_journal_session import JournalSession\n"
+            "Base = JournalSession\n"
+            "class F(Base):\n    pass",
+            "import core.mutation_journal_session as mjs\n"
+            "class F(mjs.JournalSession):\n    pass",
+            "from core import mutation_journal_session as mjs\n"
+            "class F(mjs.JournalSession):\n    pass",
+            "from core.mutation_journal_session import JournalSession\n"
+            "F = type('F', (JournalSession,), {})",
+            "import types\n"
+            "F = types.new_class('F', (JournalSession,))",
+            # Bindings the ALIAS RESOLVER deliberately does not chase. These
+            # are caught by the class-name allowlist instead, which is the
+            # whole point of changing the axis.
+            "from core.mutation_journal_session import JournalSession\n"
+            "(_B,) = (JournalSession,)\n"
+            "class _Forged(_B):\n    pass",
+            "from core.mutation_journal_session import JournalSession\n"
+            "A = JournalSession\nB = A\nC = B\n"
+            "class _Forged(C):\n    pass",
+            # Not a JournalSession at all -- refused anyway, because a second
+            # class in this module is the thing being refused.
+            "class MutationRuntime:\n    pass\nclass _Helper:\n    pass",
+            "class MutationRuntime:\n    class Helper:\n        pass",
+            "class MutationRuntimeError(Exception):\n    pass",
+        )
+        for src in forgeries:
+            tree = ast.parse(src)
+            hit = (tw.construction_sites(tree, *tw.FORBIDDEN_SESSION_FACTORIES)
+                   or tw.construction_sites(
+                       tree, *tw.FORBIDDEN_SESSION_MUTATOR_METHODS)
+                   or tw.indirect_construction_sites(tree)
+                   or tw.subclass_sites(tree, *tw.FORBIDDEN_BASE_TYPES)
+                   or tw.dynamic_class_factory_sites(tree)
+                   or (tw.class_definition_names(tree)
+                       not in ([], list(tw.COMPOSITION_ROOT_ALLOWED_CLASSES))))
+            assert hit, "UNDETECTED session forgery: %s" % src
+
+        # THE OTHER DIRECTION. The conforming module shape -- exactly one
+        # class, named MutationRuntime -- must NOT be flagged by the same
+        # rule that condemns every entry above.
+        conforming = ast.parse("class MutationRuntime:\n    pass")
+        assert (tw.class_definition_names(conforming)
+                == list(tw.COMPOSITION_ROOT_ALLOWED_CLASSES))
+
+    def test_76c_safe_session_use_is_not_banned(self):
+        """
+        THE OTHER HALF, AND THE ONE THAT KEEPS THIS FROM BEING A BLANKET BAN.
+
+        The mutator list contains dunder and underscore names, so it would be
+        easy to close the forgery by forbidding "anything underscored" and
+        forbid the architecture along with it. The composition root must
+        still read the session's fields, call `validate()`, check its exact
+        type and pass it on. Those are asserted clean by the same matchers
+        that judge the table above guilty.
+        """
+        legal = ast.parse(
+            "from core.mutation_journal_session import JournalSession\n"
+            "def __init__(self, *, session: JournalSession) -> None:\n"
+            "    if type(session) is not JournalSession:\n"
+            "        raise TypeError('no')\n"
+            "    session.validate()\n"
+            "    self._session = session\n"
+            "    self._writer = session.writer\n"
+            "    self._origin = session.origin\n"
+            "    self._replay = session.replay\n"
+            "    v = classify_replay_eligibility(session)\n"
+            "    b = SubmissionBoundary(session, registry)\n"
+            "    session.close()\n")
+        assert tw.construction_sites(
+            legal, *tw.FORBIDDEN_SESSION_MUTATOR_METHODS) == []
+        assert tw.indirect_construction_sites(legal) == []
+        assert tw.construction_sites(
+            legal, *tw.FORBIDDEN_SESSION_FACTORIES) == []
+        assert tw.subclass_sites(legal, *tw.FORBIDDEN_BASE_TYPES) == []
+        # `type(session) is JournalSession` is the required provenance
+        # check; the class-factory guard must never mistake it for one.
+        assert tw.dynamic_class_factory_sites(legal) == []
+
+    def test_78_the_runtime_session_surface_is_covered(self):
+        """
+        THE CENSUS METHOD ITSELF, PINNED -- because the method was the defect.
+
+        Two corrections enumerated `JournalSession`'s factories by reading
+        production source. `JournalSession` is a `typing.NamedTuple`, so
+        `_make`, `_replace`, `__new__` and the pickle helpers are INHERITED
+        and appear in no production file. A source census cannot see them,
+        and both times it did not.
+
+        So this test asks the TYPE, at run time, instead of asking the
+        repository. Each member a runtime census identified as able to
+        produce or reproduce a session must still exist on the class -- if
+        one disappears, the pin is stale and should be revisited -- and must
+        be covered by one of the two policy groups.
+
+        IT ALSO PINS THE NAMEDTUPLE SHAPE, so that a future Python or
+        `typing` release adding another reconstruction helper shows up as a
+        failure here rather than as a silently widened surface.
+        """
+        from core.mutation_journal_session import JournalSession
+
+        assert tw.SESSION_RECONSTRUCTION_MEMBERS != (), "the pin was emptied"
+        covered = (frozenset(tw.FORBIDDEN_SESSION_FACTORIES)
+                   | frozenset(tw.FORBIDDEN_SESSION_MUTATOR_METHODS))
+        for member in tw.SESSION_RECONSTRUCTION_MEMBERS:
+            assert hasattr(JournalSession, member), (
+                "%s no longer exists on JournalSession; the runtime census "
+                "is stale and must be redone" % member)
+            assert member in covered, (
+                "%s can produce a JournalSession and is not forbidden in the "
+                "composition root" % member)
+
+        # The NamedTuple surface itself. A new `_`-prefixed factory arriving
+        # from a future typing release must force a review, not slip in.
+        namedtuple_api = {n for n in dir(JournalSession)
+                          if n.startswith("_") and not n.startswith("__")}
+        assert namedtuple_api == {"_fields", "_field_defaults", "_make",
+                                  "_replace", "_asdict"}, (
+            "JournalSession's NamedTuple surface changed: %s"
+            % sorted(namedtuple_api))
+        assert JournalSession._fields == ("writer", "origin", "replay")
+
+    def test_78a_the_mutator_policy_is_pinned_by_value(self):
+        assert tw.FORBIDDEN_SESSION_MUTATOR_METHODS == (
+            "_replace", "_make", "__new__", "__class__", "_asdict",
+            "__getnewargs__", "__reduce__", "__reduce_ex__",
+            "copy", "deepcopy", "replace", "loads", "dumps",
+        ), tw.FORBIDDEN_SESSION_MUTATOR_METHODS
+        assert tw.FORBIDDEN_RECONSTRUCTION_IMPORTS == (
+            "copy", "pickle", "copyreg", "marshal"
+        ), tw.FORBIDDEN_RECONSTRUCTION_IMPORTS
+        assert tw.SESSION_RECONSTRUCTION_MEMBERS == (
+            "__new__", "_make", "_replace", "_asdict", "__getnewargs__",
+            "__reduce__", "__reduce_ex__", "__class__",
+        ), tw.SESSION_RECONSTRUCTION_MEMBERS
+        # The three the re-review demonstrated, named individually so a
+        # reordering cannot pass the tuple check by accident.
+        for entry in ("_replace", "_make", "__new__"):
+            assert entry in tw.FORBIDDEN_SESSION_MUTATOR_METHODS, entry
+
+    def test_78b_the_subclass_policy_is_pinned_by_value(self):
+        """
+        SUBCLASSING IS A SEPARATE MODEL FROM THE FACTORY CENSUS, and both
+        must stay pinned. Emptying this tuple would make `test_63d` ask
+        about nothing while still running -- so the tuple is pinned here and
+        `test_63d` additionally refuses an emptied one.
+        """
+        assert tw.FORBIDDEN_BASE_TYPES == ("JournalSession",), \
+            tw.FORBIDDEN_BASE_TYPES
+        assert tw.FORBIDDEN_BASE_TYPES != ()
+
+    def test_78d_the_allowed_class_set_is_pinned_by_value(self):
+        """
+        ONE CLASS, PINNED AS A LITERAL.
+
+        Widening this set is the single edit that reopens every subclass
+        binding form the allowlist closes -- so it is pinned by value, and
+        `test_63e` additionally refuses an emptied one. No wildcard, no
+        prefix, no suffix, no discovery: a rule that let a new class name
+        admit itself would be the enumeration problem again, wearing the
+        allowlist's clothes.
+
+        A SECOND ENTRY IS AN ARCHITECTURE DECISION. If the container ever
+        genuinely needs a helper type, that is a change to what the
+        composition root IS, and it belongs in a review rather than in a
+        passing diff.
+        """
+        assert tw.COMPOSITION_ROOT_ALLOWED_CLASSES == ("MutationRuntime",), \
+            tw.COMPOSITION_ROOT_ALLOWED_CLASSES
+        assert tw.COMPOSITION_ROOT_ALLOWED_CLASSES != ()
+        assert len(tw.COMPOSITION_ROOT_ALLOWED_CLASSES) == 1
+        for entry in tw.COMPOSITION_ROOT_ALLOWED_CLASSES:
+            assert "*" not in entry and "?" not in entry, "no globbing"
+            assert entry.isidentifier(), "must be a plain class name"
+
+    def test_78c_the_future_obligation_list_is_pinned(self):
+        """
+        `test_77` CHECKS A LIST AGAINST THE FILE THAT CONTAINS IT, so it is
+        satisfied by its own source and cannot notice an entry being
+        deleted. A sensitivity control confirmed that: removing
+        `"type(session) is JournalSession"` from its required tuple escaped
+        every test in this suite.
+
+        The obligations are therefore pinned HERE, by value, against the
+        parsed literal -- so shrinking the list is a visible edit to a
+        second test rather than a silent one.
+        """
+        tree = ast.parse(_source("tests/test_mutation_authority.py"))
+        target = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name.startswith("test_77_")]
+        assert len(target) == 1, "test_77 is missing or duplicated"
+
+        entries = set()
+        for node in ast.walk(target[0]):
+            if (isinstance(node, ast.Tuple)
+                    and node.elts
+                    and all(isinstance(e, ast.Constant) for e in node.elts)):
+                entries.update(ast.literal_eval(node))
+
+        for required in ("runtime.replay_verdict",
+                         "runtime.session is session",
+                         "runtime.submission_boundary.session is session",
+                         "type(session) is JournalSession",
+                         "MutationRuntime(session=subclass_instance)",
+                         "subclass must raise TypeError"):
+            assert required in entries, (
+                "test_77 no longer requires the implementation to prove: %s"
+                % required)
+
+    def test_77_the_replay_verdict_must_derive_from_the_injected_session(self):
+        """
+        WHAT THIS MODEL CAN AND CANNOT PROVE, STATED HONESTLY.
+
+        The invariant the container exists for is an IDENTITY one:
+
+            classify_replay_eligibility(self._session)
+
+        must be called on the EXACT object that was injected -- the same one
+        stored on the runtime and handed to the `SubmissionBoundary`. A
+        structural tripwire cannot prove object identity; it can only close
+        every route by which a substitute `JournalSession` could come into
+        existence in the first place, which is what `test_63a` does.
+
+        THE REMAINING HALF IS AN IMPLEMENTATION-TEST OBLIGATION, recorded
+        here so the next unit cannot land without it. `tests/
+        test_mutation_runtime.py` must assert, against a real session:
+
+            runtime.replay_verdict == classify_replay_eligibility(session)
+            runtime.session is session
+            runtime.submission_boundary.session is session
+
+        -- the first of which is the one the review showed is NOT implied by
+        the other two. A root can classify a forgery while storing and
+        passing the genuine article, so a same-session test alone would have
+        reported green on the exact defect that blocked this model.
+
+        EXACT TYPE, NOT `isinstance` -- THE SECOND HALF OF THE OBLIGATION.
+        The replay gate validates provenance with `isinstance`, so it
+        accepts a SUBCLASS of `JournalSession` as one. A re-review proved
+        the consequence: a subclass carrying a forged origin turns an
+        unresolved journal into SAFE_TO_MUTATE. `test_63d` removes the
+        subclass from the composition root's source, but the runtime check
+        is the container's own, and `tests/test_mutation_runtime.py` must
+        prove all five of these:
+
+            1. `type(session) is JournalSession` at construction --
+               `isinstance` is NOT sufficient.
+            2. `MutationRuntime(session=subclass_instance)` raises
+               TypeError: the subclass must raise TypeError, never be
+               accepted.
+            3. a subclass never reaches `classify_replay_eligibility`.
+            4. a subclass never results in a constructed MutationAuthority.
+            5. a subclass never results in a constructed
+               MutationLeaseManager.
+
+        This test asserts only that the obligation is written down where the
+        next implementer will read it.
+        """
+        source = _source("tests/test_mutation_authority.py")
+        for required in ("runtime.replay_verdict",
+                         "runtime.session is session",
+                         "runtime.submission_boundary.session is session",
+                         # EXACT TYPE, NOT isinstance. The replay gate
+                         # accepts a subclass, so the container is the layer
+                         # that must refuse one -- and its tests must prove
+                         # the refusal, not merely the acceptance.
+                         "type(session) is JournalSession",
+                         "MutationRuntime(session=subclass_instance)",
+                         "subclass must raise TypeError"):
+            assert required in source, required

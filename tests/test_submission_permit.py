@@ -30,6 +30,7 @@ from core.submission_permit import (
     SubmissionPermitError,
     SubmissionPermitRegistry,
 )
+from tests import f17_tripwire as tw
 
 
 TRADE_ID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
@@ -402,29 +403,42 @@ class TestUnwired:
     #: hold a registry, because it is the one that grants and consumes. It
     #: CONSTRUCTS none -- a private registry would know nothing of what the
     #: process had already sent -- and has zero production callers, both
-    #: pinned in tests/test_submission_boundary.py.
+    #: pinned in tests/test_submission_boundary.py. The third entry is the
+    #: one reviewed composition root, which must construct the process's
+    #: single registry and hand that exact object to the boundary.
     PERMIT_HOLDING_PRODUCTION = ("submission_permit.py",
-                                 "submission_boundary.py")
+                                 "submission_boundary.py",
+                                 tw.COMPOSITION_ROOT)
 
-    def test_24_no_production_module_imports_the_registry(self):
-        root = Path(__file__).resolve().parents[1]
-        offenders = []
-        for path in (root / "core").rglob("*.py"):
-            if path.name in self.PERMIT_HOLDING_PRODUCTION:
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.ImportFrom) and node.module \
-                        and "submission_permit" in node.module:
-                    offenders.append(f"{path}:{node.lineno}")
-                if isinstance(node, ast.Import):
-                    for a in node.names:
-                        if "submission_permit" in a.name:
-                            offenders.append(f"{path}:{node.lineno}")
-        for extra in ("main.py", "streamlit_app.py"):
-            p = root / extra
-            if p.exists() and "submission_permit" in p.read_text():
-                offenders.append(str(p))
+    #: The only production module that may CONSTRUCT a registry. This test
+    #: is NEW: nothing in production has ever built one, so the old suite
+    #: had no construction census to narrow. Adding it now is the point at
+    #: which "one registry per process" stops being a docstring and becomes
+    #: a structural fact -- `submission_boundary.py` in particular is
+    #: forbidden from building a private one, which its own docstring says
+    #: would silently re-grant every identity.
+    PERMIT_CONSTRUCTION_SITES = frozenset({tw.COMPOSITION_ROOT})
+
+    def test_24_only_the_composition_root_imports_the_registry(self):
+        offenders = tw.offending_importers(
+            "submission_permit", self.PERMIT_HOLDING_PRODUCTION)
         assert offenders == [], offenders
+
+    def test_24a_only_the_composition_root_constructs_a_registry(self):
+        offenders = tw.offending_construction_sites(
+            self.PERMIT_CONSTRUCTION_SITES, "SubmissionPermitRegistry")
+        assert offenders == [], offenders
+
+    def test_24b_the_permit_allowlists_are_pinned_by_value(self):
+        assert self.PERMIT_HOLDING_PRODUCTION == (
+            "submission_permit.py", "submission_boundary.py",
+            "mutation_runtime.py"), self.PERMIT_HOLDING_PRODUCTION
+        assert self.PERMIT_CONSTRUCTION_SITES == frozenset(
+            {"mutation_runtime.py"}), self.PERMIT_CONSTRUCTION_SITES
+        for entry in (set(self.PERMIT_HOLDING_PRODUCTION)
+                      | self.PERMIT_CONSTRUCTION_SITES):
+            assert entry.endswith(".py")
+            assert "*" not in entry and "?" not in entry, "no globbing"
 
     def test_25_module_names_no_broker_or_journal_symbol(self):
         src = (Path(__file__).resolve().parents[1]
