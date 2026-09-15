@@ -804,8 +804,15 @@ class TestUnwired:
     #: only production module that may ask it. Startup does not yet ask it,
     #: and that is what `test_35` and the composition-root dormancy tests in
     #: `tests/test_mutation_authority.py` keep true.
+    #: `mutation_replay_gate.py` itself, the composition root that
+    #: classifies its own injected session, and the lifecycle owner -- which
+    #: imports ONLY the `ReplayEligibility` enum, because startup policy has
+    #: to compare the verdict against something, and comparing against a
+    #: string is exactly the drift this suite exists to prevent. The owner
+    #: still may not CALL the classifier: see `GATE_CALL_SITES`.
     GATE_IMPORTERS = frozenset({"mutation_replay_gate.py",
-                                tw.COMPOSITION_ROOT})
+                                tw.COMPOSITION_ROOT,
+                                tw.LIFECYCLE_OWNER})
 
     #: The only production module that may CALL the classifier.
     GATE_CALL_SITES = frozenset({tw.COMPOSITION_ROOT})
@@ -831,10 +838,17 @@ class TestUnwired:
         for rel in ("core/orchestrator.py", "core/order_executor.py",
                     "core/submission_boundary.py", "core/alpaca_client.py"):
             src = _source(rel)
-            for forbidden in ("mutation_replay_gate",
-                              "classify_replay_eligibility",
-                              "ReplayEligibility"):
-                assert forbidden not in src, (rel, forbidden)
+            forbidden = ["mutation_replay_gate", "classify_replay_eligibility",
+                         "ReplayEligibility"]
+            if rel == tw.LIFECYCLE_OWNER_REL:
+                # THE OWNER READS THE VERDICT; IT DOES NOT PRODUCE ONE. It
+                # may name the module it imports the enum from and the enum
+                # itself, because startup has to decide whether to continue.
+                # `classify_replay_eligibility` stays banned: producing a
+                # second verdict is what would make this a second policy.
+                forbidden = ["classify_replay_eligibility"]
+            for name in forbidden:
+                assert name not in src, (rel, name)
 
     def test_36_only_the_composition_root_classifies(self):
         """
@@ -853,11 +867,18 @@ class TestUnwired:
         assert offenders == [], offenders
 
     def test_36a_the_gate_allowlists_are_pinned_by_value(self):
+        assert tw.LIFECYCLE_OWNER == "orchestrator.py", tw.LIFECYCLE_OWNER
+        # THREE IMPORTERS, ONE CALLER, AND THE ASYMMETRY IS THE POINT. The
+        # gate module itself and the composition root that classifies its
+        # own session may both import AND call. The lifecycle owner may only
+        # IMPORT -- it reads `ReplayEligibility` to decide whether startup
+        # continues, and never produces a verdict of its own.
         assert self.GATE_IMPORTERS == frozenset(
-            {"mutation_replay_gate.py", "mutation_runtime.py"}), \
-            self.GATE_IMPORTERS
+            {"mutation_replay_gate.py", "mutation_runtime.py",
+             "orchestrator.py"}), self.GATE_IMPORTERS
         assert self.GATE_CALL_SITES == frozenset(
             {"mutation_runtime.py"}), self.GATE_CALL_SITES
+        assert tw.LIFECYCLE_OWNER not in self.GATE_CALL_SITES
         for entry in self.GATE_IMPORTERS | self.GATE_CALL_SITES:
             assert entry.endswith(".py")
             assert "*" not in entry and "?" not in entry, "no globbing"

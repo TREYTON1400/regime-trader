@@ -713,7 +713,15 @@ class TestF17RemainsOpen:
         # The decision layer holds an identity too, and is held to the same
         # line: it may NAME a trade, never send or record that name.
         orchestrator = (core / "orchestrator.py").read_text()
-        assert "client_order_id" not in orchestrator
+        # NARROWED TO THE SENDING AND RECORDING FORMS, matching the
+        # executor assertions above. F17 startup wiring made the
+        # orchestrator REPORT which intents a journal says are unresolved
+        # (`verdict.blocking_client_order_ids`) when it refuses to start.
+        # Naming an unfinished intent in a refusal message is the opposite
+        # of sending one: nothing is submitted, nothing is journalled, and
+        # the process does not start.
+        assert "client_order_id=" not in orchestrator
+        assert "encode_client_order_id" not in orchestrator
         assert "encode_client_order_id" not in orchestrator
         assert "mutation_journal" not in orchestrator
         assert "submission_permit" not in orchestrator

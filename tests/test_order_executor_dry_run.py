@@ -675,8 +675,19 @@ class TestOrchestratorWiring:
 
     @staticmethod
     def _startup_source():
+        """
+        The startup source that actually builds the executor.
+
+        F17 startup wiring split component construction out of `_startup`
+        into `_startup_components` so the mutation-runtime cleanup boundary
+        is a single statement. The invariant this suite guards -- that the
+        ONE production construction passes the already-resolved dry-run
+        state -- is unchanged; only which method holds it moved. Both are
+        read so this cannot silently pass by looking in an empty method.
+        """
         from core.orchestrator import Orchestrator
-        return inspect.getsource(Orchestrator._startup)
+        return (inspect.getsource(Orchestrator._startup)
+                + inspect.getsource(Orchestrator._startup_components))
 
     def test_production_construction_passes_the_resolved_dry_run_state(self):
         src = self._startup_source()

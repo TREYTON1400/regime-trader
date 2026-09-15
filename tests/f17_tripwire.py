@@ -140,6 +140,26 @@ BOOTSTRAP_MODULE = "mutation_bootstrap.py"
 #: The same module, as a repository-relative path.
 BOOTSTRAP_MODULE_REL = "core/" + BOOTSTRAP_MODULE
 
+#: The ONE production module permitted to CONSUME the bootstrap helper, and
+#: therefore to own a `MutationRuntime` for a process's lifetime.
+#:
+#: WHY THE ORCHESTRATOR AND NOTHING ELSE. The runtime holds an exclusive
+#: `flock` on the journal for as long as it lives, so its owner must outlive
+#: every component that could produce a broker mutation and must be reachable
+#: from shutdown. That is the startup/lifecycle object, not execution logic:
+#: `OrderExecutor` is deliberately NOT permitted here, and admitting it later
+#: would be a decision about where journal lifetime lives, not a detail.
+#:
+#: WHAT BEING NAMED HERE DOES NOT BUY. The orchestrator may call the helper,
+#: hold the returned runtime, read its verdict enum and close it. It may not
+#: open a journal, pass `allow_create`, name `JournalSession`, call
+#: provisioning, construct a `MutationRuntime`, or construct any mutation
+#: primitive -- every one of those remains asserted against it.
+LIFECYCLE_OWNER = "orchestrator.py"
+
+#: The same module, as a repository-relative path.
+LIFECYCLE_OWNER_REL = "core/" + LIFECYCLE_OWNER
+
 #: Category C. Named individually so that editing any one of them fires a
 #: tripwire, rather than relying on a rule about where files live.
 RUNTIME_WIRING_MODULES = (
@@ -400,8 +420,14 @@ def bootstrap_module_exists() -> bool:
     Whether the reviewed startup-bootstrap helper has been authored.
 
     SAME DISCIPLINE AS THE TWO ABOVE: it may only ADD one known module to a
-    known set, never empty one, and every base set it widens stays pinned by
-    value by a meta-test that does not depend on this file being present.
+    known set, never empty one. The LITERAL it admits is pinned by value by
+    a meta-test in `tests/test_mutation_authority.py`, so repointing this
+    constant at another module cannot quietly sanction that module.
+
+    NOT EVERY SET IT WIDENS IS ITSELF PINNED BY VALUE -- some expected sets
+    are built inline at their use site. Those are covered by independent
+    censuses rather than by a meta-test, which is why more than one tripwire
+    fires when an unsanctioned consumer appears.
     """
     return bootstrap_module_path().is_file()
 

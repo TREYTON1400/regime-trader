@@ -1930,6 +1930,14 @@ class TestCompositionRoot:
         """
         assert tw.RUNTIME_WIRING_MODULES != (), "the census was emptied"
         for rel in tw.RUNTIME_WIRING_MODULES:
+            if rel == tw.LIFECYCLE_OWNER_REL:
+                # THE OWNER MAY NAME WHAT IT OWNS. It holds a
+                # `MutationRuntime` for the process lifetime, so the field
+                # and its cleanup helper necessarily spell the name. What
+                # it still may not do -- import the runtime module or
+                # CONSTRUCT one -- is asserted in `test_70` and `test_68`,
+                # which is where the real category-C floor lives.
+                continue
             src = _source(rel)
             for forbidden in ("mutation_runtime", "MutationRuntime"):
                 assert forbidden not in src, (rel, forbidden)
@@ -1944,9 +1952,18 @@ class TestCompositionRoot:
         assert tw.RUNTIME_WIRING_MODULES != (), "the census was emptied"
         for rel in tw.RUNTIME_WIRING_MODULES:
             tree = ast.parse(_source(rel))
-            for primitive in ("mutation_authority", "mutation_lease",
-                              "submission_boundary", "submission_permit",
-                              "mutation_replay_gate", "mutation_runtime"):
+            primitives = ["mutation_authority", "mutation_lease",
+                          "submission_boundary", "submission_permit",
+                          "mutation_replay_gate", "mutation_runtime"]
+            if rel == tw.LIFECYCLE_OWNER_REL:
+                # THE OWNER READS THE VERDICT ENUM, AND ONLY THAT. Startup
+                # policy -- continue, or fail closed -- now lives with the
+                # lifecycle owner, and deciding it against a string instead
+                # of `ReplayEligibility` is exactly the drift this suite
+                # exists to prevent. Every other primitive import stays
+                # banned for it, and so does constructing any of them.
+                primitives.remove("mutation_replay_gate")
+            for primitive in primitives:
                 assert tw.imports_module(tree, primitive) == [], (
                     rel, primitive)
             constructions = tw.construction_sites(
@@ -1980,6 +1997,52 @@ class TestCompositionRoot:
             "COMPOSITION_ROOT is computed rather than pinned -- a discovered "
             "root is a root that can grant itself the exemption")
         assert assigned[0].value.value == "mutation_runtime.py"
+
+    def test_71a_the_admitted_module_literals_are_pinned(self):
+        """
+        THE SAME DISCIPLINE `test_71` GIVES THE COMPOSITION ROOT, EXTENDED
+        TO THE TWO MODULES ADMITTED SINCE. Each of those constants sanctions
+        one production module by name -- provisioning to create a journal,
+        bootstrap to compose a runtime, the orchestrator to own one. An
+        unpinned constant could be REPOINTED at another module, which would
+        sanction that module without any census noticing the substitution.
+
+        Pinned by value, as a single literal assignment, with no wildcard
+        character, so repointing is a visible edit to a reviewed test rather
+        than a one-word change in a helper.
+        """
+        for name, expected in (("PROVISIONING_MODULE",
+                                "mutation_journal_provisioning.py"),
+                               ("BOOTSTRAP_MODULE", "mutation_bootstrap.py"),
+                               ("LIFECYCLE_OWNER", "orchestrator.py")):
+            value = getattr(tw, name)
+            assert value == expected, (name, value)
+            assert "*" not in value and "?" not in value, name
+            rel = getattr(tw, name + "_REL")
+            assert rel == "core/" + expected, (name, rel)
+
+        tree = ast.parse(_source("tests/f17_tripwire.py"))
+        for name in ("PROVISIONING_MODULE", "BOOTSTRAP_MODULE",
+                     "LIFECYCLE_OWNER"):
+            assigned = [n for n in ast.walk(tree)
+                        if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == name
+                                for t in n.targets)]
+            assert len(assigned) == 1, ("%s is not assigned once" % name)
+            assert isinstance(assigned[0].value, ast.Constant), name
+
+    def test_71b_the_admitted_modules_are_distinct_and_real(self):
+        """
+        Three different files, each of which exists. A constant quietly
+        aliased to another admitted module would double one module's
+        permissions while the census still read as three named entries.
+        """
+        names = [tw.PROVISIONING_MODULE, tw.BOOTSTRAP_MODULE,
+                 tw.LIFECYCLE_OWNER]
+        assert len(set(names)) == 3, names
+        for rel in (tw.PROVISIONING_MODULE_REL, tw.BOOTSTRAP_MODULE_REL,
+                    tw.LIFECYCLE_OWNER_REL):
+            assert (_repo_root() / rel).is_file(), rel
 
     def test_72_the_runtime_wiring_census_cannot_be_emptied(self):
         """

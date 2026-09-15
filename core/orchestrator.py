@@ -33,6 +33,8 @@ from core.data_freshness import (
     latest_bar_timestamp,
     regime_asof_from_state,
 )
+from core.mutation_bootstrap import bootstrap_mutation_runtime
+from core.mutation_replay_gate import ReplayEligibility
 from core.order_intent import IntentKind, new_intent
 from core.regime_strategies import _compute_atr, Direction
 
@@ -242,6 +244,29 @@ class Orchestrator:
         # Runtime state
         self._shutdown_requested: bool = False
         self._components_initialized: bool = False
+
+        # F17 mutation-runtime ownership.
+        #
+        # THE ORCHESTRATOR IS THE PROCESS-LIFECYCLE OWNER. The runtime holds
+        # an exclusive `flock` on the mutation journal for as long as it
+        # lives, so exactly one object must be responsible for closing it,
+        # and that object must outlive every component that could produce a
+        # broker mutation. `OrderExecutor` is deliberately NOT that owner:
+        # it is execution logic, and the journal is process lifetime.
+        self._mutation_runtime = None
+
+        # ONE AUTHORITY EPOCH PER PROCESS, AND THIS IS THE WHOLE POINT OF
+        # THE FLAG. Once a bootstrap has been ATTEMPTED -- whether it
+        # succeeded, refused LIVE, found no journal, or classified the
+        # journal as owing reconciliation -- this process may never try
+        # again. Re-attempting would let a failed start silently reclassify
+        # a journal it has already been refused, and "restart and see" is
+        # exactly the loop that turns an unresolved mutation into a
+        # forgotten one. The restart boundary is a fresh process.
+        #
+        # It is deliberately set BEFORE the helper is called, not after a
+        # success: a bootstrap that raised still consumed the epoch.
+        self._mutation_bootstrap_attempted: bool = False
         self._last_bar_time: Optional[pd.Timestamp] = None
         self._missed_bars: int = 0
         self._current_regime_label: str = ""
@@ -289,16 +314,23 @@ class Orchestrator:
 
         Raises RuntimeError if the lock file is present or a health check fails.
         """
+
+        # ONE BOOTSTRAP ATTEMPT PER ORCHESTRATOR, CHECKED FIRST. A second
+        # `_startup` on the same instance must not reach the helper, open a
+        # journal, or build a second runtime -- the first attempt already
+        # consumed this process's authority epoch, whatever its outcome.
+        # Recovery is a restart, whose fresh replay either clears or does
+        # not.
+        if getattr(self, "_mutation_bootstrap_attempted", False):
+            raise RuntimeError(
+                "refusing to start: this Orchestrator has already attempted "
+                "mutation-runtime bootstrap. One process gets one mutation "
+                "authority epoch; re-attempting would reclassify a journal "
+                "this process has already been answered about. Restart to "
+                "obtain a fresh one."
+            )
+
         from core.alpaca_client import AlpacaClient
-        from core.market_data import MarketData
-        from core.feature_engineering import FeatureEngineer
-        from core.hmm_engine import HMMEngine
-        from core.regime_strategies import RegimeStrategy
-        from core.risk_manager import RiskManager, CircuitBreaker
-        from core.order_executor import OrderExecutor
-        from core.position_tracker import PositionTracker
-        from core.alerts import AlertManager
-        from core.dashboard import TerminalDashboard
 
         logger.warning(
             "Orchestrator._startup | session=%s dry_run=%s symbols=%s",
@@ -318,6 +350,73 @@ class Orchestrator:
         # 3. Market hours
         if not self._dry_run:
             self._check_market_hours()
+
+        # 4. F17 MUTATION RUNTIME -- BEFORE ANY MUTATION-CAPABLE COMPONENT.
+        #
+        # Placed here, after the broker client exists and after the two
+        # gates that can refuse a start outright, and BEFORE `OrderExecutor`
+        # is constructed. That ordering is the safety property: a process
+        # whose journal owes reconciliation never builds the object that
+        # could submit an order, rather than building it and then
+        # remembering not to use it.
+        #
+        # THE EPOCH IS CONSUMED BEFORE THE CALL, NOT AFTER IT. A bootstrap
+        # that raises has still asked the question, and asking twice is how
+        # a refused journal gets reclassified by a retry loop.
+        self._mutation_bootstrap_attempted = True
+        runtime = bootstrap_mutation_runtime(client=self.client)
+        self._mutation_runtime = runtime
+
+        # 5. THE VERDICT IS STARTUP POLICY, AND IT LIVES HERE. The helper
+        # deliberately returns a runtime for either eligibility; deciding
+        # what a reconciliation-owing journal means for startup is the
+        # lifecycle owner's call, not the helper's.
+        #
+        # `is not SAFE_TO_MUTATE` rather than `is RECONCILIATION_REQUIRED`:
+        # a future third state must fail closed, not fall through the gap
+        # between two named ones.
+        verdict = runtime.replay_verdict
+        if verdict.eligibility is not ReplayEligibility.SAFE_TO_MUTATE:
+            self._release_mutation_runtime()
+            raise RuntimeError(self._reconciliation_refusal(verdict))
+
+        # 6. EVERYTHING BELOW OWNS A LIVE JOURNAL LOCK. From here until
+        # `_startup` returns, a failure must release it inside this process
+        # -- `run_live` re-raises a startup failure WITHOUT calling
+        # `shutdown()`, so nothing else would. `BaseException` rather than
+        # `Exception` because a Ctrl-C between here and the end of startup
+        # would otherwise hold the flock for the life of the process and
+        # make the next start refuse with a lock conflict that describes
+        # nothing about what actually went wrong.
+        try:
+            self._startup_components()
+        except BaseException:
+            self._release_mutation_runtime()
+            raise
+
+    def _startup_components(self) -> None:
+        """
+        Construct every subsystem after the mutation runtime is SAFE.
+
+        SPLIT OUT SO THE CLEANUP BOUNDARY IS A SINGLE STATEMENT. Every line
+        here runs while this process holds the journal's exclusive lock, and
+        `_startup` wraps the one call that reaches them. Inlining this back
+        into `_startup` would mean an eighty-line `try` whose scope a
+        reviewer has to measure by eye, and a future step appended in the
+        wrong place would silently fall outside the guard.
+
+        Nothing here is otherwise changed: the order, the objects and the
+        arguments are exactly what `_startup` built before F17 wiring.
+        """
+        from core.market_data import MarketData
+        from core.feature_engineering import FeatureEngineer
+        from core.hmm_engine import HMMEngine
+        from core.regime_strategies import RegimeStrategy
+        from core.risk_manager import RiskManager, CircuitBreaker
+        from core.order_executor import OrderExecutor
+        from core.position_tracker import PositionTracker
+        from core.alerts import AlertManager
+        from core.dashboard import TerminalDashboard
 
         # 4. Remaining subsystems (order matters — circuit_breaker first)
         self.circuit_breaker = CircuitBreaker(self.config)
@@ -414,6 +513,92 @@ class Orchestrator:
             "System online | session=%s equity=%.2f",
             self.session_id, self._session_start_equity,
         )
+
+    def _release_mutation_runtime(self) -> None:
+        """
+        Close the mutation runtime and forget it. Safe to call repeatedly.
+
+        BOTH HALVES MATTER, AND IN THIS ORDER. Closing without clearing
+        leaves a dead runtime reachable from the orchestrator; clearing
+        without closing leaks the journal's `flock` until the process dies,
+        which blocks the NEXT start with a lock conflict. The field is
+        cleared in a `finally` so a failing close cannot leave a stale
+        reference behind.
+
+        IT DOES NOT RE-RAISE A CLEANUP FAILURE. This runs on the startup
+        failure path, where an original exception is already in flight, and
+        a cleanup error must not replace the reason startup actually failed
+        -- the operator needs the first one. It is logged instead, at
+        error level, because a journal that would not close is worth
+        knowing about even when it is not the headline.
+
+        `MutationRuntime.close()` is itself idempotent, so a second call
+        here is a no-op rather than something to guard against.
+
+        READ DEFENSIVELY, because teardown must work on a half-built
+        object. `shutdown()` is reachable from a signal handler and from
+        `run_live`'s `finally` at any point, including on an Orchestrator
+        whose `__init__` never completed -- and an `AttributeError` raised
+        HERE would abort the rest of shutdown. The same reason
+        `AlpacaClient.account_identity` reads `_account_id` this way.
+        """
+        runtime = getattr(self, "_mutation_runtime", None)
+        if runtime is None:
+            self._mutation_runtime = None
+            return
+        try:
+            runtime.close()
+        except Exception as exc:          # pragma: no cover - defensive
+            logger.error(
+                "Failed to close the mutation runtime during cleanup: %s. "
+                "The journal lock may remain held until this process exits.",
+                exc,
+            )
+        finally:
+            self._mutation_runtime = None
+
+    @staticmethod
+    def _reconciliation_refusal(verdict) -> str:
+        """
+        The operator-facing reason a reconciliation-owing journal refuses.
+
+        BOUNDED ON PURPOSE. An unresolved journal can name many intents, and
+        a start that dumps all of them buries the one fact the operator
+        needs -- that this is not a crash, it is unfinished business. The
+        count is exact, the sample is small, and the omission is stated
+        rather than silent.
+
+        NO IDENTIFIER HERE IS A CREDENTIAL. A client order id is a
+        deterministic per-intent name derived from a trade id; the account
+        is never printed, and nothing in this message is a secret.
+
+        IT SUGGESTS NOTHING DESTRUCTIVE. There is no automatic
+        reconciliation yet, and deleting or re-provisioning the journal
+        would discard exactly the evidence that makes the next decision
+        safe, so neither is offered.
+        """
+        blocking = tuple(verdict.blocking_client_order_ids)
+        shown = ", ".join(blocking[:5]) if blocking else "(none reported)"
+        omitted = ""
+        if len(blocking) > 5:
+            omitted = " (+%d more not shown)" % (len(blocking) - 5)
+        return (
+            "refusing to start: the mutation journal reports %s and owes "
+            "reconciliation for %d unfinished broker mutation(s): %s%s. "
+            "Automatic reconciliation is not implemented, so this process "
+            "will not trade until the outstanding intents are resolved "
+            "manually. The journal was left untouched -- do not delete or "
+            "re-provision it, it is the only record of what is unfinished."
+            # `getattr(..., "name", ...)` because this branch exists to
+            # handle an eligibility this code does NOT know about. A future
+            # state that is not an enum member would otherwise crash the
+            # message builder, and the operator would see an AttributeError
+            # instead of the reason their start was refused. Startup still
+            # fails closed either way; this is about saying why.
+            % (getattr(verdict.eligibility, "name", verdict.eligibility),
+               len(blocking), shown, omitted)
+        )
+
 
     # ------------------------------------------------------------------
     # Market-hours gate
@@ -1985,6 +2170,19 @@ class Orchestrator:
                 logger.debug("cancel_all_orders error: %s", exc)
         elif self.order_executor is not None:
             logger.info("[DRY RUN] Skipping cancel_all_orders on shutdown.")
+
+        # 5b. THE MUTATION RUNTIME CLOSES LAST AMONG MUTATION-RELEVANT WORK.
+        #
+        # AFTER the cancel above, never before: that cancel is a real broker
+        # mutation, and `MutationRuntime.close()` deliberately does not wait
+        # for anything -- closing first would release the journal while a
+        # mutation it is supposed to record was still in flight.
+        #
+        # BEFORE the snapshot below, deliberately. `_save_snapshot` and
+        # `_print_session_summary` are unguarded, so a failure in either
+        # would skip this if it sat at the end, and a leaked flock blocks
+        # the NEXT start with an error that describes the wrong problem.
+        self._release_mutation_runtime()
 
         # 6. Final snapshot
         self._save_snapshot()

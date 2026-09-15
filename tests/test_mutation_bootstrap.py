@@ -63,6 +63,8 @@ from core.mutation_replay_gate import ReplayEligibility
 from core.mutation_runtime import MutationRuntime
 from core.order_intent import IntentKind, new_intent
 
+from tests import f17_tripwire as tw
+
 import core.mutation_bootstrap as B
 from core.mutation_bootstrap import (
     MutationBootstrapError,
@@ -887,8 +889,14 @@ class TestIsolation:
     RUNTIME_MODULES = ("main.py", "core/orchestrator.py",
                        "core/order_executor.py", "core/alpaca_client.py")
 
-    def test_45_no_production_module_imports_the_helper(self):
-        """The helper is landed unwired: zero callers anywhere in core/."""
+    def test_45_the_lifecycle_owner_is_the_only_importer(self):
+        """
+        EXACTLY ONE CONSUMER, NAMED. The helper exists to be called by the
+        startup/lifecycle owner, and by nothing else: a second consumer
+        would mean two objects believing they may acquire the process's one
+        mutation-authority epoch. Pinned by exact equality through the
+        shared authority, so a second importer fires here.
+        """
         importers = []
         for path in sorted((_repo_root() / "core").glob("*.py")):
             if path.name == "mutation_bootstrap.py":
@@ -900,10 +908,17 @@ class TestIsolation:
                 if isinstance(node, ast.Import) and any(
                         "mutation_bootstrap" in a.name for a in node.names):
                     importers.append(path.name)
-        assert importers == [], importers
+        assert importers == [tw.LIFECYCLE_OWNER], importers
 
-    def test_46_no_entry_point_or_runtime_module_names_it(self):
+    def test_46_no_other_entry_point_or_runtime_module_names_it(self):
+        """
+        Every wiring module EXCEPT the lifecycle owner stays clean -- the
+        entry points in particular, so no global bootstrap can appear in
+        `main.py` and drag offline modes into needing a journal.
+        """
         for rel in self.RUNTIME_MODULES + ("streamlit_app.py",):
+            if rel == tw.LIFECYCLE_OWNER_REL:
+                continue
             src = _source(rel)
             for forbidden in ("mutation_bootstrap",
                               "bootstrap_mutation_runtime"):

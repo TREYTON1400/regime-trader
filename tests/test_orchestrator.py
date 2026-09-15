@@ -197,9 +197,28 @@ class TestConstruction:
 # TestStartup
 # ---------------------------------------------------------------------------
 
+def _safe_runtime_double():
+    """A MutationRuntime stand-in whose journal reports SAFE_TO_MUTATE."""
+    from core.mutation_replay_gate import ReplayEligibility
+    runtime = MagicMock()
+    runtime.replay_verdict.eligibility = ReplayEligibility.SAFE_TO_MUTATE
+    runtime.replay_verdict.blocking_client_order_ids = ()
+    return runtime
+
+
 class TestStartup:
     def _patch_startup(self, orchestrator, *, lock_exists=False):
-        """Return a context manager stack that stubs out all _startup I/O."""
+        """
+        Return a context manager stack that stubs out all _startup I/O.
+
+        TIER-1 STUB, INCLUDING THE F17 BOOTSTRAP. These tests are about
+        startup plumbing -- the lock gate, the market-hours gate, the
+        initialized flag -- not about mutation safety, so the bootstrap is
+        replaced by a runtime double reporting SAFE_TO_MUTATE. The real
+        journal/runtime semantics are exercised against a real temporary
+        journal in `tests/test_orchestrator_mutation_bootstrap.py`; stubbing
+        here would only make those blind if it were the ONLY coverage.
+        """
         import contextlib
 
         @contextlib.contextmanager
@@ -218,6 +237,8 @@ class TestStartup:
                 patch("core.dashboard.TerminalDashboard"),
                 patch.object(orchestrator, "_load_or_train_hmm", return_value=MagicMock()),
                 patch.object(orchestrator, "_restore_snapshot"),
+                patch("core.orchestrator.bootstrap_mutation_runtime",
+                      return_value=_safe_runtime_double()),
             ):
                 mock_path_cls.return_value.exists.return_value = lock_exists
                 mock_strat.return_value.initialize = MagicMock()
