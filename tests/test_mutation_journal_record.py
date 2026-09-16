@@ -1553,10 +1553,18 @@ class TestNotWired:
         # the model. It reaches no broker: it takes an opaque mutation
         # callable and imports no client, which `test_59` in
         # tests/test_submission_boundary.py pins directly.
+        # F17-6 ADDS `order_executor`, AND NARROWS WHAT THAT MEANS. The
+        # protected initial submit must DESCRIBE its mutation to the boundary
+        # -- side, order type, time-in-force -- and branch on the outcome
+        # state it is handed back. Those four enums are shared vocabulary, not
+        # journal capability: `test_108` pins that the executor imports those
+        # four names and nothing else from this module, and that it can build
+        # no record and append nothing.
         assert direct == {"mutation_journal", "mutation_journal_replay",
-                          "submission_boundary"}, (
-            "only the journal layer and the submission boundary may consume "
-            "the record model; got %s" % sorted(direct))
+                          "submission_boundary", "order_executor"}, (
+            "only the journal layer, the submission boundary and the "
+            "protected-submit owner may consume the record model; got %s"
+            % sorted(direct))
 
         # F17-5: `order_executor` reaches the layer through the injected
         # session TYPE alone. `test_108` pins that it is the only reference
@@ -1594,11 +1602,40 @@ class TestNotWired:
         reach a broker request.
         """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        assert "client_order_id=" not in src
+        # F17-6 REPLACES THE BLANKET `client_order_id=` BAN WITH THE THING
+        # IT WAS STANDING IN FOR. The executor now names that keyword once,
+        # passing the identity the BOUNDARY stamped to `revoke()` as
+        # correlation evidence. What must stay impossible is the executor
+        # STAMPING one, so the check is on assignment rather than on the
+        # substring: `SubmissionBoundary` remains the only writer of this
+        # field, and the executor reads it back or does without it.
+        import ast as _ast
+        for node in _ast.walk(_ast.parse(src)):
+            if isinstance(node, _ast.Assign):
+                for target in node.targets:
+                    assert not (isinstance(target, _ast.Attribute)
+                                and target.attr == "client_order_id"), (
+                        "order_executor must never stamp a client_order_id; "
+                        "line %d" % node.lineno)
         assert "encode_client_order_id" not in src
         assert [l.strip() for l in src.splitlines()
                 if "mutation_journal" in l] == [
-            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
+            "from core.mutation_journal_record import (",
+            "from core.mutation_journal_session import JournalSession"], (
+                "unexpected journal reference")
+        # THE FOUR SHARED ENUMS, AND NOTHING THAT BUILDS A RECORD. F17-6 lets
+        # the executor DESCRIBE a mutation to the boundary -- side, type,
+        # time-in-force and the outcome state it branches on -- while the
+        # boundary remains the only component that constructs or appends one.
+        tree = ast.parse(src)
+        imported = sorted(
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "core.mutation_journal_record"
+            for alias in node.names)
+        assert imported == ["JournalOrderType", "JournalSide", "JournalState",
+                            "JournalTimeInForce"], imported
         assert "new_prepared_record" not in src
         assert "PreparedRecord" not in src
         assert "TransitionRecord" not in src

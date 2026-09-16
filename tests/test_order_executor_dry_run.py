@@ -31,6 +31,8 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from tests.conftest import protected_capabilities
+
 from core.order_executor import (
     DryRunMutationError,
     OrderExecutor,
@@ -55,6 +57,10 @@ BROKER_CONFIG = {
 # the source so the list cannot silently fall behind the code.
 MUTATION_BOUNDARIES = (
     "submit_order",
+    # F17-6: `submit_order`'s INITIAL send now goes through the protected
+    # path, which is where the broker mutator is named. It carries its own
+    # dry-run gate, so both the entry point and the helper are boundaries.
+    "_protected_initial_submit",
     "submit_bracket_order",
     "submit_market_order",
     "submit_limit_order",
@@ -113,6 +119,20 @@ def _broker_client():
 
     client._with_retry.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
     client._mutate_once.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
+
+    # F17-6. Two facts the protected initial submit needs from a broker
+    # double: the client must be able to answer the PUBLIC resolved-mode
+    # accessor, and the venue must echo the submitted client_order_id --
+    # SubmissionBoundary records ACKNOWLEDGED only when the returned
+    # identity matches the one it stamped.
+    client.is_paper = True
+
+    def _echo_submit(order_data=None, **kwargs):
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
+
+    trading.submit_order.side_effect = _echo_submit
+
     client.cancel_all_orders.return_value = 0
     client.liquidate_all.return_value = []
     client.get_positions.return_value = []
@@ -126,12 +146,15 @@ def _broker_client():
 
 
 def _executor(dry_run, client=None, logger=None):
+    boundary, lease_manager = protected_capabilities()
     return OrderExecutor(
         client if client is not None else _broker_client(),
         MagicMock(name="RiskManager"),
         config=BROKER_CONFIG,
         logger=logger if logger is not None else MagicMock(name="TradeLogger"),
         dry_run=dry_run,
+        submission_boundary=boundary,
+        mutation_lease_manager=lease_manager,
     )
 
 
@@ -242,6 +265,20 @@ def _invoke(executor, name):
         # F17-5: identity is the caller's. Supplied here so the dry-run
         # refusal is still what fails -- not a missing-argument TypeError.
         return fn(_signal(), _decision(), intent=entry_intent())
+    if name == "_protected_initial_submit":
+        # F17-6. Called with a real request object so the refusal that fails
+        # is the dry-run gate rather than a missing attribute. Under dry-run
+        # nothing past that first statement runs, so the absent capabilities
+        # are never consulted -- which is the point: the simulated mutation
+        # is turned away before anything else is even asked.
+        from alpaca.trading.enums import OrderSide as _AlpacaSide
+        from alpaca.trading.enums import TimeInForce as _AlpacaTIF
+        from alpaca.trading.requests import LimitOrderRequest as _LimitReq
+        return fn(intent=entry_intent(),
+                  order_req=_LimitReq(symbol="SPY", qty=10.0,
+                                      side=_AlpacaSide.BUY,
+                                      time_in_force=_AlpacaTIF.DAY,
+                                      limit_price=100.0))
     if name == "submit_bracket_order":
         return fn(_signal(), _decision())
     if name == "_submit_market_retry":
@@ -867,14 +904,52 @@ class TestSurfaceIsComplete:
                         mutates = True
             if mutates:
                 found[fn.name] = "_refuse_if_dry_run" in ast.dump(fn)
+
         return found
 
     def test_source_derived_surface_matches_the_declared_list(self):
+        """
+        Nothing reaches a broker mutator without being declared, and the one
+        declared entry that stopped naming a mutator did so for a named
+        reason.
+
+        WHY THIS IS NO LONGER A PLAIN EQUALITY (F17-6). `submit_order` used
+        to call `_mutate_once` itself; its initial send now goes through
+        `_protected_initial_submit`. Under a direct-call sweep it therefore
+        disappears from the derived set -- and simply deleting it from the
+        inventory would quietly drop the repository's most important mutation
+        entry point from its own census. So the anti-drift half is kept exact
+        (nothing undeclared may appear) and the delegation is pinned by name
+        rather than inferred, so a future edit that moves the send somewhere
+        else fails here instead of passing silently.
+        """
         derived = set(self._boundaries_from_source())
-        assert derived == set(MUTATION_BOUNDARIES), (
-            f"inventory drift — only in source: {sorted(derived - set(MUTATION_BOUNDARIES))}; "
-            f"only in list: {sorted(set(MUTATION_BOUNDARIES) - derived)}"
+        undeclared = sorted(derived - set(MUTATION_BOUNDARIES))
+        assert undeclared == [], (
+            f"inventory drift — undeclared broker mutation boundaries: "
+            f"{undeclared}"
         )
+
+        delegating = sorted(set(MUTATION_BOUNDARIES) - derived)
+        assert delegating == ["submit_order"], (
+            f"a declared boundary stopped naming a broker mutator: "
+            f"{delegating}"
+        )
+
+        import ast as _ast
+        import core.order_executor as _mod
+        tree = _ast.parse(inspect.getsource(_mod))
+        klass = next(n for n in tree.body if isinstance(n, _ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        fn = next(f for f in klass.body if isinstance(f, _ast.FunctionDef)
+                  and f.name == "submit_order")
+        delegated = {node.func.attr for node in _ast.walk(fn)
+                     if isinstance(node, _ast.Call)
+                     and isinstance(node.func, _ast.Attribute)
+                     and node.func.attr in MUTATION_BOUNDARIES}
+        assert "_protected_initial_submit" in delegated, (
+            "submit_order no longer reaches a declared mutation boundary; its "
+            "initial send must go through _protected_initial_submit")
 
     def test_every_source_derived_boundary_is_gated(self):
         ungated = [n for n, gated in self._boundaries_from_source().items()

@@ -39,6 +39,10 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
+from tests import f17_tripwire as tw
+
+from tests.conftest import protected_capabilities
+
 from core.market_data import Quote
 from core.mutation_journal import JournalMode, MutationJournalWriter, WriterState
 from core.mutation_journal_session import JournalSession, open_journal_session
@@ -110,7 +114,11 @@ class _Trading:
 
     def submit_order(self, order_data=None):
         self.submitted.append(order_data)
-        return _Order("o%d" % len(self.submitted))
+        order = _Order("o%d" % len(self.submitted))
+        # F17-6: a real broker echoes the submitted client_order_id, and
+        # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
 
     def get_order_by_id(self, oid):
         return _Order(oid)
@@ -120,6 +128,10 @@ class _Trading:
 
 
 class _Client:
+    #: F17-6: the protected initial submit refuses unless the client
+    #: resolved to PAPER. This suite is offline and paper.
+    is_paper = True
+
     def __init__(self, trading):
         self._trading = trading
         self._api_key = "PKTESTONLY"
@@ -137,6 +149,16 @@ class _Client:
 
 def _exec(*, dry_run=False, **kw):
     trading = _Trading()
+    # F17-6: the protected initial submit is fail-closed, so a suite that
+    # drives a real submission must supply real capabilities. They are
+    # DEFAULTS, not overrides: a test that wants to observe the refusal
+    # passes its own (or None) and still gets it.
+    kw.setdefault("submission_boundary", None)
+    kw.setdefault("mutation_lease_manager", None)
+    if (kw["submission_boundary"] is None
+            and kw["mutation_lease_manager"] is None):
+        kw["submission_boundary"], kw["mutation_lease_manager"] = (
+            protected_capabilities())
     ex = OrderExecutor(
         _Client(trading), RiskManager(POLICY), config=EXEC_CFG,
         dry_run=dry_run, now_fn=lambda: NOW,
@@ -405,7 +427,15 @@ class TestUnwired:
             if isinstance(node, ast.ImportFrom) and node.module \
                     and "mutation_journal" in node.module:
                 names.append((node.module, tuple(a.name for a in node.names)))
-        assert names == [("core.mutation_journal_session", ("JournalSession",))], names
+        # F17-6 ADDS THE FOUR SHARED ENUMS, AND NOTHING ELSE. The protected
+        # submit must DESCRIBE its mutation to the boundary and branch on the
+        # outcome state it is handed back; it still builds no record, reaches
+        # no writer and opens nothing.
+        assert names == [
+            ("core.mutation_journal_record",
+             ("JournalOrderType", "JournalSide", "JournalState",
+              "JournalTimeInForce")),
+            ("core.mutation_journal_session", ("JournalSession",))], names
 
     def test_20_no_journal_capability_is_used(self):
         tree = ast.parse(_source(self.EXEC))
@@ -425,10 +455,21 @@ class TestUnwired:
             assert forbidden not in src, forbidden
 
     def test_22_no_permit_or_identity_wiring(self):
+        """
+        NARROWED BY F17-6, ON INTENT. The executor now drives an injected
+        `SubmissionBoundary`, which holds the permit registry PRIVATELY -- so
+        the executor still cannot grant, consume or observe a permit, and
+        still cannot decide an identity. Those are the properties asserted
+        here; the substring ban that used to stand in for them would now trip
+        over the module's own prose about what it deliberately does not hold.
+        """
         src = _source(self.EXEC)
+        code = tw.code_only(src)
         for forbidden in ("SubmissionPermitRegistry", "SubmissionPermit",
-                          "submission_permit", "client_order_id"):
-            assert forbidden not in src, forbidden
+                          "submission_permit", "grant(", "consume_before_send"):
+            assert forbidden not in code, forbidden
+        tw.assert_never_stamps_client_order_id(src, self.EXEC)
+        assert "encode_client_order_id" not in src
 
 
 # ===========================================================================
@@ -450,11 +491,22 @@ class TestFrozen:
         assert "journal_session" not in {k.arg for k in calls[0].keywords}
 
     def test_24_no_bootstrap_names_the_journal(self):
+        """
+        UNCHANGED IN SUBSTANCE. Neither the orchestrator nor the entry point
+        may open, create or manage a journal.
+
+        CODE-ONLY SINCE F17-6, and only that. The orchestrator now documents
+        WHY it does not pass `journal_session` when it hands the executor its
+        two mutation capabilities -- prose that exists precisely to keep the
+        dormant parameter dormant. Reading it as wiring would punish the
+        comment that protects the invariant. Every executable form stays
+        banned, in both modules, exactly as before.
+        """
         for rel in ("core/orchestrator.py", "main.py"):
-            src = _source(rel)
+            code = tw.code_only(_source(rel))
             for forbidden in ("mutation_journal", "journal_session",
                               "allow_create"):
-                assert forbidden not in src, (rel, forbidden)
+                assert forbidden not in code, (rel, forbidden)
 
     def test_25_broker_request_fields_are_unchanged(self):
         tree = ast.parse(_source("core/order_executor.py"))

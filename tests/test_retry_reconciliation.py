@@ -54,7 +54,7 @@ from core.risk_manager import (
     TradeSignal,
 )
 from core.order_intent import IntentKind
-from tests.conftest import entry_intent, retry_intent
+from tests.conftest import entry_intent, protected_capabilities, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +126,11 @@ class FakeTrading:
             self._retry_state = FakeOrder(
                 oid, rstatus, rqty,
                 rqty if rstatus == "filled" else 0.0)
-        return FakeOrder(oid, "new", getattr(order_data, "qty", 0), 0.0)
+        order = FakeOrder(oid, "new", getattr(order_data, "qty", 0), 0.0)
+        # F17-6: a real broker echoes the submitted client_order_id, and
+        # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
 
     # -- reads ---------------------------------------------------------
     def get_order_by_id(self, oid):
@@ -157,6 +161,11 @@ class FakePosition:
 
 
 class FakeClient:
+    #: F17-6. The protected initial submit refuses unless the client
+    #: resolved to PAPER. These suites are offline and paper by
+    #: construction, so the fake answers the public accessor directly.
+    is_paper = True
+
     def __init__(self, trading, *, position=None, position_raises=None):
         self._trading = trading
         self._api_key = "PKTESTONLY"
@@ -288,11 +297,14 @@ def executor(trading, *, position=None, position_raises=None,
         fetcher = QuoteFetcher()
     if risk_manager is _SENTINEL:
         risk_manager = FakeRiskManager()
+    boundary, lease_manager = protected_capabilities()
     ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
                        now_fn=lambda: NOW,
                        alert_manager=alerts if alerts is not None
                        else FakeAlerts(),
-                       quote_fetcher=fetcher)
+                       quote_fetcher=fetcher,
+                       submission_boundary=boundary,
+                       mutation_lease_manager=lease_manager)
     ex._test_fetcher = fetcher
     return ex, client
 

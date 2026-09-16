@@ -43,6 +43,9 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+from core.order_intent import encode_client_order_id
+from core.submission_permit import PermitState, SubmissionPermitError
+
 from core.market_data import Quote
 from core.order_executor import OrderExecutor, OrderRecord, OrderStatus
 from core.order_intent import (
@@ -60,7 +63,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
-from tests.conftest import entry_intent, retry_intent
+from tests.conftest import entry_intent, protected_capabilities, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +135,12 @@ class _Trading:
 
     def submit_order(self, order_data=None):
         self.submitted.append(order_data)
-        return _Order("o%d" % len(self.submitted), self.status,
-                      getattr(order_data, "qty", 0) or 10.0)
+        order = _Order("o%d" % len(self.submitted), self.status,
+                       getattr(order_data, "qty", 0) or 10.0)
+        # F17-6: a real broker echoes the submitted client_order_id, and
+        # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
 
     def get_order_by_id(self, oid):
         return _Order(oid, self.status)
@@ -143,6 +150,11 @@ class _Trading:
 
 
 class _Client:
+    #: F17-6. The protected initial submit refuses unless the client
+    #: resolved to PAPER. These suites are offline and paper by
+    #: construction, so the fake answers the public accessor directly.
+    is_paper = True
+
     def __init__(self, trading):
         self._trading = trading
         self._api_key = "PKTESTONLY"
@@ -163,10 +175,13 @@ class _Client:
 
 def _exec(status="filled", cfg=EXEC_CFG, dry_run=False):
     trading = _Trading(status)
+    boundary, lease_manager = protected_capabilities()
     ex = OrderExecutor(
         _Client(trading), RiskManager(POLICY), config=cfg,
         dry_run=dry_run, now_fn=lambda: NOW,
-        quote_fetcher=lambda s: _quote(s))
+        quote_fetcher=lambda s: _quote(s),
+        submission_boundary=boundary,
+        mutation_lease_manager=lease_manager)
     return ex, trading
 
 
@@ -562,20 +577,38 @@ class TestDecisionCounting:
         assert len(trading.submitted) == 2
         assert {a.trade_id, b.trade_id} <= set(ex._order_log)
 
-    def test_17_the_same_intent_twice_keeps_one_identity(self):
+    def test_17_the_same_intent_twice_is_now_refused_by_the_permit(self):
         """
-        OWNERSHIP ONLY -- this is NOT a licence to submit twice.
+        THE PREMISE OF THIS TEST WAS SUPERSEDED BY F17-6, IN THE SAFE
+        DIRECTION.
 
-        It proves the executor does not REPLACE a supplied identity on a
-        second entry. Preventing a second submission is a different
-        concern, owned by the permit that is deliberately not wired here.
+        It used to read "ownership only -- this is NOT a licence to submit
+        twice", and asserted two broker sends precisely because the permit
+        that would prevent the second one was deliberately not wired. The
+        initial entry send now goes through `SubmissionBoundary`, which
+        grants a first-submit permit per identity and spends it before the
+        call, so the second attempt is refused BEFORE a second order can
+        reach the venue -- which is what the old docstring was waiting for.
+
+        Both halves are still worth pinning: the executor never REPLACES a
+        supplied identity, and re-sending one is now structurally impossible
+        rather than merely undesirable.
         """
         ex, trading = _exec()
         intent = entry_intent()
         first = ex.submit_order(_signal(), _decision(), intent=intent)
-        second = ex.submit_order(_signal(), _decision(), intent=intent)
-        assert first.trade_id == second.trade_id == intent.trade_id
-        assert len(trading.submitted) == 2, "positive control"
+        assert first.trade_id == intent.trade_id
+
+        with pytest.raises(SubmissionPermitError) as excinfo:
+            ex.submit_order(_signal(), _decision(), intent=intent)
+        assert excinfo.value.client_order_id == encode_client_order_id(intent)
+        assert excinfo.value.state is PermitState.CONSUMED
+
+        # THE REFUSAL IS THE POINT: exactly one order reached the broker, and
+        # the durable record of it still carries the caller's identity.
+        assert len(trading.submitted) == 1, "no second order may be sent"
+        assert (trading.submitted[0].client_order_id
+                == encode_client_order_id(intent))
 
     def test_18_identity_is_per_order_not_per_callback(self):
         """
@@ -986,7 +1019,13 @@ class TestNoPrematureWiring:
         # F17-5 injection: `order_executor` may import the session TYPE and
         # nothing else from the journal layer. Every other module, and every
         # other journal module, stays forbidden.
-        permitted = ({"core.mutation_journal_session"}
+        # F17-5 injected the session TYPE; F17-6 adds the four shared record
+        # ENUMS, which are vocabulary for describing a mutation rather than
+        # capability for recording one (`test_108` pins the exact names).
+        # `core.submission_permit` stays forbidden everywhere: the boundary
+        # holds the registry privately and the executor never sees it.
+        permitted = ({"core.mutation_journal_session",
+                      "core.mutation_journal_record"}
                      if path == "core/order_executor.py" else set())
         for bad in ("core.mutation_journal", "core.mutation_journal_record",
                     "core.mutation_journal_replay",

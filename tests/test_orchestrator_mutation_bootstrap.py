@@ -812,10 +812,17 @@ class TestStructuralIsolation:
         assert f17 == ["core.mutation_bootstrap",
                        "core.mutation_replay_gate"], f17
 
-    def test_35_order_executor_gains_no_f17_dependency(self):
+    def test_35_order_executor_receives_exactly_two_f17_capabilities(self):
         """
-        This slice stops before mutation-path integration: the executor's
-        construction must be unchanged with respect to F17.
+        F17-6 WIRES THE MUTATION PATH, AND THIS PINS HOW NARROWLY.
+
+        The previous slice asserted the executor gained nothing at all. It
+        now receives the two objects a protected send actually needs -- the
+        boundary that records and sends, and the manager that admits -- and
+        must still receive nothing that would make it an owner: no
+        `MutationRuntime` (it could close the journal or re-read the
+        verdict), no raw `JournalSession`, and no separate authority
+        reference that could drift from the one the lease manager re-checks.
         """
         tree = ast.parse(_code_only("core/orchestrator.py"))
         calls = [n for n in ast.walk(tree)
@@ -823,10 +830,24 @@ class TestStructuralIsolation:
                  and getattr(n.func, "id", None) == "OrderExecutor"]
         assert len(calls) == 1
         supplied = {k.arg for k in calls[0].keywords}
-        for forbidden in ("submission_boundary", "mutation_lease_manager",
-                          "mutation_authority", "mutation_runtime",
-                          "mutation_context", "journal_session"):
+        assert {"submission_boundary", "mutation_lease_manager"} <= supplied
+        for forbidden in ("mutation_authority", "mutation_runtime",
+                          "mutation_context", "journal_session",
+                          "permit_registry", "session"):
             assert forbidden not in supplied, forbidden
+
+        # AND THE VALUES COME STRAIGHT OFF THE RETAINED RUNTIME. A wrapper or
+        # a freshly-built object here would be a second safety stack, free to
+        # disagree with the one this process's journal is bound to.
+        sources = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+        assert sources["submission_boundary"] == "submission_boundary"
+        assert sources["mutation_lease_manager"] == "mutation_lease_manager"
+        assigned = {ast.unparse(n.targets[0]): ast.unparse(n.value)
+                    for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                    and len(n.targets) == 1}
+        assert assigned["submission_boundary"] == "runtime.submission_boundary"
+        assert assigned["mutation_lease_manager"] == (
+            "runtime.mutation_lease_manager")
 
     def test_36_main_py_gains_no_bootstrap(self):
         """No global bootstrap: offline modes must stay offline."""

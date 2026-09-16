@@ -853,14 +853,24 @@ class TestNotWired:
         core = _repo_root() / "core"
         for module in sorted(self.IDENTITY_OWNING_PRODUCTION):
             src = (core / ("%s.py" % module)).read_text()
-            assert "client_order_id=" not in src, module
+            # F17-6: naming the keyword for a revoke diagnostic is not
+            # sending one; STAMPING is what stays impossible everywhere
+            # outside `SubmissionBoundary`.
+            tw.assert_never_stamps_client_order_id(src, module)
             assert "encode_client_order_id" not in src, module
-            assert "SubmissionPermitRegistry" not in src, module
+            # CODE-ONLY: the protected-submit owner documents the
+            # capabilities it deliberately does NOT hold, and a raw
+            # substring ban would trip over that prose.
+            assert "SubmissionPermitRegistry" not in tw.code_only(src), module
             # F17-5 injection: the session TYPE line is authorized in the
-            # executor and nowhere else. Every other module keeps the
-            # blanket ban, and the capabilities stay forbidden everywhere.
+            # executor and nowhere else. F17-6 adds the four shared record
+            # ENUMS to the protected-submit owner -- vocabulary for
+            # describing a mutation, not capability for recording one; every
+            # capability below stays forbidden in both modules.
             allowed = (["from core.mutation_journal_session import JournalSession"]
                        if module in self.SESSION_HOLDING_PRODUCTION else [])
+            if "%s.py" % module == tw.PROTECTED_SUBMIT_OWNER:
+                allowed = ["from core.mutation_journal_record import ("] + allowed
             assert [l.strip() for l in src.splitlines()
                     if "mutation_journal" in l] == allowed, module
             for forbidden in ("open_journal_session", "allow_create",
@@ -894,7 +904,10 @@ class TestNotWired:
         is on the broker request objects themselves.
         """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        assert "client_order_id=" not in src
+        # F17-6: naming the keyword for a revoke diagnostic is not sending
+        # one. Stamping is what must stay impossible, and the request census
+        # below proves no identity reaches the wire from this module.
+        tw.assert_never_stamps_client_order_id(src, "core/order_executor.py")
         assert "encode_client_order_id" not in src
 
         tree = ast.parse(src)

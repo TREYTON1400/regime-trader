@@ -62,7 +62,7 @@ from core.risk_manager import (
     TradeSignal,
 )
 from core.order_intent import IntentKind
-from tests.conftest import entry_intent, retry_intent
+from tests.conftest import entry_intent, protected_capabilities, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +185,11 @@ class FakeTrading:
             self._retry = FakeOrder(
                 oid, self.retry_status, q,
                 q if self.retry_status == "filled" else 0.0)
-        return FakeOrder(oid, "new", getattr(order_data, "qty", 0), 0.0)
+        order = FakeOrder(oid, "new", getattr(order_data, "qty", 0), 0.0)
+        # F17-6: a real broker echoes the submitted client_order_id, and
+        # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
 
     def get_order_by_id(self, oid):
         if self._retry is not None and oid == self._retry.id:
@@ -204,6 +208,11 @@ class FakePosition:
 
 
 class FakeClient:
+    #: F17-6. The protected initial submit refuses unless the client
+    #: resolved to PAPER. These suites are offline and paper by
+    #: construction, so the fake answers the public accessor directly.
+    is_paper = True
+
     def __init__(self, trading, position=None):
         self._trading = trading
         self._api_key = "PKTESTONLY"
@@ -288,12 +297,15 @@ def executor(trading=None, *, fetcher=_MISSING, risk_manager=_MISSING,
         rules = RulesResolver()
     cfg = {"broker": dict(EXEC_CONFIG["broker"],
                           retry_as_market=retry_as_market)}
+    boundary, lease_manager = protected_capabilities()
     ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
                        now_fn=lambda: now,
                        alert_manager=alerts if alerts is not None
                        else FakeAlerts(),
                        quote_fetcher=fetcher,
-                       quantity_rules_resolver=rules)
+                       quantity_rules_resolver=rules,
+                       submission_boundary=boundary,
+                       mutation_lease_manager=lease_manager)
     ex._test_rules = rules
     return ex, trading, client, fetcher
 

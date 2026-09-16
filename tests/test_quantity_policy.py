@@ -61,7 +61,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
-from tests.conftest import entry_intent
+from tests.conftest import entry_intent, protected_capabilities
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +482,11 @@ class _Trading:
         if k > 1:
             q = float(getattr(order_data, "qty", 0) or 0)
             self._retry = _Order(oid, "new", q, 0.0)
-        return _Order(oid, "new", getattr(order_data, "qty", 0), 0.0)
+        order = _Order(oid, "new", getattr(order_data, "qty", 0), 0.0)
+        # F17-6: a real broker echoes the submitted client_order_id, and
+        # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
 
     def get_order_by_id(self, oid):
         if self._retry is not None and oid == self._retry.id:
@@ -501,6 +505,11 @@ class _Position:
 
 
 class _Client:
+    #: F17-6. The protected initial submit refuses unless the client
+    #: resolved to PAPER. These suites are offline and paper by
+    #: construction, so the fake answers the public accessor directly.
+    is_paper = True
+
     def __init__(self, trading, position=None):
         self._trading = trading
         self._api_key = "PKTESTONLY"
@@ -553,13 +562,16 @@ _MISS = object()
 
 def _exec(trading=None, *, resolver=_MISS, position=None, quote_obj=None):
     trading = trading or _Trading()
+    boundary, lease_manager = protected_capabilities()
     ex = OrderExecutor(
         _Client(trading, position), RiskManager(POLICY), config=EXEC_CFG,
         dry_run=False, now_fn=lambda: NOW, alert_manager=_Alerts(),
         quote_fetcher=(lambda s: quote_obj if quote_obj is not None
                        else _quote(s)),
         quantity_rules_resolver=(_Resolver() if resolver is _MISS
-                                 else resolver))
+                                 else resolver),
+        submission_boundary=boundary,
+        mutation_lease_manager=lease_manager)
     return ex, trading
 
 
@@ -678,12 +690,15 @@ class TestBoundedRetryAdmissibility:
     def test_29_one_quote_fetch_invariant_preserved(self):
         calls = []
         t = _Trading()
+        boundary, lease_manager = protected_capabilities()
         ex = OrderExecutor(
             _Client(t), RiskManager(POLICY), config=EXEC_CFG, dry_run=False,
             now_fn=lambda: NOW, alert_manager=_Alerts(),
             quote_fetcher=lambda s: (calls.append(s),
                                      _quote(s, 99.95, 100.05))[1],
-            quantity_rules_resolver=_Resolver())
+            quantity_rules_resolver=_Resolver(),
+            submission_boundary=boundary,
+            mutation_lease_manager=lease_manager)
         ex.submit_order(_signal("SOL/USD"), _decision(10.0),
             intent=entry_intent())
         assert len(calls) == 1
@@ -752,13 +767,16 @@ class TestSellDust:
 
     def test_35_dead_quote_feed_still_permits_the_sell_retry(self):
         t = _Trading()
+        boundary, lease_manager = protected_capabilities()
         ex = OrderExecutor(
             _Client(t, _Position("10")), RiskManager(POLICY),
             config=EXEC_CFG, dry_run=False, now_fn=lambda: NOW,
             alert_manager=_Alerts(),
             quote_fetcher=lambda s: (_ for _ in ()).throw(
                 RuntimeError("feed dead")),
-            quantity_rules_resolver=_Resolver())
+            quantity_rules_resolver=_Resolver(),
+            submission_boundary=boundary,
+            mutation_lease_manager=lease_manager)
         ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0),
             intent=entry_intent())
         assert len(t.submitted) == 2

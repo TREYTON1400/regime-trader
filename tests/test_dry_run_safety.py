@@ -26,7 +26,12 @@ from core.orchestrator import Orchestrator
 # loses track of. TestMutationSurfaceHasNotDrifted below re-derives the set
 # from the source so the list cannot silently fall behind the code again.
 MUTATING_METHODS = [
-    "submit_order", "submit_bracket_order", "submit_market_order",
+    "submit_order",
+    # F17-6: `submit_order`'s INITIAL send moved behind the protected path,
+    # which is where the broker mutator is now named. It carries its own
+    # dry-run gate, so the entry point and the helper are both boundaries.
+    "_protected_initial_submit",
+    "submit_bracket_order", "submit_market_order",
     "submit_limit_order", "_submit_market_retry",
     # R2-B3b: the bounded BUY retry submits a limit order.
     "_submit_bounded_retry",

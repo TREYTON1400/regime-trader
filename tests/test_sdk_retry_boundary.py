@@ -47,6 +47,8 @@ import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from tests import f17_tripwire as tw
 import requests
 
 from core.alpaca_client import (
@@ -654,7 +656,10 @@ class TestF17RemainsOpen:
         `client_order_id`, so no ambiguous submission is correlatable yet.
         """
         src = (_repo_root() / "core" / "order_executor.py").read_text()
-        assert "client_order_id=" not in src
+        # F17-6: the executor names the keyword once, for a revoke
+        # diagnostic. It still decides no identity -- SubmissionBoundary
+        # stamps the request, and this module may not.
+        tw.assert_never_stamps_client_order_id(src, "core/order_executor.py")
 
     def test_29_journal_exists_but_no_mutation_machinery_does(self):
         """
@@ -695,20 +700,46 @@ class TestF17RemainsOpen:
         # boundary that actually still holds, rather than a substring ban
         # the authorised work has outgrown.
         executor = (core / "order_executor.py").read_text()
-        assert "client_order_id=" not in executor
+        # F17-6: the protected INITIAL submit is wired, so the executor now
+        # drives an injected boundary and lease manager. F17 is NOT closed by
+        # that -- `submit_order`'s own retry send, every cancel, replace,
+        # close and rebalance path still reach the broker unprotected -- so
+        # what these assertions guard shifts from "no machinery is wired" to
+        # "the executor consumes capabilities and owns none of them".
+        #
+        # CODE-ONLY, because the module deliberately documents the
+        # capabilities it does NOT hold, and a raw substring ban would trip
+        # over the prose that makes the boundary legible.
+        executor_code = tw.code_only(executor)
+        tw.assert_never_stamps_client_order_id(executor, "core/order_executor.py")
         assert "encode_client_order_id" not in executor
-        # F17-5 injection: the session TYPE reaches the executor by design.
-        # The DECIDING machinery still does not -- that is what keeps F17
-        # open, and it is asserted capability by capability below.
         assert [l.strip() for l in executor.splitlines()
                 if "mutation_journal" in l] == [
-            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
-        assert "submission_permit" not in executor
-        assert "SubmissionPermitRegistry" not in executor
+            "from core.mutation_journal_record import (",
+            "from core.mutation_journal_session import JournalSession"], (
+                "unexpected journal reference")
+        assert "submission_permit" not in executor_code
+        assert "SubmissionPermitRegistry" not in executor_code
         for absent in ("append_prepared", "append_transition",
                        "open_journal_session", "resume_journal",
                        "consume_before_send", "allow_create"):
-            assert absent not in executor, absent
+            assert absent not in executor_code, absent
+
+        # THE RESIDUAL, STATED AS A FACT RATHER THAN AN ABSENCE. One public
+        # `submit_order` call can still perform a SECOND broker mutation --
+        # the bounded or market retry -- and that send does not go through
+        # the boundary in this slice.
+        import ast as _ast
+        klass = next(n for n in _ast.walk(_ast.parse(executor))
+                     if isinstance(n, _ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        unprotected = sorted(
+            f.name for f in klass.body
+            if isinstance(f, _ast.FunctionDef)
+            and f.name in ("_submit_bounded_retry", "_submit_market_retry")
+            and "_mutate_once" in _ast.dump(f))
+        assert unprotected == ["_submit_bounded_retry",
+                               "_submit_market_retry"], unprotected
 
         # The decision layer holds an identity too, and is held to the same
         # line: it may NAME a trade, never send or record that name.
@@ -720,8 +751,8 @@ class TestF17RemainsOpen:
         # Naming an unfinished intent in a refusal message is the opposite
         # of sending one: nothing is submitted, nothing is journalled, and
         # the process does not start.
-        assert "client_order_id=" not in orchestrator
-        assert "encode_client_order_id" not in orchestrator
+        tw.assert_never_stamps_client_order_id(orchestrator,
+                                               "core/orchestrator.py")
         assert "encode_client_order_id" not in orchestrator
         assert "mutation_journal" not in orchestrator
         assert "submission_permit" not in orchestrator

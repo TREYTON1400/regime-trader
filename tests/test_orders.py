@@ -7,6 +7,8 @@ import time
 from datetime import datetime, date
 from unittest.mock import MagicMock, patch, call, AsyncMock
 import pytest
+
+from tests.conftest import protected_capabilities
 import requests
 
 from core.order_executor import (
@@ -179,6 +181,29 @@ def mock_trading():
     acct_obj.account_blocked = False
     acct_obj.status = "ACTIVE"
     tc.get_account.return_value = acct_obj
+
+    # F17-6. SubmissionBoundary records ACKNOWLEDGED only when the broker
+    # echoes the client_order_id it stamped, so the double must behave like a
+    # venue rather than returning a bare mock whose identity never matches.
+    #
+    # IT STAMPS `return_value` RATHER THAN BUILDING ITS OWN ORDER, so a test
+    # that configures its own submitted order still gets that object back --
+    # the echo is venue behaviour added to the double, not a replacement for
+    # what a test asked the double to return.
+    default_submitted = MagicMock()
+    default_submitted.id = "order-1"
+    default_submitted.status = "new"
+    default_submitted.qty = "10"
+    default_submitted.filled_qty = "0"
+    default_submitted.filled_avg_price = "0"
+    tc.submit_order.return_value = default_submitted
+
+    def _echo_submit(order_data=None, **kwargs):
+        submitted = tc.submit_order.return_value
+        submitted.client_order_id = getattr(order_data, "client_order_id", None)
+        return submitted
+
+    tc.submit_order.side_effect = _echo_submit
     tc.get_all_positions.return_value = []
     tc.get_clock.return_value = MagicMock(is_open=True, next_open=None, next_close=None, timestamp=datetime.now())
     tc.cancel_orders.return_value = []
@@ -200,6 +225,10 @@ def mock_client(mock_trading, mock_data_client):
     client._api_key = "test_key"
     client._secret_key = "test_secret"
     client._paper = True
+    # F17-6: the protected initial submit reads the PUBLIC accessor, and a
+    # MagicMock(spec=AlpacaClient) answers it with a truthy mock rather than
+    # an exact bool -- which the guard refuses, correctly.
+    client.is_paper = True
     client._status = ConnectionStatus.CONNECTED
     client.get_connection_status.return_value = ConnectionStatus.CONNECTED
     client.is_market_open.return_value = True
@@ -218,7 +247,10 @@ def mock_client(mock_trading, mock_data_client):
 @pytest.fixture
 def executor(mock_client):
     rm = MagicMock()
-    return OrderExecutor(mock_client, rm, config=BASE_BROKER_CONFIG)
+    boundary, lease_manager = protected_capabilities()
+    return OrderExecutor(mock_client, rm, config=BASE_BROKER_CONFIG,
+                         submission_boundary=boundary,
+                         mutation_lease_manager=lease_manager)
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +499,18 @@ class TestSubmitOrder:
         fs = MagicMock(); fs.value = "filled"
         filled.status = fs; filled.id = "market-id"
         filled.qty = "25"; filled.filled_qty = "25"; filled.filled_avg_price = "450"
-        mock_client._trading.submit_order.side_effect = [submitted_order, filled]
+        # F17-6: this test scripts its own two successive submissions, so it
+        # must also echo the identity the boundary stamped -- otherwise the
+        # first send records AMBIGUOUS and the timeout/cancel path it exists
+        # to exercise is never reached.
+        scripted = [submitted_order, filled]
+
+        def _scripted_submit(order_data=None, **kwargs):
+            nxt = scripted.pop(0)
+            nxt.client_order_id = getattr(order_data, "client_order_id", None)
+            return nxt
+
+        mock_client._trading.submit_order.side_effect = _scripted_submit
         executor.submit_order(sig, dec, intent=entry_intent())
         mock_client._trading.cancel_order_by_id.assert_called_once_with("alpaca-pending")
 

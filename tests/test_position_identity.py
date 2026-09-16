@@ -83,6 +83,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.conftest import protected_capabilities
+
 from core.market_data import MarketData, Quote
 from core.order_executor import OrderExecutor, OrderRecord, OrderStatus
 from core.position_tracker import PositionTracker, TrackedPosition
@@ -173,6 +175,11 @@ class FakeAccount:
 
 
 class FakeClient:
+    #: F17-6. The protected initial submit refuses unless the client
+    #: resolved to PAPER. These suites are offline and paper by
+    #: construction, so the fake answers the public accessor directly.
+    is_paper = True
+
     """Records every broker position lookup identifier it is handed."""
 
     def __init__(self, positions=None, position_map=None):
@@ -739,6 +746,7 @@ class TestTrailingStops:
 # ===========================================================================
 
 def _executor(client=None, config=None):
+    boundary, lease_manager = protected_capabilities()
     return OrderExecutor(
         client if client is not None else FakeClient(),
         RiskManager(CONFIG),
@@ -746,7 +754,9 @@ def _executor(client=None, config=None):
             "broker": {"order_timeout_seconds": 0,
                        "limit_order_offset_pct": 0.001,
                        "crypto_symbols": list(CRYPTO)}},
-        dry_run=False, now_fn=lambda: NOW)
+        dry_run=False, now_fn=lambda: NOW,
+        submission_boundary=boundary,
+        mutation_lease_manager=lease_manager)
 
 
 class _FakePos:
@@ -1196,10 +1206,13 @@ class TestPreservation:
 
             def submit_order(self, order_data=None):
                 self.submitted.append(order_data)
-                return SimpleNamespace(id="o1", status="filled",
-                                       qty=getattr(order_data, "qty", 0),
-                                       filled_qty=getattr(order_data, "qty", 0),
-                                       filled_avg_price=100.0)
+                # F17-6: echo the submitted identity, as a broker does.
+                return SimpleNamespace(
+                    id="o1", status="filled",
+                    qty=getattr(order_data, "qty", 0),
+                    filled_qty=getattr(order_data, "qty", 0),
+                    filled_avg_price=100.0,
+                    client_order_id=getattr(order_data, "client_order_id", None))
 
             def get_order_by_id(self, oid):
                 return SimpleNamespace(id=oid, status="filled", qty="1",

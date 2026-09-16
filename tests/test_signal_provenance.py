@@ -34,6 +34,8 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
+from tests.conftest import protected_capabilities
+
 from core.data_freshness import StaleMarketDataError, StaleRegimeError
 from core.order_executor import (
     DryRunMutationError,
@@ -88,6 +90,19 @@ def _broker_client():
     client._trading = trading
     client._with_retry.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
     client._mutate_once.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
+
+    # F17-6. Two facts the protected initial submit needs from a broker
+    # double: the client must be able to answer the PUBLIC resolved-mode
+    # accessor, and the venue must echo the submitted client_order_id --
+    # SubmissionBoundary records ACKNOWLEDGED only when the returned
+    # identity matches the one it stamped.
+    client.is_paper = True
+
+    def _echo_submit(order_data=None, **kwargs):
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
+
+    trading.submit_order.side_effect = _echo_submit
     client.cancel_all_orders.return_value = 0
     client.liquidate_all.return_value = []
     client.get_positions.return_value = []
@@ -145,6 +160,7 @@ def _b3c_quantity_rules(symbol):
 def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
               quote_fetcher=None, risk_manager=None,
               quantity_rules_resolver=None):
+    boundary, lease_manager = protected_capabilities()
     return OrderExecutor(
         client if client is not None else _broker_client(),
         risk_manager if risk_manager is not None else _b3b_risk_manager(),
@@ -157,6 +173,8 @@ def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
         quantity_rules_resolver=(quantity_rules_resolver
                                  if quantity_rules_resolver is not None
                                  else _b3c_quantity_rules),
+        submission_boundary=boundary,
+        mutation_lease_manager=lease_manager,
     )
 
 
@@ -902,11 +920,24 @@ class TestEntryMethodsProtected:
         # it is a risk-REDUCING submitter and carries no A3 check -- the same
         # category as close_position.
         reducing = {"close_position", "_submit_market_retry"}
-        expected = set(ENTRY_METHODS) | {"execute_rebalance"} | reducing
+        # F17-6. `_protected_initial_submit` is where `submit_order`'s initial
+        # send now names the broker mutator, so the sweep finds it. It is NOT
+        # an entry gate: it carries no A3 freshness check and must not, because
+        # `submit_order` already performed that check on the signal before any
+        # request was built, and re-checking against a request object -- which
+        # carries no provenance -- would be a weaker test wearing the same
+        # name. It is listed as delegated rather than exempted.
+        delegated = {"_protected_initial_submit"}
+        expected = (set(ENTRY_METHODS) | {"execute_rebalance"}
+                    | reducing | delegated)
         assert submitters <= expected, sorted(submitters - expected)
-        for name in submitters - reducing:
+        for name in submitters - reducing - delegated:
             assert "_refuse_if_stale_for_new_exposure" in inspect.getsource(
                 getattr(OrderExecutor, name)), name
+        # The delegation itself is pinned, so the freshness gate cannot be
+        # sidestepped by moving a send into the protected helper's caller.
+        assert "_refuse_if_stale_for_new_exposure" in inspect.getsource(
+            OrderExecutor.submit_order)
 
 
 # ---------------------------------------------------------------------------
@@ -1137,7 +1168,13 @@ class TestDryRunInteraction:
         gated = {f.name for f in k.body if isinstance(f, ast.FunctionDef)
                  and "_refuse_if_dry_run" in ast.dump(f)
                  and f.name != "_refuse_if_dry_run"}
-        assert len(gated) == 14, sorted(gated)
+        # F17-6 adds a 15th: `_protected_initial_submit` names the broker
+        # mutator for the initial entry send and carries its own gate.
+        assert len(gated) == 15, sorted(gated)
+        assert "_protected_initial_submit" in gated, (
+            "F17-6's protected initial send reaches the broker and must be "
+            "gated"
+        )
         assert "_reconcile_for_retry" in gated, (
             "R2-B3a's reconciliation cancels orders and must be gated"
         )

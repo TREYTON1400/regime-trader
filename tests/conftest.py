@@ -1,5 +1,6 @@
 """tests/conftest.py — Shared fixtures and markers for the full test suite."""
 import contextlib
+import os
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -146,6 +147,72 @@ def journal_session(tmp_path, *, account_id="acct-test-0001"):
         yield session
     finally:
         session.close()
+
+
+# ---------------------------------------------------------------------------
+# Protected-submission capabilities (audit F17-6)
+#
+# `OrderExecutor.submit_order`'s initial send is fail-closed: without a
+# submission boundary and a mutation lease manager it refuses before touching
+# a journal or a broker. Every suite that drives a real submit therefore needs
+# a real pair.
+#
+# REAL PRIMITIVES, NOT DOUBLES, and over a REAL journal. A stand-in boundary
+# would be a thing that writes no durable record and a stand-in lease manager a
+# thing that admits everything -- so a suite using them would keep passing if
+# the executor stopped consulting either. At ~4ms per construction the honest
+# version is affordable, and it means these suites exercise the same objects
+# production does.
+#
+# ONE RUNTIME PER CALL, NOT A SHARED ONE. Authority is process-wide and
+# permanently revocable: a single shared runtime would let one test's ambiguous
+# outcome revoke authority for every test that ran after it, turning an
+# unrelated suite red for a reason it never asserted.
+# ---------------------------------------------------------------------------
+
+_OPEN_MUTATION_RUNTIMES = []
+
+
+def protected_capabilities(*, account_id="acct-test-0001"):
+    """
+    A real `(submission_boundary, mutation_lease_manager)` pair.
+
+    The journal lives in its own temporary directory and the runtime is closed
+    after the requesting test, by the autouse fixture below -- the session
+    holds an exclusive `flock`, so a leaked one would refuse the next session
+    in the same process.
+    """
+    import tempfile
+
+    from core.mutation_journal import JournalMode
+    from core.mutation_journal_session import open_journal_session
+    from core.mutation_runtime import MutationRuntime
+
+    tmp = tempfile.mkdtemp(prefix="rt-f17-caps-")
+    session = open_journal_session(
+        mode=JournalMode.PAPER,
+        account_id=account_id,
+        base=tmp,
+        path=os.path.join(tmp, "mj", "paper", "journal.jsonl"),
+        allow_create=True,
+    )
+    runtime = MutationRuntime(session=session)
+    _OPEN_MUTATION_RUNTIMES.append((runtime, tmp))
+    return runtime.submission_boundary, runtime.mutation_lease_manager
+
+
+@pytest.fixture(autouse=True)
+def _release_protected_capabilities():
+    """Close every runtime `protected_capabilities` handed out for this test."""
+    import shutil
+
+    yield
+    while _OPEN_MUTATION_RUNTIMES:
+        runtime, tmp = _OPEN_MUTATION_RUNTIMES.pop()
+        try:
+            runtime.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

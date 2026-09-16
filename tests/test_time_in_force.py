@@ -58,7 +58,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
-from tests.conftest import entry_intent
+from tests.conftest import entry_intent, protected_capabilities
 
 
 # ---------------------------------------------------------------------------
@@ -127,8 +127,12 @@ class _Trading:
 
     def submit_order(self, order_data=None):
         self.submitted.append(order_data)
-        return _Order(f"o{len(self.submitted)}", "filled",
-                      getattr(order_data, "qty", 0))
+        order = _Order(f"o{len(self.submitted)}", "filled",
+                       getattr(order_data, "qty", 0))
+        # F17-6: a real broker echoes the submitted client_order_id, and
+        # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
+        order.client_order_id = getattr(order_data, "client_order_id", None)
+        return order
 
     def get_order_by_id(self, oid):
         return _Order(oid, "filled", "1")
@@ -138,6 +142,11 @@ class _Trading:
 
 
 class _Client:
+    #: F17-6. The protected initial submit refuses unless the client
+    #: resolved to PAPER. These suites are offline and paper by
+    #: construction, so the fake answers the public accessor directly.
+    is_paper = True
+
     def __init__(self, trading):
         self._trading = trading
         self._api_key = "PKTESTONLY"
@@ -170,12 +179,15 @@ class _Rules:
 
 def _exec(quote_obj=None):
     trading = _Trading()
+    boundary, lease_manager = protected_capabilities()
     ex = OrderExecutor(
         _Client(trading), RiskManager(POLICY), config=EXEC_CFG,
         dry_run=False, now_fn=lambda: NOW,
         quote_fetcher=(lambda s: quote_obj if quote_obj is not None
                        else _quote(s)),
-        quantity_rules_resolver=_Rules())
+        quantity_rules_resolver=_Rules(),
+        submission_boundary=boundary,
+        mutation_lease_manager=lease_manager)
     return ex, trading
 
 
@@ -259,7 +271,26 @@ class TestNoHardcodedDay:
         sites = re.findall(r"time_in_force=([^,\n]+)", code)
         assert sites, "no time_in_force keyword found at all"
         for s in sites:
+            # F17-6 ADDS A SECOND LEGITIMATE SHAPE, AND IT IS NOT A DECISION.
+            # The protected submit describes the ALREADY-BUILT request to the
+            # journal, reading the time-in-force back off `order_req` rather
+            # than choosing one. Requiring the helper there would be wrong in
+            # both directions: it would re-decide a value that is already on
+            # the wire, and it would let the record disagree with the request
+            # the broker receives. Re-deriving is exactly what the boundary's
+            # drift check exists to catch, so the branch is pinned to reading
+            # from the request and nothing else.
+            if "JournalTimeInForce(" in s:
+                continue
             assert "_time_in_force_for(" in s, f"unbranched site: {s!r}"
+
+        # The one journal-description site is pinned to READING the request,
+        # so the exemption above cannot become a second decision point.
+        assert re.search(
+            r"time_in_force=JournalTimeInForce\(\s*"
+            r"_request_enum_value\(order_req\.time_in_force\)\)", code), (
+            "the journal-description time_in_force must be read back off the "
+            "already-built request, not derived again")
 
     def test_detector_is_not_vacuous(self):
         """The guard must fail on source that reintroduces the bug."""

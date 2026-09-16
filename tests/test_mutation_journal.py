@@ -1443,8 +1443,25 @@ class TestApiAndWiring:
         src = (_repo_root() / "core" / "order_executor.py").read_text()
         assert [l.strip() for l in src.splitlines()
                 if "mutation_journal" in l] == [
-            "from core.mutation_journal_session import JournalSession"], "unexpected journal reference"
-        assert "client_order_id=" not in src
+            "from core.mutation_journal_record import (",
+            "from core.mutation_journal_session import JournalSession"], (
+                "unexpected journal reference")
+        # F17-6 REPLACES THE BLANKET `client_order_id=` BAN WITH THE THING
+        # IT WAS STANDING IN FOR. The executor now names that keyword once,
+        # passing the identity the BOUNDARY stamped to `revoke()` as
+        # correlation evidence. What must stay impossible is the executor
+        # STAMPING one, so the check is on assignment rather than on the
+        # substring: `SubmissionBoundary` remains the only writer of this
+        # field, and the executor reads it back or does without it.
+        import ast as _ast
+        for node in _ast.walk(_ast.parse(src)):
+            if isinstance(node, _ast.Assign):
+                for target in node.targets:
+                    assert not (isinstance(target, _ast.Attribute)
+                                and target.attr == "client_order_id"), (
+                        "order_executor must never stamp a client_order_id; "
+                        "line %d" % node.lineno)
+        assert "encode_client_order_id" not in src
         for forbidden in ("open_journal_session", "allow_create",
                           "append_prepared", "append_transition",
                           "resume_journal", "MutationJournalWriter",

@@ -458,6 +458,38 @@ class Orchestrator:
         # subsystem, so the earlier position is free.
         self.alert_manager = AlertManager(self.config)
 
+        # F17-6 MUTATION CAPABILITIES FOR THE PROTECTED INITIAL SUBMIT.
+        # Re-read from the retained runtime rather than from anything cached,
+        # and checked here rather than trusted: `_startup` only reaches this
+        # method after the verdict was SAFE_TO_MUTATE, and a SAFE runtime
+        # always carries both, so absence means an invariant broke upstream
+        # rather than that this process may trade without protection.
+        #
+        # THE EXECUTOR IS NEVER BUILT HALF-PROTECTED. Constructing it with one
+        # capability, or with neither, would produce an object that refuses
+        # every protected mutation at the moment a signal arrives -- a live
+        # session that cannot trade and does not say why until it tries.
+        runtime = getattr(self, "_mutation_runtime", None)
+        if runtime is None:
+            raise RuntimeError(
+                "refusing to build the order executor: startup reached "
+                "component construction with no mutation runtime retained. "
+                "The bootstrap and the SAFE_TO_MUTATE gate both ran, so this "
+                "is an internal invariant failure, not a configuration one.")
+        submission_boundary = runtime.submission_boundary
+        mutation_lease_manager = runtime.mutation_lease_manager
+        if submission_boundary is None or mutation_lease_manager is None:
+            raise RuntimeError(
+                "refusing to build the order executor: the mutation runtime "
+                "reported SAFE_TO_MUTATE but exposes no %s. A runtime without "
+                "both cannot protect a broker submission, and an executor "
+                "built from it would refuse every mutation at signal time."
+                % (" or ".join(
+                    name for name, value in (
+                        ("submission boundary", submission_boundary),
+                        ("mutation lease manager", mutation_lease_manager),
+                    ) if value is None)))
+
         self.order_executor = OrderExecutor(
             self.client,
             self.risk_manager,
@@ -483,6 +515,15 @@ class Orchestrator:
             # (R2-B3c). Narrow resolver, cached, best-effort: an unresolved
             # symbol refuses that crypto BUY and nothing else.
             quantity_rules_resolver=self._resolve_quantity_rules,
+            # F17-6. The two NARROWEST capabilities that can protect a broker
+            # send, passed by identity. The runtime itself is deliberately not
+            # passed: the executor must not be able to close the journal, read
+            # the replay verdict, re-bootstrap or reach the session. Nor is
+            # `journal_session` -- that parameter predates this slice and stays
+            # dormant, because raw writer authority is exactly what the
+            # boundary exists to keep out of broker-facing code.
+            submission_boundary=submission_boundary,
+            mutation_lease_manager=mutation_lease_manager,
         )
 
         self.dashboard = TerminalDashboard(self.config)

@@ -160,6 +160,88 @@ LIFECYCLE_OWNER = "orchestrator.py"
 #: The same module, as a repository-relative path.
 LIFECYCLE_OWNER_REL = "core/" + LIFECYCLE_OWNER
 
+#: The ONE production module permitted to PERFORM a protected broker
+#: mutation -- to hold a `SubmissionBoundary` and a `MutationLeaseManager`
+#: and drive them around a broker send.
+#:
+#: WHY THE EXECUTOR AND NOTHING ELSE. The protected shape is only correct
+#: where the fully-normalised broker request already exists: the record must
+#: describe the request that is actually sent, and the one attempt must be
+#: the one the executor was going to make anyway. A caller further up holds a
+#: signal, not a request, and would have to rebuild one -- which is the
+#: divergence the boundary's drift check exists to catch. A layer further
+#: down is the broker client, which must stay unaware of journals entirely.
+#:
+#: WHAT BEING NAMED HERE DOES NOT BUY. The executor may hold both injected
+#: capabilities, call `submit`, read the outcome, and revoke through
+#: `lease_manager.authority`. It may not construct either capability, own a
+#: `MutationRuntime`, open or create a journal, pass `allow_create`, reach a
+#: writer, replay, provision, or stamp a `client_order_id` -- every one of
+#: those remains asserted against it.
+PROTECTED_SUBMIT_OWNER = "order_executor.py"
+
+#: The same module, as a repository-relative path.
+PROTECTED_SUBMIT_OWNER_REL = "core/" + PROTECTED_SUBMIT_OWNER
+
+
+def code_only(src: str) -> str:
+    """
+    *src* with every docstring removed and every comment dropped.
+
+    THE MODULES UNDER CENSUS DELIBERATELY NAME WHAT THEY MUST NOT DO. Prose
+    that says "no `SubmissionPermitRegistry` is held here" is exactly the
+    documentation a reviewer wants and exactly the string a substring ban
+    trips over. Unparsing the AST keeps the executable meaning and discards
+    both -- comments never survive a parse, and docstrings are removed here.
+    """
+    import ast as _ast
+
+    tree = _ast.parse(src)
+    for node in _ast.walk(tree):
+        if isinstance(node, (_ast.Module, _ast.ClassDef, _ast.FunctionDef,
+                             _ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (isinstance(first, _ast.Expr)
+                    and isinstance(first.value, _ast.Constant)
+                    and isinstance(first.value.value, str)):
+                node.body.pop(0)
+                if not node.body:
+                    node.body.append(_ast.Pass())
+    return _ast.unparse(_ast.fix_missing_locations(tree))
+
+
+def assert_never_stamps_client_order_id(src: str, where: str = "") -> None:
+    """
+    Refuse any assignment of a `client_order_id` attribute in *src*.
+
+    WHY THIS REPLACED THE SUBSTRING BAN (F17-6). Several censuses used to
+    assert `"client_order_id=" not in src`, which worked only while NO
+    production module had any reason to name the keyword. The protected
+    submit owner now names it once -- passing the identity the BOUNDARY
+    stamped to `MutationAuthority.revoke` as correlation evidence -- so the
+    substring ban would have to be either deleted or worked around, and
+    working around it would be a naming game rather than a safety property.
+
+    What those bans were really protecting is that NO module outside
+    `SubmissionBoundary` may decide what identity goes on the wire. That is
+    an assignment, not a mention, so this checks assignments: passing the
+    value to a diagnostic is allowed, writing it onto a request is not.
+    """
+    import ast as _ast
+
+    for node in _ast.walk(_ast.parse(src)):
+        targets = []
+        if isinstance(node, _ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (_ast.AugAssign, _ast.AnnAssign)):
+            targets = [node.target]
+        for target in targets:
+            assert not (isinstance(target, _ast.Attribute)
+                        and target.attr == "client_order_id"), (
+                "%s must never stamp a client_order_id; SubmissionBoundary is "
+                "the only component permitted to (line %d)"
+                % (where or "this module", node.lineno))
+
 #: Category C. Named individually so that editing any one of them fires a
 #: tripwire, rather than relying on a rule about where files live.
 RUNTIME_WIRING_MODULES = (

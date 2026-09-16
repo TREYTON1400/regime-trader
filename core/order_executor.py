@@ -33,6 +33,12 @@ from core.data_freshness import (
     assert_quote_usable,
     assert_regime_fresh,
 )
+from core.mutation_journal_record import (
+    JournalOrderType,
+    JournalSide,
+    JournalState,
+    JournalTimeInForce,
+)
 from core.mutation_journal_session import JournalSession
 from core.order_intent import (
     IntentKind,
@@ -75,6 +81,63 @@ class DryRunMutationError(RuntimeError):
     broker failure, exactly as ModelProvenanceError is separable from artifact
     corruption.
     """
+
+
+class ProtectedSubmissionError(RuntimeError):
+    """
+    The protected submission path refused, or could not be trusted (F17-6).
+
+    NOT A BROKER FAILURE. Every reason this is raised is a fact about THIS
+    process -- a missing mutation capability, a client that did not resolve
+    to PAPER, or an outcome state the integration does not recognise. A
+    genuine broker rejection or timeout arrives as a `SubmissionOutcome`
+    instead, and is reported through the executor's ordinary failure path so
+    that callers see the same `FillResult` they have always seen.
+
+    Deliberately distinct from `DryRunMutationError` for the same reason
+    that type exists: "refused because this process may not mutate" and
+    "refused because we are simulating" are different operator situations
+    and must not be collapsed into one.
+    """
+
+
+#: Reason strings passed to `MutationAuthority.revoke`. CONSTANTS, NOT
+#: f-strings: `revoke()` converts its diagnostics while holding the
+#: authority's state lock, so every argument must be a value this repository
+#: built and whose conversion cannot re-enter the lease manager. Interpolating
+#: a broker payload here would hand that lock a caller-controlled `__str__`.
+REVOKE_REASON_AMBIGUOUS = (
+    "a broker submission returned an ambiguous outcome; the order may or may "
+    "not have been applied at the venue"
+)
+REVOKE_REASON_POST_SEND_DURABILITY = (
+    "a broker submission was attempted and the durable outcome could not be "
+    "recorded; the journal no longer describes what this process did"
+)
+REVOKE_REASON_UNRECOGNISED_OUTCOME = (
+    "a broker submission returned an outcome state this integration does not "
+    "recognise"
+)
+
+
+def _request_enum_value(value: object) -> object:
+    """
+    The `.value` of a request field, or the field unchanged (F17-6).
+
+    ALPACA AND JOURNAL ENUMS AGREE ON VALUES -- `buy`/`sell`, `day`/`gtc`,
+    `market`/`limit` -- which is what lets the journal member be rebuilt from
+    the request's own member without a hand-written mapping table. This is a
+    TRANSLATION of the object being sent, not a re-derivation of it: the value
+    is read off `order_req` and the resulting member is handed straight back to
+    the boundary, whose drift check then compares the two. A mapping built from
+    the signal instead would be exactly the divergence that check exists to
+    catch.
+
+    It tolerates a plain value because request objects are not always alpaca-py
+    members in tests; an unusable one fails at the enum constructor, before any
+    durable write and before any broker call.
+    """
+    return getattr(value, "value", value)
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +350,8 @@ class OrderExecutor:
         quote_fetcher: Optional[Callable[[str], object]] = None,
         quantity_rules_resolver: Optional[Callable[[str], object]] = None,
         journal_session: Optional[JournalSession] = None,
+        submission_boundary: Optional[object] = None,
+        mutation_lease_manager: Optional[object] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -417,6 +482,34 @@ class OrderExecutor:
                 f"already-open session; it never obtains one."
             )
         self._journal_session: Optional[JournalSession] = journal_session
+
+        # F17-6 MUTATION CAPABILITIES, INJECTED AND NEVER BUILT HERE. These
+        # are the two narrowest objects that can protect a broker send: the
+        # boundary that writes PREPARED and performs the one attempt, and the
+        # manager that admits at most one mutation at a time and re-checks
+        # authority after admission.
+        #
+        # WHAT IS DELIBERATELY ABSENT. No `MutationRuntime`, so this object
+        # cannot close the journal, re-read the replay verdict or re-bootstrap;
+        # no `SubmissionPermitRegistry`, which the boundary holds privately; no
+        # `MutationAuthority` as a separate reference, because the lease
+        # manager already exposes the exact one it serialises against and a
+        # second reference could drift from it.
+        #
+        # `Optional[object]` RATHER THAN THE CONCRETE TYPES. Annotating them
+        # would make this module name `SubmissionBoundary` and
+        # `MutationLeaseManager` as types, and the census tests pin that the
+        # executor CONSUMES injected capabilities rather than knowing how to
+        # build them. Nothing here validates provenance: `MutationLeaseManager`
+        # already refuses any authority that is not exactly one, and the
+        # boundary is paired with its session by `MutationRuntime`. A type
+        # check here would duplicate a guarantee made where it is enforceable.
+        #
+        # DEFAULTING TO None DOES NOT MEAN "UNPROTECTED". It means this
+        # executor cannot perform a protected mutation at all --
+        # `_require_submission_capabilities` refuses before any broker call.
+        self._submission_boundary = submission_boundary
+        self._mutation_lease_manager = mutation_lease_manager
 
         # Internal order log keyed by trade_id
         self._order_log: dict[str, OrderRecord] = {}
@@ -1420,12 +1513,37 @@ class OrderExecutor:
             limit_price=limit_price,
         )
 
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
-            )
-        except Exception as exc:
+        # THE PROTECTED SEND (audit F17-6). Write-before-submit, one attempt,
+        # and a durable outcome, for THIS send only -- the retry below is a
+        # separate broker mutation under a separate identity and is not routed
+        # through the boundary in this slice.
+        #
+        # A REFUSAL IS NOT A BROKER FAILURE, so it is deliberately NOT caught
+        # here. A missing capability, a non-PAPER client, a failed PREPARED
+        # append or a refused permit all mean nothing was sent, and reporting
+        # them as an ordinary unfilled order would hide a safety event inside
+        # the same FillResult a rejected order produces. They propagate to the
+        # callback, which logs them.
+        outcome = self._protected_initial_submit(
+            intent=intent, order_req=order_req)
+
+        if outcome.state is not JournalState.ACKNOWLEDGED:
+            # REJECTED or AMBIGUOUS: the broker was called exactly once and
+            # the result is durably recorded. The original broker exception is
+            # carried through unchanged so this path produces the same record
+            # and the same message it produced before the boundary existed.
+            # An AMBIGUOUS outcome reached by a SUCCESSFUL call -- a returned
+            # identity that did not match, or a missing broker order id --
+            # carries no exception, so the boundary's own bounded note is the
+            # honest description of what happened.
+            exc = outcome.exception
+            if exc is None:
+                exc = ProtectedSubmissionError(
+                    "broker submission outcome %s for %s: %s"
+                    % (outcome.state.value, outcome.client_order_id,
+                       getattr(outcome.observation, "note", None)
+                       or "no further detail recorded")
+                )
             record = OrderRecord(
                 trade_id=trade_id,
                 symbol=signal.symbol,
@@ -1455,6 +1573,8 @@ class OrderExecutor:
                 success=False,
                 message=str(exc),
             )
+
+        order = outcome.broker_order
 
         alpaca_id = str(order.id)
         record = OrderRecord(
@@ -2222,6 +2342,248 @@ class OrderExecutor:
                 "intent cannot be made and the mutation is refused."
             )
         return self._journal_session
+
+    def _require_submission_capabilities(self):
+        """
+        Return this executor's (boundary, lease manager), or refuse (F17-6).
+
+        FAIL CLOSED, AND AT THE MUTATION SITE RATHER THAN AT CONSTRUCTION.
+        Requiring these in `__init__` would break every offline, dry-run and
+        pure-calculation construction in the suite for no safety gain, and it
+        would be strictly weaker: this check also catches an executor that was
+        given capabilities and then had them cleared. The same reasoning
+        already governs `_require_journal_session`.
+
+        THERE IS NO FALLBACK OBJECT. A stand-in boundary would be a thing that
+        writes no durable record, and a stand-in lease manager would be a thing
+        that admits everything -- either would turn the absence of safety into
+        the appearance of it. Refusing is the only honest answer, because the
+        alternative is an unrecorded broker order.
+
+        Returns:
+            tuple: the injected `SubmissionBoundary` and
+            `MutationLeaseManager`, exactly as given.
+
+        Raises:
+            ProtectedSubmissionError: either capability is missing. No journal
+                record is written and no broker is contacted.
+        """
+        boundary = self._submission_boundary
+        lease_manager = self._mutation_lease_manager
+        if boundary is None or lease_manager is None:
+            missing = [
+                name for name, value in (
+                    ("submission_boundary", boundary),
+                    ("mutation_lease_manager", lease_manager),
+                ) if value is None
+            ]
+            raise ProtectedSubmissionError(
+                "refusing the broker submission: this OrderExecutor was "
+                "constructed without %s, so the mutation could not be made "
+                "durable before it was sent nor serialised against any other "
+                "mutation. Nothing was written and nothing was sent."
+                % " or ".join(missing)
+            )
+        return boundary, lease_manager
+
+    def _require_paper_for_protected_mutation(self) -> None:
+        """
+        Refuse unless this executor's client resolved to PAPER (F17-6).
+
+        DEFENCE IN DEPTH, NOT A DUPLICATE. `bootstrap_mutation_runtime`
+        already refuses to build a runtime for a live client, so the
+        Orchestrator path cannot reach here live. That protects the
+        ORCHESTRATOR-BUILT executor and nothing else: a test, a script or a
+        future caller can construct this class directly with a live client and
+        a hand-made pair of capabilities, and would then reach the broker. The
+        guard lives here because this is the last point before the send.
+
+        IT RE-RESOLVES NOTHING. `AlpacaClient.is_paper` is the public accessor
+        for a mode the client settled during its own `__init__`; this method
+        reads no config, no environment and no private attribute, so there is
+        exactly one mode policy in the repository and this is a consumer of it.
+
+        `is not True`, NOT A TRUTHINESS TEST, and for the same reason the
+        bootstrap helper spells it that way: the accessor guarantees an exact
+        bool, a structural gate should insist on one, and a stand-in that
+        answered with a truthy non-bool would otherwise be admitted. If the
+        client never resolved a mode the accessor raises, and that exception is
+        deliberately left to propagate rather than being softened into a
+        default -- either default would be a claim about where orders go.
+
+        Raises:
+            ProtectedSubmissionError: the client did not resolve to PAPER.
+            RuntimeError: propagated from `is_paper` when no mode was resolved.
+        """
+        if self._client.is_paper is not True:
+            raise ProtectedSubmissionError(
+                "refusing the broker submission: this executor's client did "
+                "not resolve to PAPER. Live trading is not authorised in this "
+                "phase, and the protected submission path is the last place "
+                "that can refuse before a live order reaches the venue. "
+                "Nothing was written and nothing was sent."
+            )
+
+    def _protected_initial_submit(self, *, intent: OrderIntent,
+                                  order_req: object):
+        """
+        Perform the INITIAL entry submission under F17 protection (F17-6).
+
+        THIS PROTECTS ONE SEND AND SAYS SO. The site is `submit_order`'s first
+        broker call. `submit_order` may afterwards perform a SECOND broker
+        mutation -- the bounded or market retry -- under a different
+        `OrderIntent`, and that send is NOT routed through here. F17 remains
+        OPEN, and a test pins that gap rather than leaving it to be inferred.
+
+        THE ORDER OF THE THREE REFUSALS IS THE SAFETY PROPERTY. Capabilities
+        first, because without them nothing below is possible; PAPER next,
+        because a live client must be turned away before a journal is touched;
+        and only then the lease, which is where admission actually happens. All
+        three precede the first durable byte.
+
+        WHAT IS NOT RE-DERIVED HERE. Every field handed to the boundary is read
+        back off *order_req* -- the same object the broker will receive -- so
+        the durable record describes the mutation that is actually sent rather
+        than a parallel reconstruction of it. Recomputing a symbol or a
+        quantity from the signal would reintroduce exactly the divergence the
+        boundary's drift checks exist to catch. The identity is not supplied at
+        all: `SubmissionBoundary` derives `client_order_id` from *intent* and
+        stamps it onto the request, and it is the only component permitted to.
+
+        THE LEASE WRAPS THE SEND AND THE REVOCATION DECISION, AND NOTHING
+        ELSE. Fill polling and retry reconciliation stay outside it: those
+        block for the executor's whole fill timeout and issue broker READS, and
+        holding a process-wide mutation lock across them would stall the other
+        asset class for no safety gain. Equity and crypto bars arrive on
+        separate threads, so this lock is what serialises them.
+
+        REVOCATION HAPPENS INSIDE THE BLOCK, ALWAYS. A second thread may
+        already be waiting on the manager; if this one released the lease while
+        authority was still ALLOWED, that waiter would wake, re-check
+        authority, read ALLOWED and send. `MutationLeaseManager` documents this
+        requirement and the two locks are disjoint, so revoking from inside the
+        body is supported rather than merely tolerated.
+
+        Args:
+            intent: The already-validated ENTRY identity for this trade.
+            order_req: The policy-complete broker request, fully normalised.
+                Passed to the boundary and to the broker as the SAME object.
+
+        Returns:
+            SubmissionOutcome: ACKNOWLEDGED, REJECTED or AMBIGUOUS. A returned
+            outcome always means the durable transition was written.
+
+        Raises:
+            ProtectedSubmissionError: a capability is missing, the client is
+                not PAPER, or the outcome state is unrecognised.
+            MutationHaltError: authority was already revoked. Raised at
+                admission, before any durable write and before any broker call.
+            MutationLeaseError: this thread already holds the lease.
+            Exception: propagated unchanged from the boundary -- a refused
+                permit, detected drift, or a failed durable append.
+        """
+        # DRY RUN DIES FIRST, as at every other mutation boundary in this
+        # class. `submit_order` already refused before reaching here, so this
+        # is unreachable through the production path -- it is here so the
+        # helper is independently safe for any future caller, and so the
+        # source-derived surface census sees the gate it requires of every
+        # method that reaches a broker mutation.
+        self._refuse_if_dry_run("_protected_initial_submit", getattr(
+            order_req, "symbol", ""))
+
+        boundary, lease_manager = self._require_submission_capabilities()
+        self._require_paper_for_protected_mutation()
+
+        # THE SENTINEL IS THE ONLY HONEST WAY TO KNOW. The boundary raises
+        # both before the send (record, identity, drift, PREPARED, permit) and
+        # after it (a failed durable transition), and the two demand opposite
+        # responses. Journal state cannot distinguish them -- a post-send
+        # write failure leaves exactly the PREPARED a pre-send failure leaves
+        # -- and neither can the exception type. Only the callable itself
+        # knows, so it says so on entry.
+        broker_attempted = False
+
+        def _mutate_exactly_once(request):
+            nonlocal broker_attempted
+            broker_attempted = True
+            return self._client._mutate_once(
+                self._client._trading.submit_order,
+                order_data=request,
+            )
+
+        with lease_manager.acquire():
+            try:
+                outcome = boundary.submit(
+                    intent,
+                    order_req,
+                    symbol=order_req.symbol,
+                    side=JournalSide(_request_enum_value(order_req.side)),
+                    order_type=JournalOrderType(
+                        _request_enum_value(order_req.type)),
+                    time_in_force=JournalTimeInForce(
+                        _request_enum_value(order_req.time_in_force)),
+                    qty=order_req.qty,
+                    limit_price=order_req.limit_price,
+                    now=self._now_fn(),
+                    mutate=_mutate_exactly_once,
+                )
+            except BaseException as exc:
+                # `BaseException`, NOT `Exception`. A KeyboardInterrupt or
+                # SystemExit landing after the broker callable was entered
+                # leaves the outcome exactly as unknown as a timeout does, and
+                # authority must not survive it. The original is re-raised
+                # untouched: revocation is a side effect, never a substitute
+                # for the reason the submission failed.
+                if broker_attempted:
+                    # THE IDENTITY IS READ BACK, NEVER RE-DERIVED. The
+                    # boundary stamped `client_order_id` onto this very
+                    # request before it made anything durable, so this is the
+                    # exact value that was recorded and sent. Encoding it again
+                    # here would make this module a second identity source,
+                    # free to disagree with the one the journal holds.
+                    lease_manager.authority.revoke(
+                        reason=REVOKE_REASON_POST_SEND_DURABILITY,
+                        client_order_id=getattr(
+                            order_req, "client_order_id", None),
+                        exception_type=type(exc).__name__,
+                    )
+                raise
+
+            if outcome.state is JournalState.AMBIGUOUS:
+                # The venue may hold this order. Nothing is resent, nothing is
+                # looked up, and no reconciliation is attempted here -- the
+                # durable AMBIGUOUS record is the evidence a later slice will
+                # resolve from. All this process can honestly do is stop.
+                lease_manager.authority.revoke(
+                    reason=REVOKE_REASON_AMBIGUOUS,
+                    client_order_id=outcome.client_order_id,
+                    exception_type=(type(outcome.exception).__name__
+                                    if outcome.exception is not None
+                                    else None),
+                )
+            elif outcome.state not in (JournalState.ACKNOWLEDGED,
+                                       JournalState.REJECTED):
+                # UNREACHABLE TODAY, AND CHEAP. The boundary returns exactly
+                # three states. If a future one appears, the safe reading is
+                # never "treat it as acknowledged" or "treat it as rejected":
+                # both are claims about the venue that this integration has no
+                # evidence for, and the broker callable has already run.
+                lease_manager.authority.revoke(
+                    reason=REVOKE_REASON_UNRECOGNISED_OUTCOME,
+                    client_order_id=outcome.client_order_id,
+                )
+                raise ProtectedSubmissionError(
+                    f"the submission boundary returned outcome state "
+                    f"{outcome.state!r}, which this integration does not "
+                    f"recognise. A broker attempt was made, so mutation "
+                    f"authority has been revoked rather than guessing what "
+                    f"the state means."
+                )
+
+        # ACKNOWLEDGED and REJECTED both leave authority intact: the first is a
+        # recorded success, the second a recorded non-event. Neither is
+        # retried, and the caller decides what to do with the outcome.
+        return outcome
 
     @staticmethod
     def _require_retry_intent(intent, expected_kind, parent_trade_id, where):

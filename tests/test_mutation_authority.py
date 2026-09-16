@@ -1430,10 +1430,25 @@ class TestSurfaceAndUnwired:
                     "core/alpaca_client.py", "core/orchestrator.py",
                     "core/submission_boundary.py",
                     "core/mutation_replay_gate.py"):
-            src = _source(rel)
+            code = tw.code_only(_source(rel))
+            if rel == tw.PROTECTED_SUBMIT_OWNER_REL:
+                # F17-6. THE ONE MODULE THAT MAY REACH AN AUTHORITY, AND ONLY
+                # THROUGH THE LEASE MANAGER THAT SERIALISES AGAINST IT.
+                # Revocation must happen inside the lease body, so the owner
+                # of the protected send necessarily revokes. What it must not
+                # do is hold its own reference: a second one could drift from
+                # the authority the manager re-checks after admission, and a
+                # revoke against the wrong object would release a waiter into
+                # a mutation nothing permits.
+                assert "lease_manager.authority.revoke(" in code, rel
+                for forbidden in ("mutation_authority", "MutationAuthority",
+                                  "MutationHaltError",
+                                  "self._authority", "authority ="):
+                    assert forbidden not in code, (rel, forbidden)
+                continue
             for forbidden in ("mutation_authority", "MutationAuthority",
                               "MutationHaltError"):
-                assert forbidden not in src, (rel, forbidden)
+                assert forbidden not in code, (rel, forbidden)
 
     def test_57a_the_runtime_census_cannot_be_emptied(self):
         """
@@ -1938,9 +1953,9 @@ class TestCompositionRoot:
                 # CONSTRUCT one -- is asserted in `test_70` and `test_68`,
                 # which is where the real category-C floor lives.
                 continue
-            src = _source(rel)
+            code = tw.code_only(_source(rel))
             for forbidden in ("mutation_runtime", "MutationRuntime"):
-                assert forbidden not in src, (rel, forbidden)
+                assert forbidden not in code, (rel, forbidden)
 
     def test_70_no_runtime_wiring_module_touches_the_safety_stack(self):
         """

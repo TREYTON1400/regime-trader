@@ -1290,14 +1290,37 @@ class TestUnwired:
 
     def test_66_the_named_submission_modules_are_clean(self):
         """Named explicitly, so a later edit to any of them is caught here."""
-        for rel in ("core/order_executor.py", "core/orchestrator.py",
-                    "core/alpaca_client.py"):
-            src = _source(rel)
-            for forbidden in ("submission_boundary", "SubmissionBoundary",
-                              "SubmissionOutcome"):
-                assert forbidden not in src, (rel, forbidden)
-        assert "submission_boundary" not in _referenced(
-            "core/order_executor.py")
+        # F17-6 MOVES TWO OF THESE FROM "CLEAN" TO "SANCTIONED CONSUMER",
+        # and keeps the third absolutely clean. The executor performs the
+        # protected send and the orchestrator hands it the capability; the
+        # broker client must never learn that journals exist.
+        src = _source("core/alpaca_client.py")
+        for forbidden in ("submission_boundary", "SubmissionBoundary",
+                          "SubmissionOutcome"):
+            assert forbidden not in src, ("core/alpaca_client.py", forbidden)
+
+        # The two sanctioned modules may NAME the capability and must not
+        # CONSTRUCT one -- `test_67` pins the composition root as the only
+        # constructor, and this pins that neither of these two became a
+        # second one.
+        for rel in (tw.PROTECTED_SUBMIT_OWNER_REL, tw.LIFECYCLE_OWNER_REL):
+            tree = ast.parse(_source(rel))
+            built = [n.lineno for n in ast.walk(tree)
+                     if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Name)
+                     and n.func.id in ("SubmissionBoundary",
+                                       "SubmissionPermitRegistry",
+                                       "MutationLeaseManager",
+                                       "MutationAuthority")]
+            assert built == [], (rel, built)
+            # ...and neither imports the classes it is not allowed to build.
+            imported = {alias.name for n in ast.walk(tree)
+                        if isinstance(n, ast.ImportFrom)
+                        for alias in n.names}
+            assert not (imported & {"SubmissionBoundary",
+                                    "SubmissionPermitRegistry",
+                                    "MutationLeaseManager",
+                                    "MutationAuthority"}), (rel, sorted(imported))
 
     def test_67_only_the_composition_root_constructs_a_boundary(self):
         """
@@ -1366,7 +1389,12 @@ class TestExistingBehaviourFrozen:
         is not authorisation for any wired production path to send one.
         """
         src = _source("core/order_executor.py")
-        assert "client_order_id" not in src
+        # F17-6: the executor now NAMES the keyword once, handing the
+        # boundary-stamped identity to `revoke()` as correlation evidence.
+        # What must remain impossible is the executor DECIDING one, and the
+        # request census below is the direct proof that none reaches the wire.
+        tw.assert_never_stamps_client_order_id(src, "core/order_executor.py")
+        assert "encode_client_order_id" not in src
         tree = ast.parse(src)
         shapes = sorted({tuple(sorted(k.arg for k in n.keywords))
                          for n in ast.walk(tree)

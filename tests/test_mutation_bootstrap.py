@@ -919,10 +919,10 @@ class TestIsolation:
         for rel in self.RUNTIME_MODULES + ("streamlit_app.py",):
             if rel == tw.LIFECYCLE_OWNER_REL:
                 continue
-            src = _source(rel)
+            code = tw.code_only(_source(rel))
             for forbidden in ("mutation_bootstrap",
                               "bootstrap_mutation_runtime"):
-                assert forbidden not in src, (rel, forbidden)
+                assert forbidden not in code, (rel, forbidden)
 
     def test_47_the_helper_constructs_no_mutation_primitive(self):
         """
