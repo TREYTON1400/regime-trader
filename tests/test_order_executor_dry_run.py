@@ -31,7 +31,8 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
-from tests.conftest import protected_capabilities
+from tests.conftest import (canonical_trade_id,
+                            protected_capabilities)
 
 from core.order_executor import (
     DryRunMutationError,
@@ -52,7 +53,7 @@ BROKER_CONFIG = {
     }
 }
 
-# The twelve methods that reach the broker directly. Kept explicit here so a
+# Every method that causes a broker mutation. Kept explicit here so a
 # drifting inventory is visible; TestSurfaceIsComplete cross-checks it against
 # the source so the list cannot silently fall behind the code.
 MUTATION_BOUNDARIES = (
@@ -61,6 +62,12 @@ MUTATION_BOUNDARIES = (
     # path, which is where the broker mutator is named. It carries its own
     # dry-run gate, so both the entry point and the helper are boundaries.
     "_protected_initial_submit",
+    # F17-7: both retries moved behind the SAME protected core as the
+    # initial send, so `_protected_submit` is now where the broker mutator is
+    # named. The three callers keep their own dry-run gates and stay declared
+    # here: each still CAUSES a broker mutation, and a reader looking for the
+    # retry surface must find it on this list.
+    "_protected_submit",
     "submit_bracket_order",
     "submit_market_order",
     "submit_limit_order",
@@ -279,6 +286,15 @@ def _invoke(executor, name):
                                       side=_AlpacaSide.BUY,
                                       time_in_force=_AlpacaTIF.DAY,
                                       limit_price=100.0))
+    if name == "_protected_submit":
+        # F17-7. The shared core behind all three protected sends. Its
+        # request is built by a factory INSIDE the lease, so under dry-run
+        # the factory is never called -- the gate is the first statement and
+        # nothing past it runs, which is exactly what this sweep asserts.
+        return fn(intent=entry_intent(),
+                  request_factory=lambda: (_ for _ in ()).throw(
+                      AssertionError("request factory ran under dry-run")),
+                  where="_protected_submit", symbol="SPY")
     if name == "submit_bracket_order":
         return fn(_signal(), _decision())
     if name == "_submit_market_retry":
@@ -503,9 +519,10 @@ class TestRetryPathCannotBypass:
         from alpaca.trading.enums import OrderSide as _AlpacaSide
         # R2-B3b made `_submit_market_retry` SELL-only, so the live-mode
         # probe uses SELL; the BUY equivalent is `_submit_bounded_retry`.
+        parent = canonical_trade_id("t1")
         ex._submit_market_retry(_signal(), _record(), 10.0, _AlpacaSide.SELL,
-                                "t1",
-            intent=retry_intent("t1", IntentKind.MARKET_RETRY),
+                                parent,
+            intent=retry_intent(parent, IntentKind.MARKET_RETRY),
         )
         assert client._trading.submit_order.called
 
@@ -930,8 +947,20 @@ class TestSurfaceIsComplete:
             f"{undeclared}"
         )
 
+        # FOUR DELEGATORS SINCE F17-7. `submit_order` delegates its initial
+        # send to `_protected_initial_submit`, and all three protected sends
+        # -- initial, bounded BUY retry, market SELL retry -- now delegate
+        # the mutation itself to the one shared `_protected_submit`. Each is
+        # still a declared boundary because each still CAUSES a broker
+        # mutation and each still carries its own dry-run gate; none of them
+        # names a mutator any more, which is the whole point of having one
+        # send path. The names are pinned rather than inferred so that moving
+        # a send somewhere else fails here instead of passing silently.
         delegating = sorted(set(MUTATION_BOUNDARIES) - derived)
-        assert delegating == ["submit_order"], (
+        assert delegating == ["_protected_initial_submit",
+                              "_submit_bounded_retry",
+                              "_submit_market_retry",
+                              "submit_order"], (
             f"a declared boundary stopped naming a broker mutator: "
             f"{delegating}"
         )
@@ -951,6 +980,21 @@ class TestSurfaceIsComplete:
             "submit_order no longer reaches a declared mutation boundary; its "
             "initial send must go through _protected_initial_submit")
 
+        # F17-7: and each protected sender must reach the shared core, so a
+        # retry cannot quietly regain a broker call of its own.
+        for sender in ("_protected_initial_submit", "_submit_bounded_retry",
+                       "_submit_market_retry"):
+            sfn = next(f for f in klass.body
+                       if isinstance(f, _ast.FunctionDef) and f.name == sender)
+            reached = {node.func.attr for node in _ast.walk(sfn)
+                       if isinstance(node, _ast.Call)
+                       and isinstance(node.func, _ast.Attribute)}
+            assert "_protected_submit" in reached, (
+                f"{sender} no longer routes through the shared protected "
+                f"send; F17 protection may have been bypassed")
+            assert "_mutate_once" not in reached, (
+                f"{sender} regained a direct broker mutation")
+
     def test_every_source_derived_boundary_is_gated(self):
         ungated = [n for n, gated in self._boundaries_from_source().items()
                    if not gated]
@@ -961,9 +1005,22 @@ class TestSurfaceIsComplete:
     def test_detector_is_not_vacuous(self):
         """A positive control: the detector must actually find boundaries."""
         derived = self._boundaries_from_source()
-        assert len(derived) == 14, f"detector found {len(derived)} boundaries"
-        assert "_submit_market_retry" in derived, (
-            "detector missed the private retry path — the exact gap a "
+        # TWELVE SINCE F17-7, DOWN FROM FOURTEEN, AND THE DROP IS THE POINT.
+        # `_protected_initial_submit`, `_submit_bounded_retry` and
+        # `_submit_market_retry` no longer name a broker mutator themselves:
+        # all three now reach the venue through the one shared
+        # `_protected_submit`. Three direct senders became one, so the
+        # DERIVED set shrinks by two while the DECLARED inventory above keeps
+        # all of them -- the declared list names what causes a mutation, this
+        # set names what performs it.
+        assert len(derived) == 12, f"detector found {len(derived)} boundaries"
+        assert "_protected_submit" in derived, (
+            "detector missed the shared protected send — the one place every "
+            "submit, initial and retry, now reaches the broker"
+        )
+        assert "_reconcile_for_retry" in derived, (
+            "detector missed the private reconciliation cancel — still an "
+            "UNPROTECTED direct broker mutation, and exactly the gap a "
             "name-based rule would leave"
         )
         assert "execute_rebalance" in derived

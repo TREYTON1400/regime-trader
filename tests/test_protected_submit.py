@@ -15,11 +15,15 @@ permit registry, the lease manager and the authority are the same objects
 production uses. A suite built on doubles would keep passing if the executor
 stopped consulting any of them, which is the one regression that matters.
 
-WHAT IS DELIBERATELY NOT PROTECTED YET. One `submit_order` call can still
-perform a SECOND broker mutation -- the bounded or market retry -- and that
-send does not go through the boundary in this slice. `test_ps22` pins that
-gap as a slice boundary rather than leaving it to be discovered. Cancel,
-replace, close and rebalance are likewise untouched. **F17 remains OPEN.**
+WHAT IS DELIBERATELY NOT PROTECTED YET. F17-7 moved the bounded BUY and
+market SELL retry SUBMITS behind the same boundary, so the second broker
+SUBMISSION this suite used to pin as unprotected no longer is -- `test_ps22`
+now asserts the opposite, and `tests/test_protected_retry.py` owns the
+retries' own coverage. What remains unprotected is the RECONCILIATION CANCEL
+inside `_reconcile_for_retry`: a direct, unjournaled, unleased broker
+mutation that one `submit_order` can still perform. `test_ps22c` pins it as
+explicit debt. Cancel, replace, close and rebalance are likewise untouched.
+**F17 remains OPEN.**
 """
 from __future__ import annotations
 
@@ -864,12 +868,21 @@ class TestStructuralFirewalls:
                                 "MutationRuntime"}), sorted(imported)
 
     def test_ps17_no_retry_loop_wraps_the_boundary(self):
-        """The protected helper contains no loop and exactly one submit call."""
+        """
+        The protected core contains no loop and exactly one submit call.
+
+        IT MOVED, AND THAT IS WHY IT MATTERS MORE (F17-7). This census used
+        to watch `_protected_initial_submit`, which owned the only protected
+        send. All three sends -- initial entry, bounded BUY retry, market
+        SELL retry -- now share `_protected_submit`, so a loop or a second
+        `_mutate_once` introduced here would multiply broker mutations on
+        every path at once rather than on one.
+        """
         tree = ast.parse(self._src())
         klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                      and n.name == "OrderExecutor")
         fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
-                  and f.name == "_protected_initial_submit")
+                  and f.name == "_protected_submit")
         assert not [n for n in ast.walk(fn)
                     if isinstance(n, (ast.For, ast.While))], "no loop"
         submits = [n for n in ast.walk(fn)
@@ -883,13 +896,17 @@ class TestStructuralFirewalls:
                    and n.func.attr == "_mutate_once"]
         assert len(mutates) == 1, "exactly one broker relay"
 
-    def test_ps22_the_retry_send_is_still_unprotected(self):
+    def test_ps22_both_retry_sends_are_now_protected(self):
         """
-        A SLICE BOUNDARY, NOT A DESIRABLE INVARIANT. One public
-        `submit_order` call can still perform a SECOND broker mutation that
-        writes no journal record and holds no lease. This test exists so
-        that gap is stated rather than discovered, and it is EXPECTED to be
-        deleted by the slice that protects the retry.
+        THE SLICE BOUNDARY THAT F17-6 PINNED HAS MOVED (F17-7).
+
+        Its predecessor, `test_ps22_the_retry_send_is_still_unprotected`,
+        asserted the opposite of this: that each retry helper named
+        `_mutate_once` itself and reached no boundary. It said in its own
+        docstring that it was "EXPECTED to be deleted by the slice that
+        protects the retry". This is that slice, and this is that test,
+        inverted rather than removed -- the gap it described is closed, and
+        what replaces it is a pin that the closure holds.
         """
         tree = ast.parse(self._src())
         klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
@@ -898,12 +915,55 @@ class TestStructuralFirewalls:
             fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
                       and f.name == name)
             dumped = ast.dump(fn)
-            assert "_mutate_once" in dumped, (
-                "%s no longer sends; update this slice boundary" % name)
-            assert "submission_boundary" not in dumped, (
-                "%s was protected -- F17 moved; update this test" % name)
+            assert "_mutate_once" not in dumped, (
+                "%s regained a direct, unjournaled broker mutation" % name)
+            assert "_protected_submit" in dumped, (
+                "%s no longer routes through the protected core" % name)
 
-    def test_ps22b_the_only_protected_site_is_the_initial_send(self):
+    def test_ps22c_the_reconciliation_cancel_remains_unprotected(self):
+        """
+        EXPLICIT DEBT, NOT SAFE CLOSURE.
+
+        `_reconcile_for_retry` cancels the timed-out order before a retry is
+        considered. That cancel IS a broker mutation and it is still direct,
+        unjournaled, unleased and not authority-gated. F17-7 protected the
+        two retry SUBMITS and deliberately did not touch it: a cancel is not
+        a submission, forcing it into the submission-shaped journal schema
+        would be a lie about what happened, and a CANCEL primitive is a
+        separate, primitive-dependent unit.
+
+        THIS TEST EXISTS TO PREVENT SCOPE LAUNDERING. Without it, a reader
+        seeing "retry protected" could reasonably conclude the whole retry
+        MUTATION SEQUENCE is protected. It is not, and one public
+        `submit_order` can still perform an unprotected cancel.
+        """
+        tree = ast.parse(self._src())
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                  and f.name == "_reconcile_for_retry")
+        dumped = ast.dump(fn)
+        assert "cancel_order_by_id" in dumped, (
+            "the reconciliation cancel moved; this scope pin must be updated "
+            "deliberately, not silently")
+        assert "_protected_submit" not in dumped, (
+            "the reconciliation cancel was routed through the submission "
+            "path -- a cancel is not a submission and must not be recorded "
+            "as one")
+        assert "submission_boundary" not in dumped, dumped[:0]
+        assert "mutation_lease_manager" not in dumped, dumped[:0]
+
+    def test_ps22b_exactly_one_method_holds_the_protected_capabilities(self):
+        """
+        ONE CONSUMER, WHICH IS STRICTER THAN BEFORE (F17-7).
+
+        F17-6 pinned `_protected_initial_submit` as the sole method reaching
+        the injected capabilities. Three sends are protected now, and the
+        answer is still ONE: they all go through `_protected_submit`, so the
+        capability surface did not widen when the protected surface did. A
+        second name appearing here means some path grew its own copy of the
+        submit policy, which is exactly the drift the shared core prevents.
+        """
         tree = ast.parse(self._src())
         klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                      and n.name == "OrderExecutor")
@@ -911,7 +971,7 @@ class TestStructuralFirewalls:
                        if isinstance(f, ast.FunctionDef)
                        and f.name != "_require_submission_capabilities"
                        and "_require_submission_capabilities" in ast.dump(f))
-        assert users == ["_protected_initial_submit"], users
+        assert users == ["_protected_submit"], users
 
 
 # ===========================================================================

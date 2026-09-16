@@ -34,7 +34,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from tests.conftest import protected_capabilities
+from tests.conftest import canonical_trade_id, protected_capabilities
 
 from core.data_freshness import StaleMarketDataError, StaleRegimeError
 from core.order_executor import (
@@ -241,6 +241,14 @@ def _mutations(client):
 #: R2-B3b: `_submit_market_retry` is SELL-only now, so it can no longer
 #: increase exposure. `_submit_bounded_retry` took over that role and
 #: inherits the A3 retry-time provenance check with it.
+#: Canonical parent trade ids for the direct retry-helper calls below.
+#: A protected retry derives its client_order_id through
+#: `encode_client_order_id`, which refuses non-canonical text, so the
+#: synthetic "t1"/"t2" labels these tests used are canonicalised once
+#: here rather than relaxing the identity rule (audit F17-7).
+T1 = canonical_trade_id("t1")
+T2 = canonical_trade_id("t2")
+
 ENTRY_METHODS = ("submit_order", "submit_bracket_order", "submit_market_order",
                  "submit_limit_order", "_submit_bounded_retry")
 
@@ -254,8 +262,8 @@ def _invoke_entry(ex, name, signal):
     if name == "submit_bracket_order":
         return ex.submit_bracket_order(signal, _decision())
     if name == "_submit_bounded_retry":
-        return ex._submit_bounded_retry(signal, _record(), 10.0, "t1",
-            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
+        return ex._submit_bounded_retry(signal, _record(), 10.0, T1,
+            intent=retry_intent(T1, IntentKind.BOUNDED_BUY_RETRY))
     if name == "submit_market_order":
         return ex.submit_market_order(
             signal.symbol, 10.0, OrderSide.BUY,
@@ -744,8 +752,8 @@ class TestDelayedSignalAndRetry:
         with pytest.raises(StaleMarketDataError):
             ex._submit_bounded_retry(
                 _trade_signal(market_data_asof=FRESH_EQUITY),
-                _record(), 10.0, "t1",
-                intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY),
+                _record(), 10.0, T1,
+                intent=retry_intent(T1, IntentKind.BOUNDED_BUY_RETRY),
             )
         assert _mutations(client) == []
 
@@ -754,8 +762,8 @@ class TestDelayedSignalAndRetry:
         client = _broker_client()
         ex = _executor(client, now=datetime(2026, 9, 20, 20, 30, tzinfo=UTC))
         try:
-            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1",
-                intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
+            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, T1,
+                intent=retry_intent(T1, IntentKind.BOUNDED_BUY_RETRY))
         except (StaleMarketDataError, StaleRegimeError):
             pass
         assert client._trading.submit_order.call_count == 0
@@ -764,8 +772,8 @@ class TestDelayedSignalAndRetry:
         from alpaca.trading.enums import OrderSide as AlpacaSide
         client = _broker_client()
         ex = _executor(client, now=NOW)
-        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1",
-            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
+        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, T1,
+            intent=retry_intent(T1, IntentKind.BOUNDED_BUY_RETRY))
         assert client._trading.submit_order.called
 
     def test_24b_retry_recheck_is_not_cached_from_the_first_submit(self):
@@ -841,13 +849,13 @@ class TestDelayedSignalAndRetry:
         ex = _executor(client, now=NOW)
         ex._now_fn = _now
 
-        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t1",
-            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
+        ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, T1,
+            intent=retry_intent(T1, IntentKind.BOUNDED_BUY_RETRY))
         assert client._trading.submit_order.call_count == 1
 
         with pytest.raises(StaleMarketDataError):
-            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, "t2",
-                intent=retry_intent("t2", IntentKind.BOUNDED_BUY_RETRY))
+            ex._submit_bounded_retry(_trade_signal(), _record(), 10.0, T2,
+                intent=retry_intent(T2, IntentKind.BOUNDED_BUY_RETRY))
         assert client._trading.submit_order.call_count == 1, (
             "the second, aged-out retry reached the broker"
         )
@@ -919,7 +927,16 @@ class TestEntryMethodsProtected:
         # R2-B3b: `_submit_market_retry` still submits, but SELL-only, so
         # it is a risk-REDUCING submitter and carries no A3 check -- the same
         # category as close_position.
-        reducing = {"close_position", "_submit_market_retry"}
+        # F17-7: `_protected_submit` is the one place any protected send --
+        # initial entry, bounded BUY retry, market SELL retry -- names the
+        # broker mutator, so the sweep finds it here. It is NOT an entry gate
+        # and must not carry an A3 freshness check: it is request-agnostic by
+        # construction, it has no signal to judge, and each of its three
+        # callers already made that decision against the signal before
+        # building a request. Categorised with the reducing submitters for
+        # the same reason `_protected_initial_submit` is, below.
+        reducing = {"close_position", "_submit_market_retry",
+                    "_protected_submit"}
         # F17-6. `_protected_initial_submit` is where `submit_order`'s initial
         # send now names the broker mutator, so the sweep finds it. It is NOT
         # an entry gate: it carries no A3 freshness check and must not, because
@@ -1168,13 +1185,17 @@ class TestDryRunInteraction:
         gated = {f.name for f in k.body if isinstance(f, ast.FunctionDef)
                  and "_refuse_if_dry_run" in ast.dump(f)
                  and f.name != "_refuse_if_dry_run"}
-        # F17-6 adds a 15th: `_protected_initial_submit` names the broker
-        # mutator for the initial entry send and carries its own gate.
-        assert len(gated) == 15, sorted(gated)
-        assert "_protected_initial_submit" in gated, (
-            "F17-6's protected initial send reaches the broker and must be "
-            "gated"
-        )
+        # F17-6 added a 15th, `_protected_initial_submit`; F17-7 adds a 16th,
+        # the shared `_protected_submit` that all three protected sends now
+        # route through. Every one of the four keeps its OWN gate: the ring
+        # must not thin out just because the sends converged, or a future
+        # caller of the core would inherit only one check instead of two.
+        assert len(gated) == 16, sorted(gated)
+        for name in ("_protected_initial_submit", "_protected_submit",
+                     "_submit_bounded_retry", "_submit_market_retry"):
+            assert name in gated, (
+                "%s reaches or causes a broker mutation and must be gated"
+                % name)
         assert "_reconcile_for_retry" in gated, (
             "R2-B3a's reconciliation cancels orders and must be gated"
         )

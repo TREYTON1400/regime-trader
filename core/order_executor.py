@@ -83,6 +83,32 @@ class DryRunMutationError(RuntimeError):
     """
 
 
+class RetryPreflightRefusal(Exception):
+    """
+    A protected retry must NOT be sent, decided after lease admission.
+
+    RAISED FROM INSIDE THE LEASE AND BEFORE THE FIRST DURABLE BYTE. The only
+    thing that currently raises it is the market SELL retry's final position
+    revalidation: the quantity was clamped against a position read before this
+    retry queued for the mutation lease, and by the time it was admitted that
+    position may be gone. Refusing there means no PREPARED record, no permit
+    spent, no broker call, and authority untouched -- nothing was attempted,
+    so the venue state is not in doubt.
+
+    IT IS NOT A BROKER FAILURE and must never be reported as one. The caller
+    converts it into the same refusal `FillResult` the pre-lease clamp
+    produces, because to everything outside this class it IS that refusal,
+    only decided later and against fresher evidence.
+    """
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        #: Short machine-readable tag, carried into the caller's message.
+        self.reason = reason
+        #: Operator-facing sentence, already logged by whatever raised this.
+        self.detail = detail
+
+
 class ProtectedSubmissionError(RuntimeError):
     """
     The protected submission path refused, or could not be trusted (F17-6).
@@ -2482,14 +2508,150 @@ class OrderExecutor:
             Exception: propagated unchanged from the boundary -- a refused
                 permit, detected drift, or a failed durable append.
         """
+        # THE GATE STAYS HERE TOO, not only in the core. The core carries
+        # its own, so this is deliberately the second of two -- exactly as
+        # the two retry helpers keep theirs. A boundary that delegated its
+        # only dry-run check would be independently unsafe the moment some
+        # future caller reached it directly, and the mutation-surface census
+        # requires every declared boundary to carry the gate it claims.
+        self._refuse_if_dry_run("_protected_initial_submit", getattr(
+            order_req, "symbol", ""))
+
+        # A THIN ADAPTER OVER THE SHARED CORE. Every safety decision this
+        # method used to make in line -- the three refusals, the sentinel, the
+        # single send, the revocation policy -- now lives in
+        # `_protected_submit`, unchanged, and the bounded and market retries
+        # reach the SAME copy of it. What stays here is the one thing that is
+        # specific to the initial send: its request is already policy-complete
+        # when this method is called, so the factory simply hands it back.
+        #
+        # THE FACTORY IS NOT CEREMONY. The core builds the request INSIDE the
+        # mutation lease, because the SELL retry must revalidate its position
+        # after admission and before anything durable is written. The initial
+        # send has nothing to revalidate, so returning the existing object is
+        # both correct and the whole of its obligation -- and the object the
+        # boundary sees is the SAME object, by identity, that the caller built.
+        return self._protected_submit(
+            intent=intent,
+            request_factory=lambda: order_req,
+            where="_protected_initial_submit",
+            symbol=getattr(order_req, "symbol", ""),
+        )
+
+
+    def _refuse_retry_after_outcome(self, outcome, *, original_record,
+                                    trade_id: str, symbol: str, label: str):
+        """
+        Convert a recorded non-ACKNOWLEDGED retry outcome into a `FillResult`.
+
+        THE PUBLIC CONTRACT IS UNCHANGED BY PROTECTION. Before F17-7 a retry
+        whose broker call raised produced a FAILED record and a `FillResult`
+        carrying `str(exc)`. The boundary now catches that same exception and
+        returns it inside a durable REJECTED or AMBIGUOUS outcome, so the
+        original exception is carried through here unchanged and the caller
+        sees exactly what it saw before.
+
+        AN AMBIGUOUS OUTCOME REACHED BY A SUCCESSFUL CALL carries no exception
+        -- a returned identity that did not match, or a missing broker order
+        id -- so the boundary's own bounded note is the honest description.
+
+        Authority has ALREADY been settled by `_protected_submit` before this
+        runs: REJECTED left it ALLOWED, AMBIGUOUS revoked it inside the lease.
+        Nothing here re-decides that, and nothing here resends.
+        """
+        exc = outcome.exception
+        if exc is None:
+            exc = ProtectedSubmissionError(
+                "broker submission outcome %s for %s: %s"
+                % (outcome.state.value, outcome.client_order_id,
+                   getattr(outcome.observation, "note", None)
+                   or "no further detail recorded")
+            )
+        original_record.status = OrderStatus.FAILED
+        original_record.error = f"{label} failed: {exc}"
+        self._order_log[trade_id] = original_record
+        if self._logger:
+            try:
+                self._logger.log_error(f"{label} failed for {symbol}: {exc}")
+            except Exception:
+                pass
+        return FillResult(
+            trade_id=trade_id, order_record=original_record,
+            success=False, message=str(exc))
+
+    def _protected_submit(self, *, intent: OrderIntent, request_factory,
+                          where: str, symbol: str):
+        """
+        Send ONE broker submission under full F17 protection (F17-7).
+
+        THE ONE COPY OF THE SUBMIT SAFETY POLICY. Three sends reach this
+        method -- the initial entry, the bounded BUY retry and the market SELL
+        retry -- and every durable guarantee they share is written here once:
+        the three refusals in their fixed order, the broker-attempt sentinel,
+        write-before-send, exactly one broker attempt, and the revocation
+        rules for an ambiguous outcome, an unrecognised outcome and a failed
+        post-send durable write. Before F17-7 this policy existed only for the
+        initial send and the two retries had none of it; duplicating it twice
+        more would have been three copies of a rule whose whole value is that
+        it cannot differ between call sites.
+
+        WHAT IT DELIBERATELY DOES NOT OWN. Fill polling, reconciliation, retry
+        selection, quote fetching and every other long broker READ stay with
+        the callers and stay OUTSIDE the lease. This is a SEND lease, not a
+        whole-retry lease: the block below holds a process-wide mutation lock,
+        and equity and crypto bars arrive on separate threads, so anything
+        slow inside it stalls the other asset class for no safety gain.
+
+        WHY THE REQUEST IS BUILT INSIDE THE LEASE. *request_factory* is called
+        after admission and before the first durable byte. The market SELL
+        retry needs exactly that window: its quantity was clamped against a
+        position read BEFORE it queued for the lease, and another thread may
+        have changed that position while it waited. Building the request after
+        admission lets it re-read and re-clamp, so the quantity that is
+        journaled is the quantity that is sent and neither is stale. A caller
+        with nothing to revalidate returns its existing request unchanged.
+
+        NOTHING IS SENT IF THE FACTORY REFUSES. A `RetryPreflightRefusal`
+        raised from it propagates out of the lease with no PREPARED record, no
+        permit spent, no broker call and -- because the sentinel is still
+        False -- authority untouched. That is the correct reading: nothing was
+        attempted, so the venue state is not in doubt.
+
+        REVOCATION HAPPENS INSIDE THE BLOCK, ALWAYS. A second thread may
+        already be waiting on the manager; releasing while authority was still
+        ALLOWED would let that waiter wake, re-check, read ALLOWED and send.
+
+        Args:
+            intent: the already-validated identity for THIS send.
+            request_factory: zero-argument callable returning the
+                policy-complete broker request. Called once, inside the lease,
+                before anything durable. May raise `RetryPreflightRefusal`.
+            where: the calling method's name, for the dry-run refusal message.
+            symbol: the symbol, for that same message. Known before the
+                request exists, which is why it is passed rather than read.
+
+        Returns:
+            SubmissionOutcome: ACKNOWLEDGED, REJECTED or AMBIGUOUS. A returned
+            outcome always means the durable transition was written.
+
+        Raises:
+            DryRunMutationError: this executor is in dry run.
+            ProtectedSubmissionError: a capability is missing, the client is
+                not PAPER, or the outcome state is unrecognised.
+            RetryPreflightRefusal: the factory refused after admission and
+                before any durable write.
+            MutationHaltError: authority was already revoked. Raised at
+                admission, before any durable write and before any broker call.
+            Exception: propagated unchanged from the boundary -- a refused
+                permit, detected drift, or a failed durable append.
+        """
         # DRY RUN DIES FIRST, as at every other mutation boundary in this
-        # class. `submit_order` already refused before reaching here, so this
-        # is unreachable through the production path -- it is here so the
+        # class. Each public caller already refused before reaching here, so
+        # this is unreachable through the production path -- it is here so the
         # helper is independently safe for any future caller, and so the
         # source-derived surface census sees the gate it requires of every
         # method that reaches a broker mutation.
-        self._refuse_if_dry_run("_protected_initial_submit", getattr(
-            order_req, "symbol", ""))
+        self._refuse_if_dry_run(where, symbol)
 
         boundary, lease_manager = self._require_submission_capabilities()
         self._require_paper_for_protected_mutation()
@@ -2512,7 +2674,16 @@ class OrderExecutor:
             )
 
         with lease_manager.acquire():
+            # BEFORE THE FIRST DURABLE BYTE, AND AFTER ADMISSION. See the
+            # docstring: this is the window the SELL revalidation needs.
+            order_req = request_factory()
             try:
+                # EVERY FIELD IS READ BACK OFF THE REQUEST -- the same object
+                # the broker will receive -- so the durable record describes
+                # the mutation that is actually sent rather than a parallel
+                # reconstruction of it. `limit_price` is read with `getattr`
+                # because a MarketOrderRequest does not carry one; absent and
+                # None are the same fact and the journal records it as None.
                 outcome = boundary.submit(
                     intent,
                     order_req,
@@ -2523,7 +2694,7 @@ class OrderExecutor:
                     time_in_force=JournalTimeInForce(
                         _request_enum_value(order_req.time_in_force)),
                     qty=order_req.qty,
-                    limit_price=order_req.limit_price,
+                    limit_price=getattr(order_req, "limit_price", None),
                     now=self._now_fn(),
                     mutate=_mutate_exactly_once,
                 )
@@ -2969,25 +3140,38 @@ class OrderExecutor:
             limit_price=limit_price,
         )
 
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
-            )
-        except Exception as exc:
-            original_record.status = OrderStatus.FAILED
-            original_record.error = f"bounded retry failed: {exc}"
-            self._order_log[trade_id] = original_record
-            if self._logger:
-                try:
-                    self._logger.log_error(
-                        f"bounded retry failed for {signal.symbol}: {exc}")
-                except Exception:
-                    pass
-            return FillResult(
-                trade_id=trade_id, order_record=original_record,
-                success=False, message=str(exc))
+        # THE PROTECTED RETRY SEND (audit F17-7). Write-before-submit, one
+        # attempt, a durable outcome, and the same revocation policy the
+        # initial entry send has had since F17-6 -- one shared core, so the
+        # two cannot drift apart.
+        #
+        # THE REQUEST IS ALREADY COMPLETE, so the factory returns it. Nothing
+        # about a bounded BUY needs revalidating after lease admission: the
+        # quote was fetched, structurally validated, spread-assessed and
+        # priced above, and quote freshness is a PRICE-QUALITY property, not a
+        # duplicate-exposure one. Re-fetching inside the lease would serialise
+        # a network read behind every other mutation for no safety gain.
+        #
+        # A REFUSAL IS NOT A BROKER FAILURE, so it is deliberately NOT caught.
+        # A missing capability, a non-PAPER client, a revoked authority, a
+        # refused permit or a failed durable append all mean either that
+        # nothing was sent or that the send is already recorded and authority
+        # already revoked. Reporting any of them as an ordinary unfilled retry
+        # would hide a safety event inside the same FillResult a rejected
+        # order produces.
+        outcome = self._protected_submit(
+            intent=intent,
+            request_factory=lambda: order_req,
+            where="_submit_bounded_retry",
+            symbol=signal.symbol,
+        )
 
+        if outcome.state is not JournalState.ACKNOWLEDGED:
+            return self._refuse_retry_after_outcome(
+                outcome, original_record=original_record, trade_id=trade_id,
+                symbol=signal.symbol, label="bounded retry")
+
+        order = outcome.broker_order
         retry_id = str(order.id)
         original_record.alpaca_order_id = retry_id
         #: Distinct from "limit" so the one-retry cap can tell an initial
@@ -3101,33 +3285,85 @@ class OrderExecutor:
         # logical trade rather than only the retry's share.
         prior_filled = float(getattr(original_record, "filled_qty", 0.0) or 0.0)
 
-        order_req = MarketOrderRequest(
-            symbol=signal.symbol,
-            qty=shares,
-            side=alpaca_side,
-            time_in_force=self._time_in_force_for(signal.symbol),
-        )
+        def _revalidated_market_request():
+            """
+            Build the SELL request AFTER lease admission, against a FRESH
+            position read.
 
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
+            THIS IS THE TOCTOU FIX, AND IT IS LOAD-BEARING. `shares` was
+            clamped in `submit_order` against a position read that happened
+            BEFORE this retry queued for the mutation lease. Equity and crypto
+            bars arrive on separate threads and the lease is process-wide, so
+            an arbitrary amount of time and an arbitrary number of other
+            mutations can pass in between. If the position was reduced or
+            closed while this retry waited, the pre-lease quantity is stale
+            and selling it would cross through zero into a SHORT -- a state
+            `regime_strategies.Direction` cannot express and PositionTracker
+            would ingest as real.
+
+            IT CAN ONLY EVER REDUCE. `_clamp_sell_retry_qty` returns
+            `min(remaining, held)`, and *remaining* here is `shares`, the
+            quantity the terminal order actually left owing. So a position
+            that GREW while this retry waited cannot raise the quantity above
+            that broker-authoritative bound: the reconciliation's remainder
+            stays the ceiling and the live position only ever lowers it.
+
+            ONE SIZING POLICY, NOT TWO. This calls the same clamp the
+            pre-lease path calls. A second, independent rule here is exactly
+            how the two would come to disagree.
+            """
+            final_qty = self._clamp_sell_retry_qty(signal.symbol, shares)
+            if final_qty is None or final_qty <= 0.0:
+                # The clamp has already logged a CRITICAL incident describing
+                # which of the three refusal cases this was.
+                raise RetryPreflightRefusal(
+                    "position not safely established",
+                    f"the current position for {signal.symbol} could not be "
+                    f"re-established after mutation-lease admission, so the "
+                    f"market SELL retry was refused before anything was "
+                    f"recorded or sent")
+            return MarketOrderRequest(
+                symbol=signal.symbol,
+                qty=final_qty,
+                side=alpaca_side,
+                time_in_force=self._time_in_force_for(signal.symbol),
             )
-        except Exception as exc:
-            original_record.status = OrderStatus.FAILED
-            original_record.error = f"market retry failed: {exc}"
+
+        # THE PROTECTED RETRY SEND (audit F17-7). Same shared core as the
+        # initial entry send and the bounded BUY retry; see
+        # `_submit_bounded_retry` for why refusals are not caught here.
+        #
+        # THE REQUEST IS BUILT INSIDE THE LEASE, unlike the other two sends,
+        # because its quantity is only trustworthy once this thread holds the
+        # lock. Whatever the factory returns is what gets journaled AND what
+        # gets sent -- the same object, by identity.
+        try:
+            outcome = self._protected_submit(
+                intent=intent,
+                request_factory=_revalidated_market_request,
+                where="_submit_market_retry",
+                symbol=signal.symbol,
+            )
+        except RetryPreflightRefusal as refusal:
+            # NOT a broker failure: nothing was recorded and nothing was sent,
+            # so this reports as the same refusal the pre-lease clamp
+            # produces rather than as a failed order.
+            original_record.error = (
+                f"market retry refused: {refusal.reason}")
             self._order_log[trade_id] = original_record
-            if self._logger:
-                self._logger.log_error(
-                    f"market retry failed for {signal.symbol}: {exc}"
-                )
             return FillResult(
                 trade_id=trade_id,
                 order_record=original_record,
                 success=False,
-                message=str(exc),
+                message=(f"market retry refused ({refusal.reason})"),
             )
 
+        if outcome.state is not JournalState.ACKNOWLEDGED:
+            return self._refuse_retry_after_outcome(
+                outcome, original_record=original_record, trade_id=trade_id,
+                symbol=signal.symbol, label="market retry")
+
+        order = outcome.broker_order
         market_alpaca_id = str(order.id)
         original_record.alpaca_order_id = market_alpaca_id
         original_record.order_type = "market"

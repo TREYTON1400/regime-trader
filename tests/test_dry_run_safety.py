@@ -31,6 +31,12 @@ MUTATING_METHODS = [
     # which is where the broker mutator is now named. It carries its own
     # dry-run gate, so the entry point and the helper are both boundaries.
     "_protected_initial_submit",
+    # F17-7: both retries moved behind the SAME protected core as the
+    # initial send, so `_protected_submit` is now where the broker mutator is
+    # named. The three callers keep their own dry-run gates and stay declared
+    # here: each still CAUSES a broker mutation, and a reader looking for the
+    # retry surface must find it on this list.
+    "_protected_submit",
     "submit_bracket_order", "submit_market_order",
     "submit_limit_order", "_submit_market_retry",
     # R2-B3b: the bounded BUY retry submits a limit order.
@@ -483,7 +489,11 @@ class TestMutationSurfaceHasNotDrifted:
         """Positive control: an empty derivation would make the above pass."""
         derived = self._derive()
         assert len(derived) >= 12, f"detector found only {len(derived)} boundaries"
-        assert "_submit_market_retry" in derived
+        # F17-7 moved both retries behind `_protected_submit`, so the shared
+        # core -- not the retry helper -- is what the detector now finds
+        # naming a broker mutator.
+        assert "_protected_submit" in derived
+        assert "_reconcile_for_retry" in derived
         assert "execute_rebalance" in derived
 
     def test_detector_does_not_misclassify_read_only_helpers(self):

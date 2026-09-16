@@ -725,21 +725,47 @@ class TestF17RemainsOpen:
                        "consume_before_send", "allow_create"):
             assert absent not in executor_code, absent
 
-        # THE RESIDUAL, STATED AS A FACT RATHER THAN AN ABSENCE. One public
-        # `submit_order` call can still perform a SECOND broker mutation --
-        # the bounded or market retry -- and that send does not go through
-        # the boundary in this slice.
+        # THE RESIDUAL, STATED AS A FACT RATHER THAN AN ABSENCE, and it has
+        # MOVED (F17-7). This assertion used to say that both retry SENDS
+        # bypassed the boundary. They no longer do: all three submissions --
+        # initial entry, bounded BUY retry, market SELL retry -- go through
+        # the one shared `_protected_submit`.
+        #
+        # WHAT IS LEFT IS THE RECONCILIATION CANCEL. `_reconcile_for_retry`
+        # cancels the timed-out order before a retry is considered, and that
+        # cancel is still a direct, unjournaled, unleased broker mutation
+        # with no authority check. So one public `submit_order` can still
+        # perform an unprotected broker mutation, and F17 is still OPEN --
+        # for a different and smaller reason than before.
         import ast as _ast
         klass = next(n for n in _ast.walk(_ast.parse(executor))
                      if isinstance(n, _ast.ClassDef)
                      and n.name == "OrderExecutor")
-        unprotected = sorted(
+        protected_now = sorted(
             f.name for f in klass.body
             if isinstance(f, _ast.FunctionDef)
             and f.name in ("_submit_bounded_retry", "_submit_market_retry")
-            and "_mutate_once" in _ast.dump(f))
-        assert unprotected == ["_submit_bounded_retry",
-                               "_submit_market_retry"], unprotected
+            and "_protected_submit" in _ast.dump(f)
+            and "_mutate_once" not in _ast.dump(f))
+        assert protected_now == ["_submit_bounded_retry",
+                                 "_submit_market_retry"], protected_now
+
+        # The cancel reaches the venue through `AlpacaClient`, which owns the
+        # `_mutate_once` call, so the executor-side evidence is the call to
+        # `cancel_order_by_id` -- unjournaled, unleased, no authority check.
+        reconcile = next(f for f in klass.body
+                         if isinstance(f, _ast.FunctionDef)
+                         and f.name == "_reconcile_for_retry")
+        reconcile_dump = _ast.dump(reconcile)
+        assert "cancel_order_by_id" in reconcile_dump, (
+            "the reconciliation cancel is the residual this test exists to "
+            "state; if it moved or became protected, say so deliberately")
+        for protection in ("_protected_submit", "submission_boundary",
+                           "mutation_lease_manager"):
+            assert protection not in reconcile_dump, (
+                "the reconciliation cancel gained %s; F17's remaining "
+                "residual changed and this test must be updated deliberately"
+                % protection)
 
         # The decision layer holds an identity too, and is held to the same
         # line: it may NAME a trade, never send or record that name.

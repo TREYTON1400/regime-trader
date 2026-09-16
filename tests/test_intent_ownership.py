@@ -63,7 +63,8 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
-from tests.conftest import entry_intent, protected_capabilities, retry_intent
+from tests.conftest import (canonical_trade_id, entry_intent,
+                            protected_capabilities, retry_intent)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +150,11 @@ class _Trading:
         pass
 
 
+class _Position:
+    def __init__(self, qty):
+        self.qty = qty
+
+
 class _Client:
     #: F17-6. The protected initial submit refuses unless the client
     #: resolved to PAPER. These suites are offline and paper by
@@ -169,8 +175,16 @@ class _Client:
     def _rate_limit(self):
         pass
 
+    #: F17-7. A protected market SELL retry revalidates the position AFTER
+    #: it is admitted to the mutation lease and refuses if none is readable,
+    #: so a double that always answered None would turn every SELL-retry
+    #: positive control in this suite into a silent no-send. Production
+    #: always has one here: `submit_order` only dispatches a SELL retry after
+    #: its own pre-lease clamp established a long position.
+    position = _Position("10")
+
     def get_position(self, symbol):
-        return None
+        return self.position
 
 
 def _exec(status="filled", cfg=EXEC_CFG, dry_run=False):
@@ -711,14 +725,19 @@ class TestRetryIdentity:
     def test_24b_retry_ordinal_1_is_accepted_on_both_paths(self):
         """Positive control: the derived shape production uses still works."""
         from alpaca.trading.enums import OrderSide as AlpacaSide
+        # CANONICAL PARENT IDS SINCE F17-7. Both retries are protected now,
+        # so each derives a client_order_id through `encode_client_order_id`,
+        # which refuses non-canonical trade ids. Production ids always are
+        # canonical; only this fixture's "t1" shorthand was not.
+        parent = canonical_trade_id("t1")
         ex, trading = self._timed_out()
         ex._submit_bounded_retry(
-            _signal(), _record(), 10.0, "t1",
-            intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
+            _signal(), _record(), 10.0, parent,
+            intent=retry_intent(parent, IntentKind.BOUNDED_BUY_RETRY))
         ex2, trading2 = self._timed_out()
         ex2._submit_market_retry(
-            _signal(side="sell"), _record(), 10.0, AlpacaSide.SELL, "t1",
-            intent=retry_intent("t1", IntentKind.MARKET_RETRY))
+            _signal(side="sell"), _record(), 10.0, AlpacaSide.SELL, parent,
+            intent=retry_intent(parent, IntentKind.MARKET_RETRY))
         assert len(trading.submitted) == 1
         assert len(trading2.submitted) == 1
 
@@ -1105,8 +1124,14 @@ class TestRetrySafetyCheckpointPreserved:
             "_with_retry topology moved: %d sites, %d mutations" % (wr, wrm))
 
     def test_38_mutation_topology_is_unchanged(self):
+        # NINE SINCE F17-7, DOWN FROM ELEVEN. The bounded BUY retry and the
+        # market SELL retry each gave up their own `_mutate_once` call when
+        # they moved behind the shared `_protected_submit`, which holds one
+        # relay for all three protected sends. The `0 reads` half is the
+        # invariant that must never move: no `_mutate_once` site may be a
+        # read.
         _, _, mo, mor = _topology()
-        assert (mo, mor) == (11, 0), (
+        assert (mo, mor) == (9, 0), (
             "_mutate_once topology moved: %d sites, %d reads" % (mo, mor))
 
     def test_39_sdk_retry_codes_remain_empty(self):

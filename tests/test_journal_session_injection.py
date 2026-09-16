@@ -566,7 +566,11 @@ class TestRetrySafetyPreserved:
 
     def test_28_mutation_topology_is_unchanged(self):
         _, _, mo, mor = _topology()
-        assert (mo, mor) == (11, 0)
+        # Nine since F17-7: the bounded BUY and market SELL retry sends gave
+        # up their own `_mutate_once` calls when they moved behind the one
+        # shared protected core. `mor == 0` -- no mutate_once site is a read
+        # -- is the invariant and has not moved.
+        assert (mo, mor) == (9, 0)
 
     def test_29_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

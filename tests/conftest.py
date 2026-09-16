@@ -90,6 +90,32 @@ def entry_intent(trade_id=None):
     )
 
 
+def canonical_trade_id(seed):
+    """
+    A CANONICAL uuid derived deterministically from a synthetic label.
+
+    WHY THIS EXISTS (audit F17-7). Several suites hand the retry helpers
+    synthetic parent ids such as "t1", which reads well and was harmless
+    while the retry send was unprotected. It is no longer harmless: a
+    protected retry goes through `SubmissionBoundary`, which derives the
+    `client_order_id` via `encode_client_order_id`, which requires canonical
+    UUID text and refuses anything else rather than sanitising it. That
+    refusal is CORRECT -- production trade ids come from
+    `OrderExecutor.generate_trade_id` and are always canonical -- so the
+    fixtures move to canonical ids rather than the boundary relaxing.
+
+    Deterministic, so a test that names "t1" twice gets the same trade, and
+    idempotent, so a caller that already holds a canonical id keeps it.
+    """
+    import uuid
+
+    try:
+        return str(uuid.UUID(str(seed)))
+    except (ValueError, AttributeError, TypeError):
+        return str(uuid.uuid5(uuid.NAMESPACE_URL,
+                              "regime-trader/test-trade/%s" % seed))
+
+
 def retry_intent(trade_id, kind):
     """
     A retry identity DERIVED from *trade_id*, as `submit_order` derives it.

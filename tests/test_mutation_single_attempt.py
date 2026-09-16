@@ -304,12 +304,20 @@ class TestSiteCensus:
         from source; update deliberately if a call site is legitimately added.
         """
         c = _census()
-        assert len(c["_mutate_once"]) == 11, c["_mutate_once"]
+        # NINE SINCE F17-7, DOWN FROM ELEVEN. The bounded BUY retry and the
+        # market SELL retry each dropped their own `_mutate_once` call and
+        # now reach the broker through the single relay inside
+        # `_protected_submit`. Two direct senders became zero and no new one
+        # appeared, so the count falls by exactly two -- a THIRD send path
+        # regaining its own call would show up here as 10.
+        assert len(c["_mutate_once"]) == 9, c["_mutate_once"]
         assert len(c["_with_retry"]) == 20, c["_with_retry"]
 
     def test_20_submit_order_sites_all_use_the_mutation_path(self):
         submits = [r for r in _census()["_mutate_once"] if r[2] == "submit_order"]
-        assert len(submits) == 8, submits
+        # Six since F17-7: the two retry sends moved behind the shared
+        # protected core, which holds one relay for all three protected sends.
+        assert len(submits) == 6, submits
 
 
 # ---------------------------------------------------------------------------

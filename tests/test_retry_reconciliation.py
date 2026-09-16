@@ -625,7 +625,16 @@ class TestSellOvershoot:
         result, t, client = run(t, side="sell", position=FakePosition("5"))
         assert len(retries(t)) == 1
         assert float(retries(t)[0].qty) == 5.0
-        assert client.position_calls == 1
+        # TWO READS SINCE F17-7, AND THE SECOND ONE IS THE SAFETY PROPERTY.
+        # The first clamp runs before the retry queues for the mutation lease;
+        # the second runs AFTER admission, inside the lease, immediately
+        # before the request is built and PREPARED is written. A single read
+        # would mean the quantity that gets journaled and sent was decided
+        # against a position that another thread may have changed while this
+        # retry waited. The clamped value is unchanged -- still 5 -- because
+        # the position did not move in this test; what is pinned here is that
+        # the revalidation actually happens.
+        assert client.position_calls == 2
 
     def test_14b_sell_retry_uses_remaining_when_position_is_larger(self):
         t = FakeTrading(reads=[("partially_filled", "10", "4"),
