@@ -958,6 +958,255 @@ class TestShutdownConditionalSafety:
 
 
 # ===========================================================================
+# RI1-RI4  The initial-outcome firewall
+# ===========================================================================
+
+class TestInitialOutcomeFirewall:
+    """
+    An initial outcome that is not ACKNOWLEDGED must never reach the fill
+    poll, the retry reconciliation, or either retry send.
+
+    WHY THIS IS THE MOST IMPORTANT ADJACENCY IN `submit_order`. Everything
+    downstream of the initial send is built on the premise that a broker
+    order exists and is knowable: `_poll_for_fill` reads it, then
+    `_reconcile_for_retry` CANCELS it and, if it is confirmed dead, authorises
+    a SECOND broker mutation. None of that is protected by F17 yet. So a
+    REJECTED, AMBIGUOUS or unrecorded outcome that leaked past the guard would
+    hand an unprotected retry path an order it cannot reason about -- with
+    mutation authority already revoked in the ambiguous case.
+
+    BEHAVIOURAL, NOT TEXTUAL. A sensitivity campaign previously mutated this
+    guard two ways (`is REJECTED` instead of `is not ACKNOWLEDGED`, and
+    `if False`) and BOTH ESCAPED, because the only tests that observed the
+    outcome branch called the private helper and stopped there. These tests
+    therefore drive the PUBLIC `submit_order` and replace all four downstream
+    methods with detonators: the property is "nothing rang", not "the source
+    reads a certain way".
+    """
+
+    FORBIDDEN = ("_poll_for_fill", "_reconcile_for_retry",
+                 "_submit_bounded_retry", "_submit_market_retry")
+
+    def _signal(self, symbol="SPY", side="buy"):
+        from types import SimpleNamespace
+        import pandas as pd
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        return SimpleNamespace(
+            symbol=symbol, side=side, entry_price=100.0, stop_loss=95.0,
+            regime_name="NEUTRAL", confidence=0.8,
+            market_data_asof=pd.Timestamp(now), regime_asof=pd.Timestamp(now))
+
+    def _armed_executor(self, rt, client, monkeypatch):
+        """
+        A real executor driven through the public path, with every
+        post-initial-send step replaced by a detonator.
+
+        ONLY NORMALISATION IS STUBBED, and only the parts that would
+        otherwise need a quote feed and a venue rules resolver. The protected
+        send, the boundary, the journal, the lease and the authority are all
+        real, so the outcome branch under test is reached the way production
+        reaches it.
+        """
+        rung = []
+        ex = _executor(rt, client=client)
+        monkeypatch.setattr(ex, "_refuse_if_stale_for_new_exposure",
+                            lambda *a, **k: None)
+        monkeypatch.setattr(ex, "_resolve_shares", lambda s, d: 10.0)
+        monkeypatch.setattr(ex, "_initial_buy_limit_from_evidence",
+                            lambda *a, **k: (100.5, None))
+        monkeypatch.setattr(ex, "_crypto_quantity_refusal",
+                            lambda *a, **k: None)
+
+        def _detonator(name):
+            def _boom(*args, **kwargs):
+                rung.append(name)
+                raise AssertionError("detonator reached: %s" % name)
+            return _boom
+
+        for name in self.FORBIDDEN:
+            monkeypatch.setattr(ex, name, _detonator(name))
+        return ex, rung
+
+    def _submit(self, ex):
+        from unittest.mock import MagicMock
+        decision = MagicMock()
+        decision.approved = True
+        return ex.submit_order(self._signal(), decision, intent=_intent())
+
+    # -- RI1 ---------------------------------------------------------------
+
+    def test_ri1_rejected_initial_outcome_never_reaches_poll_or_retry(
+            self, runtime, monkeypatch):
+        rt, path = runtime
+        client = _Client(_Trading(
+            lambda req: (_ for _ in ()).throw(_Status(422))))
+        ex, rung = self._armed_executor(rt, client, monkeypatch)
+
+        result = self._submit(ex)
+
+        assert rung == [], rung
+        assert client.mutate_calls == 1, "exactly one broker attempt"
+        assert _states(path) == ["prepared", "rejected"]
+        assert rt.mutation_lease_manager.authority.state is (
+            MutationAuthorityState.ALLOWED), (
+            "a recorded definitive rejection means the venue applied nothing")
+        # The public contract is unchanged: callers still receive a FillResult.
+        assert result.success is False
+        assert result.trade_id == TRADE_ID
+
+    # -- RI2 ---------------------------------------------------------------
+
+    @pytest.mark.parametrize("failure,label", [
+        (_Boom("read timeout"), "transport failure with no status"),
+        (_Status(429), "rate limited, which is never retry permission"),
+    ])
+    def test_ri2_ambiguous_initial_outcome_never_reaches_poll_or_retry(
+            self, runtime, monkeypatch, failure, label):
+        rt, path = runtime
+        ordered = []
+        _watch_order(rt.mutation_lease_manager, ordered)
+        client = _Client(_Trading(
+            lambda req: (_ for _ in ()).throw(failure)))
+        ex, rung = self._armed_executor(rt, client, monkeypatch)
+
+        result = self._submit(ex)
+
+        assert rung == [], "%s: %s" % (label, rung)
+        assert client.mutate_calls == 1
+        assert _states(path) == ["prepared", "ambiguous"]
+        assert rt.mutation_lease_manager.authority.state is (
+            MutationAuthorityState.REVOKED)
+        assert ordered == ["revoke", "release"], (
+            "authority must be revoked before the lease is released")
+        assert result.success is False
+
+    def test_ri2b_ambiguous_by_identity_mismatch_also_stops(
+            self, runtime, monkeypatch):
+        """
+        The ambiguous cases reached through a SUCCESSFUL broker call are the
+        dangerous ones here: `outcome.broker_order` is populated, so a guard
+        that only refused on a missing order would let this one through into
+        polling and the unprotected retry.
+        """
+        rt, path = runtime
+        client = _Client(_Trading(
+            lambda req: _Order(client_order_id="rt1-" + "0" * 32 + "-en-1")))
+        ex, rung = self._armed_executor(rt, client, monkeypatch)
+
+        result = self._submit(ex)
+
+        assert rung == [], rung
+        assert client.mutate_calls == 1
+        assert _states(path) == ["prepared", "ambiguous"]
+        assert rt.mutation_lease_manager.authority.state is (
+            MutationAuthorityState.REVOKED)
+        assert result.success is False
+
+    # -- RI3 ---------------------------------------------------------------
+
+    def test_ri3_unknown_initial_outcome_never_reaches_poll_or_retry(
+            self, runtime, monkeypatch):
+        """
+        A state the integration does not recognise.
+
+        THE DOUBLE SITS AT THE OUTPUT LAYER ONLY, and deliberately not in
+        production: the real boundary runs, writes a real PREPARED record and
+        makes the real single broker attempt, and only the returned
+        `SubmissionOutcome` carries an unforeseen state. Production typing is
+        not weakened to make this reachable.
+        """
+        from collections import namedtuple
+        _Outcome = namedtuple(
+            "_Outcome", "state client_order_id broker_order broker_order_id "
+                        "exception observation")
+        rt, path = runtime
+        ordered = []
+        _watch_order(rt.mutation_lease_manager, ordered)
+        client = _Client()
+        ex, rung = self._armed_executor(rt, client, monkeypatch)
+
+        boundary = rt.submission_boundary
+        real_submit = boundary.submit
+
+        def _unforeseen(*args, **kwargs):
+            real = real_submit(*args, **kwargs)
+            return _Outcome(state=JournalState.UNRESOLVED,
+                            client_order_id=real.client_order_id,
+                            broker_order=real.broker_order,
+                            broker_order_id=real.broker_order_id,
+                            exception=None, observation=None)
+
+        monkeypatch.setattr(boundary, "submit", _unforeseen)
+
+        with pytest.raises(ProtectedSubmissionError, match="does not recognise"):
+            self._submit(ex)
+
+        assert rung == [], rung
+        assert client.mutate_calls == 1
+        assert rt.mutation_lease_manager.authority.state is (
+            MutationAuthorityState.REVOKED), "unknown state fails closed"
+        assert ordered == ["revoke", "release"]
+
+    # -- RI4 ---------------------------------------------------------------
+
+    def test_ri4_post_send_durability_failure_never_reaches_poll_or_retry(
+            self, runtime, monkeypatch):
+        """
+        The broker accepted the order and the journal could not record it.
+
+        This is the case that most resembles a success from inside
+        `submit_order`: the venue said yes. Falling through would poll an
+        order whose acknowledgement was never made durable and then hand it
+        to the unprotected retry path with authority already revoked.
+        """
+        rt, path = runtime
+        ordered = []
+        _watch_order(rt.mutation_lease_manager, ordered)
+        client = _Client()
+        ex, rung = self._armed_executor(rt, client, monkeypatch)
+        monkeypatch.setattr(
+            rt.session.writer, "append_transition",
+            lambda record: (_ for _ in ()).throw(RuntimeError("fsync failed")))
+
+        with pytest.raises(RuntimeError, match="fsync failed"):
+            self._submit(ex)
+
+        assert rung == [], rung
+        assert client.mutate_calls == 1, "exactly one broker attempt"
+        assert _states(path) == ["prepared"], (
+            "the journal stops at PREPARED and replay will ask for "
+            "reconciliation")
+        assert rt.mutation_lease_manager.authority.state is (
+            MutationAuthorityState.REVOKED)
+        assert ordered == ["revoke", "release"]
+
+    # -- the detonators themselves -----------------------------------------
+
+    def test_ri5_the_detonators_are_load_bearing(self, runtime, monkeypatch):
+        """
+        A POSITIVE CONTROL for RI1-RI4. If the detonators were installed on
+        the wrong names, or on a copy of the executor, every test above would
+        pass no matter what production did. A clean ACKNOWLEDGED submit takes
+        the path the others must not, so at least one detonator MUST ring.
+        """
+        rt, path = runtime
+        client = _Client()
+        ex, rung = self._armed_executor(rt, client, monkeypatch)
+
+        with pytest.raises(AssertionError, match="detonator reached"):
+            self._submit(ex)
+
+        assert rung == ["_poll_for_fill"], rung
+        assert _states(path) == ["prepared", "acknowledged"]
+
+    def test_ri5b_every_forbidden_name_exists_on_the_executor(self):
+        """A detonator on a misspelled name would silently never ring."""
+        for name in self.FORBIDDEN:
+            assert callable(getattr(OrderExecutor, name, None)), name
+
+
+# ===========================================================================
 # The tripwire authority for this slice
 # ===========================================================================
 
