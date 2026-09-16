@@ -561,8 +561,11 @@ def _topology():
 class TestRetrySafetyPreserved:
 
     def test_27_read_retry_topology_is_unchanged(self):
+        # 21 since the exact order-read primitive: exactly one new bounded
+        # READ site, `lookup_order_by_broker_order_id`. The `0 mutations`
+        # half is the invariant and has not moved.
         wr, wrm, _, _ = _topology()
-        assert (wr, wrm) == (20, 0)
+        assert (wr, wrm) == (21, 0)
 
     def test_28_mutation_topology_is_unchanged(self):
         _, _, mo, mor = _topology()

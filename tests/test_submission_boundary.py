@@ -1381,7 +1381,9 @@ class TestExistingBehaviourFrozen:
         #  mutate_once reads). The third figure fell from 11 to 9 in F17-7
         # when both retry sends moved behind the one shared protected core;
         # the two ZEROES are the invariants and must never move.
-        assert _topology() == (20, 0, 9, 0)
+        # 21 since the exact order-read primitive: one new bounded READ
+        # site (`lookup_order_by_broker_order_id`). No mutation site moved.
+        assert _topology() == (21, 0, 9, 0)
 
     def test_69_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

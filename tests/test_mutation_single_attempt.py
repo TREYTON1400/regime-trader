@@ -311,7 +311,12 @@ class TestSiteCensus:
         # appeared, so the count falls by exactly two -- a THIRD send path
         # regaining its own call would show up here as 10.
         assert len(c["_mutate_once"]) == 9, c["_mutate_once"]
-        assert len(c["_with_retry"]) == 20, c["_with_retry"]
+        # TWENTY-ONE SINCE THE EXACT ORDER-READ PRIMITIVE. Exactly one site
+        # was added -- `lookup_order_by_broker_order_id`, a bounded READ that
+        # carries no mutation. `test_16` is what proves it is a read: if it
+        # had reached a mutator this count would have risen the same way
+        # while that test failed, which is why the two live together.
+        assert len(c["_with_retry"]) == 21, c["_with_retry"]
 
     def test_20_submit_order_sites_all_use_the_mutation_path(self):
         submits = [r for r in _census()["_mutate_once"] if r[2] == "submit_order"]

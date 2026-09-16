@@ -8,6 +8,7 @@ and exposes a clean interface for the rest of the system.
 import os
 import sys
 import time
+import uuid
 import logging
 import collections
 from enum import Enum
@@ -146,6 +147,71 @@ class OrderLookupResult:
     #: `Observation.exception_type`, which exists so a raw broker body can
     #: never be parked in evidence.
     exception_type: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BrokerOrderLookupResult:
+    """
+    One exact BROKER-ORDER-ID lookup observation. Evidence, never permission.
+
+    THE SIBLING OF `OrderLookupResult`, AND DELIBERATELY A SEPARATE TYPE.
+    Both report what one exact read established, and both reuse
+    `OrderLookupOutcome` so the two can never drift into two vocabularies
+    for the same four facts. What differs is the KEY, and the key is the
+    whole reason a second type exists: that one is keyed on a
+    `client_order_id` this process generated and sent, this one on a
+    `broker_order_id` the VENUE generated. Sharing one field name for two
+    identities with different provenance is how a reconciler ends up
+    looking up the wrong handle.
+
+    WHY THE KEY CHANGES THE QUESTION. After an AMBIGUOUS submission the
+    broker order id is unknown by definition, so only the client-id lookup
+    can help. The reverse holds for a cancellation: `DELETE /orders/{id}`
+    carries no client-supplied identifier at all, so nothing this process
+    generated is available to ask about afterwards, and the broker order id
+    is the only handle that exists. Neither lookup can answer the other's
+    question.
+
+    FROZEN, BECAUSE THIS IS EVIDENCE. A consumer that could reassign
+    `outcome` after classification would be able to launder "could not
+    determine" into "absent" without the read ever changing. The invariant
+    tying `order` to `outcome` is checked in `__post_init__` for the same
+    reason: there must be no constructible instance claiming PRESENT with
+    no order, or ABSENT with one.
+
+    NOTHING HERE MEANS SAFE. No outcome value authorises a retry, a cancel
+    or any other mutation; see `lookup_order_by_broker_order_id`.
+    """
+
+    outcome: OrderLookupOutcome
+    #: The CANONICAL uuid text the lookup was issued for -- never the
+    #: caller's original spelling. See `_require_broker_order_id`.
+    broker_order_id: str
+    #: The shaped order, present for FOUND and None for every other outcome.
+    order: Optional[dict] = None
+    http_status: Optional[int] = None
+    broker_code: Optional[int] = None
+    #: Exception CLASS NAME only, never its message -- matching
+    #: `Observation.exception_type`, so a raw broker body can never be
+    #: parked in evidence.
+    exception_type: Optional[str] = None
+    #: Why a structurally successful read was still not usable -- today only
+    #: an identity mismatch or an unreadable returned id. A short fixed
+    #: token, never broker text.
+    detail: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.outcome is OrderLookupOutcome.FOUND:
+            if self.order is None:
+                raise ValueError(
+                    "FOUND requires an order; a FOUND result with no order "
+                    "would let a caller infer existence from nothing."
+                )
+        elif self.order is not None:
+            raise ValueError(
+                f"outcome {self.outcome.value!r} must carry no order, got "
+                f"one. Only FOUND establishes that an order was returned."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1712,6 +1778,233 @@ class AlpacaClient:
             http_status=None,
             broker_code=None,
             exception_type=None,
+        )
+
+    @staticmethod
+    def _require_broker_order_id(order_id: object) -> str:
+        """
+        Canonical uuid text for *order_id*, or `ValueError` before any call.
+
+        WHY UUID AT ALL, RATHER THAN "any non-empty string". alpaca-py's
+        `validate_uuid_id_param` upcasts a `str` to `UUID` and raises
+        otherwise, so an Alpaca order id IS a uuid and a non-uuid could
+        never have addressed an order. Refusing here rather than at the SDK
+        keeps the refusal local, deterministic and network-free.
+
+        EXACTLY TWO ACCEPTED TYPES. A `uuid.UUID`, or a `str` whose type is
+        EXACTLY `str`. A subclass is refused deliberately: this value is the
+        intended durable identity of a future cancellation record, and a
+        subclass may override `__eq__`, `__hash__` or `__str__`, so the
+        thing compared during reconciliation need not be the thing recorded.
+        The same reasoning rejects `bytes` and any object with a `__str__` --
+        calling `str()` on an arbitrary object is how a `MagicMock` becomes
+        an order id.
+
+        `bool` IS REJECTED BEFORE `int`, because `bool` is an `int` subclass
+        and `True` would otherwise reach the uuid parser as an integer.
+
+        CANONICAL, NOT VERBATIM -- and this is the one place this primitive
+        deliberately diverges from `lookup_order_by_client_order_id`. That
+        identifier is an opaque encoded token whose every character is
+        meaningful, so it passes through untouched. A uuid has ONE canonical
+        spelling and several legal renderings: upper case, mixed case,
+        braces, a `urn:uuid:` prefix. Returning the caller's spelling would
+        let two textual forms of one order become two logical identities the
+        moment this value is journaled, so the canonical form is what is
+        sent AND what is reported.
+
+        Args:
+            order_id: the broker order id, as `uuid.UUID` or canonical-ish
+                uuid `str`.
+
+        Returns:
+            str: the canonical lower-case uuid text.
+
+        Raises:
+            ValueError: the identifier is not one of the two accepted
+                forms, or is not a uuid. Raised before any broker contact.
+        """
+        if isinstance(order_id, uuid.UUID):
+            return str(order_id)
+        if isinstance(order_id, bool) or not type(order_id) is str:
+            raise ValueError(
+                f"broker_order_id must be a uuid.UUID or an exact str, got "
+                f"{type(order_id).__name__}. Coercing an arbitrary object "
+                f"would let anything with a __str__ address an order."
+            )
+        try:
+            parsed = uuid.UUID(order_id)
+        except Exception:
+            raise ValueError(
+                f"broker_order_id {order_id!r} is not a valid uuid. A "
+                f"truncated or malformed id would address a different "
+                f"order, or none."
+            ) from None
+        return str(parsed)
+
+    def lookup_order_by_broker_order_id(
+        self, order_id: object,
+    ) -> BrokerOrderLookupResult:
+        """
+        Look one order up by its EXACT BROKER ORDER ID (audit F17).
+
+        READ-ONLY, AND STRUCTURALLY SO. One HTTP GET against
+        `/orders/{order_id}` through `_with_retry`. Nothing here submits,
+        replaces, cancels or liquidates anything; `_mutate_once` is not
+        reachable from this method, no journal record is written, no lease
+        is taken and mutation authority is neither read nor changed.
+
+        WHY THIS EXISTS, AND WHAT IT IS FOR. The reconciliation-cancel
+        design found that the only question a cancellation can be resolved
+        by is "what is the current status of broker order Y?" -- a cancel
+        request carries no client-supplied identifier, so after an ambiguous
+        `DELETE` there is nothing this process generated left to ask about.
+        `lookup_order_by_client_order_id` answers the opposite question and
+        cannot help. The existing in-executor reader, `_read_order`,
+        collapses a 404, a 5xx and a timeout into a single `None`, which is
+        safe for its own caller and useless as reconciliation evidence:
+        "the order is gone" and "I could not tell" must not be one value.
+
+        THIS PRIMITIVE IS UNWIRED. Nothing in production calls it in this
+        slice, deliberately -- `_reconcile_for_retry` is untouched and the
+        cancellation path remains unprotected. Landing the evidence source
+        before anything depends on it is the same sequencing the submission
+        boundary used.
+
+        ABSENCE IS NARROW, AND THE NARROWNESS IS THE POINT. Only HTTP 404
+        carrying `ORDER_NOT_FOUND_BROKER_CODE` returns ABSENT. A bare 404, a
+        404 with another code, a 404 whose body will not parse: all
+        INCONCLUSIVE. The evidentiary status of that rule is worth stating
+        exactly, because it differs between the two lookups. The constant
+        and the conjunction are the repository's REVIEWED absence contract
+        for an order at the venue, established by the F17 paper probe
+        against the by-client-order-id endpoint, and the same code is
+        observed for a missing POSITION as well (the probe recorded in
+        `docs/ARCHITECTURE.md`), so it is Alpaca's generic resource-absence
+        code rather than one endpoint's. It has NOT been probed against `/orders/{id}` in this
+        repository. Reusing it is nonetheless the conservative choice and
+        not an invention: if that endpoint were ever to answer with a
+        different code, this method degrades to INCONCLUSIVE, which is the
+        safe direction. It cannot manufacture a false ABSENT. The opposite
+        error -- reporting INCONCLUSIVE where the venue did say "absent" --
+        costs a reconciliation that must be retried, never a wrong mutation.
+        A probe should confirm the code before any consumer ACTS on ABSENT.
+
+        AN ANSWER ABOUT A DIFFERENT ORDER IS NOT AN ANSWER. If the venue
+        returns an order whose id is not the one asked for, or one whose id
+        cannot be read at all, the result is INCONCLUSIVE with a fixed
+        `detail` token. This is deliberately softer than the sibling
+        lookup's `OrderLookupIdentityError`: that one is reconciling an
+        identity this process minted and a mismatch there can only be a
+        broken contract, whereas here the id is the venue's own and the
+        conservative reading is simply that nothing was established. No
+        caller can mistake INCONCLUSIVE for data.
+
+        RETRY IS THE ORDINARY READ POLICY, INHERITED UNCHANGED. `_with_retry`
+        applies: 404 -- and every other status in `PERMANENT_HTTP_STATUSES`
+        -- fails fast after exactly ONE call and zero sleep, so definitive
+        absence is never re-read in the hope of a different answer; 429
+        keeps its bounded rate-limit handling; 5xx, resets and timeouts
+        retry with exponential back-off to `reconnect_max_attempts`. That is
+        safe here in a way it is not for a mutation: repeating a GET cannot
+        create exposure. The SDK's own retry loop is separately constrained
+        to `SDK_RETRY_CODES` (empty), so there is exactly ONE retry layer.
+
+        NOT PERMISSION. No outcome authorises a retry, a cancel or any
+        mutation. FOUND does not mean the order is live, ABSENT does not
+        mean it was cancelled or that resubmission is safe, and
+        PERMANENT_FAILURE says nothing about whether the order exists.
+        Deciding what an observation MEANS belongs to the cancellation
+        reconciliation that does not exist yet.
+
+        Args:
+            order_id: the broker order id, as `uuid.UUID` or exact uuid
+                `str`. Canonicalised before use.
+
+        Returns:
+            BrokerOrderLookupResult: the observation, carrying the canonical
+            id it was issued for.
+
+        Raises:
+            ValueError: *order_id* is not an acceptable uuid. A programming
+                error, refused before any request is made.
+        """
+        canonical = self._require_broker_order_id(order_id)
+
+        self._rate_limit()
+        try:
+            order = self._with_retry(
+                self._trading.get_order_by_id, canonical)
+        except Exception as exc:
+            status = self._http_status(exc)
+            code = self._broker_error_code(exc)
+            if status == 404:
+                # THE ONE ABSENCE SITE. Both facts are required, and the
+                # code is read through the defensive helper, so a malformed
+                # body degrades to INCONCLUSIVE rather than to absence.
+                outcome = (
+                    OrderLookupOutcome.ABSENT
+                    if code == ORDER_NOT_FOUND_BROKER_CODE
+                    else OrderLookupOutcome.INCONCLUSIVE
+                )
+            elif status in PERMANENT_HTTP_STATUSES:
+                # 400/401/403/422 -- the lookup cannot succeed as issued and
+                # says nothing about whether the order exists.
+                outcome = OrderLookupOutcome.PERMANENT_FAILURE
+            else:
+                # 5xx, 429 after its bounded handling, and every status-less
+                # transport failure: reset, timeout, DNS, TLS.
+                outcome = OrderLookupOutcome.INCONCLUSIVE
+            return BrokerOrderLookupResult(
+                outcome=outcome,
+                broker_order_id=canonical,
+                order=None,
+                http_status=status,
+                broker_code=code,
+                exception_type=type(exc).__name__,
+            )
+
+        # THE RETURNED ID IS READ DEFENSIVELY AND BEFORE SHAPING. An order
+        # whose `id` is missing or unparseable cannot be matched, and
+        # `_order_to_dict` would raise on it -- so the check happens on the
+        # raw object, not on the dict.
+        returned = getattr(order, "id", None)
+        # DELIBERATELY `isinstance`, NOT the exact-type rule used for the
+        # CALLER's id. That rule exists because a caller-supplied identity is
+        # ADOPTED -- it is what gets sent and, later, journaled. This one is
+        # only ever COMPARED and then discarded, and alpaca-py types
+        # `Order.id` as a `UUID`, so refusing a subclass here would reject
+        # the venue's own rendering for no safety gain.
+        if isinstance(returned, uuid.UUID):
+            returned_canonical = str(returned)
+        elif isinstance(returned, str):
+            try:
+                returned_canonical = str(uuid.UUID(returned))
+            except Exception:
+                returned_canonical = None
+        else:
+            returned_canonical = None
+
+        if returned_canonical is None:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=canonical,
+                order=None,
+                detail="returned order carried no readable id",
+            )
+
+        if returned_canonical != canonical:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=canonical,
+                order=None,
+                detail="returned order id did not match the id requested",
+            )
+
+        return BrokerOrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            broker_order_id=canonical,
+            order=self._order_to_dict(order),
         )
 
     def cancel_all_orders(self) -> int:
