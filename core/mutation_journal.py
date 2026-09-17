@@ -1015,6 +1015,69 @@ class MutationJournalWriter:
         """
         self._append_payload(serialize_transition(record), record.seq)
 
+    # -- atomic appends: this journal assigns the sequence ---------------
+    #
+    # THE PRODUCTION APPEND PATH, AND THE REASON IT EXISTS. The four methods
+    # above take a record whose `seq` the caller asserts is already current.
+    # That contract is exact and is still the right one for a caller holding
+    # a specific sequence -- but it forces business code to READ `next_seq`,
+    # build a record, and append later, with the journal free to move in
+    # between. Two threads that read the same value both build valid records
+    # and one of them is then refused, losing a legitimate operation to
+    # nothing but timing. Both order-submitting threads in this application
+    # reach one shared writer, so that is reachable, not theoretical.
+    #
+    # These methods close it by moving the allocation inside the lock that
+    # already orders every append: the sequence is taken, the record is
+    # finalised, serialised, written and made durable without the lock ever
+    # being released, so no other caller can take the number in between.
+    #
+    # THE INCOMING `seq` IS REPLACED, NEVER CONSULTED. There is deliberately
+    # no `if record.seq == SEQ_UNASSIGNED` branch: a method whose contract is
+    # "the journal assigns the sequence" must behave identically whatever the
+    # caller passed, or callers would start encoding meaning into a value
+    # this layer promises to ignore.
+    #
+    # ONE SEQUENCE FOR EVERY FAMILY. All four share `self._next_seq`; there
+    # is no submit counter and no cancel counter, because a journal has one
+    # durable order and two of them could not be reconciled.
+
+    def append_prepared_at_next_seq(self, record: PreparedRecord
+                                    ) -> PreparedRecord:
+        """
+        Append one PREPARED record at this journal's next sequence.
+
+        Returns the DURABLE record -- the one actually written, carrying the
+        sequence this journal assigned. Callers should use the returned value
+        from here on; the record they passed in is unchanged, because
+        `_replace` builds a new one rather than mutating.
+
+        Raises:
+            JournalRecordError: the record is malformed.
+            MutationJournalError: the writer is not ready.
+            JournalDurabilityError: the write or the barrier failed; the
+                writer is POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            self._append_payload_locked(serialize_prepared(record), record.seq)
+            return record
+
+    def append_transition_at_next_seq(self, record: TransitionRecord
+                                      ) -> TransitionRecord:
+        """
+        Append one submission transition at this journal's next sequence.
+
+        Returns the durable record. See `append_prepared_at_next_seq`.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            self._append_payload_locked(serialize_transition(record),
+                                        record.seq)
+            return record
+
     # -- cancellation records -------------------------------------------
     #
     # SEPARATE METHODS, NOT UNION DISPATCH ON `append_prepared`. A
@@ -1071,31 +1134,79 @@ class MutationJournalWriter:
                 what="cancellation PREPARED",
             )
 
-            # NOT IDEMPOTENT, ON PURPOSE. Replay treats a second PREPARED
-            # for one `cancel_id` as an integrity failure, so accepting one
-            # here -- even byte-identical -- would durably create a journal
-            # this build cannot read back. A repeat is a caller bug, and the
-            # honest answer is to refuse it while the journal is still good.
-            if record.cancel_id in self._cancel_states:
-                known = self._cancel_states[record.cancel_id]
-                raise MutationJournalError(
-                    f"cancellation {record.cancel_id!r} is already recorded "
-                    f"in this journal (target "
-                    f"{known.target_broker_order_id!r}, state "
-                    f"{known.state.value}). A second PREPARED for one "
-                    f"cancellation id is what replay refuses to read, so it "
-                    f"is refused here while the journal is still readable."
-                )
-
+            self._require_cancel_prepared_locked(record)
             self._append_payload_locked(payload, record.seq)
+            self._publish_cancel_prepared_locked(record)
 
-            # ONLY NOW. The append raises unless the bytes reached the
-            # device, so reaching this line is the proof that the state this
-            # records actually exists on disk.
-            self._cancel_states[record.cancel_id] = _CancelWriteState(
-                target_broker_order_id=record.target_broker_order_id,
-                state=CancelJournalState.PREPARED,
+    def append_cancel_prepared_at_next_seq(self, record: CancelPreparedRecord
+                                           ) -> CancelPreparedRecord:
+        """
+        Append one cancellation PREPARED at this journal's next sequence.
+
+        Every check the exact-sequence form makes is made here too, in the
+        same order and inside the same critical section -- the only
+        difference is who chooses the sequence. Returns the durable record.
+
+        Serialisation happens under the lock rather than before it, because
+        the payload cannot be built until the sequence is known. That is a
+        deliberate trade: the atomic path gives up "a malformed record fails
+        before contention" to gain "no valid append fails on timing".
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_cancel_prepared(record)
+            self._require_cancel_prepared_locked(record)
+            self._append_payload_locked(payload, record.seq)
+            self._publish_cancel_prepared_locked(record)
+            return record
+
+    def _require_cancel_prepared_locked(
+            self, record: CancelPreparedRecord) -> None:
+        """
+        Every precondition for a cancellation PREPARED. Lock must be held.
+
+        Shared by both append forms so the two can never drift into
+        disagreeing about what a cancellation may claim about this journal.
+        """
+        self._require_journal_context(
+            mode=record.mode,
+            fingerprint=record.account_fingerprint,
+            what="cancellation PREPARED",
+        )
+
+        # NOT IDEMPOTENT, ON PURPOSE. Replay treats a second PREPARED
+        # for one `cancel_id` as an integrity failure, so accepting one
+        # here -- even byte-identical -- would durably create a journal
+        # this build cannot read back. A repeat is a caller bug, and the
+        # honest answer is to refuse it while the journal is still good.
+        if record.cancel_id in self._cancel_states:
+            known = self._cancel_states[record.cancel_id]
+            raise MutationJournalError(
+                f"cancellation {record.cancel_id!r} is already recorded "
+                f"in this journal (target "
+                f"{known.target_broker_order_id!r}, state "
+                f"{known.state.value}). A second PREPARED for one "
+                f"cancellation id is what replay refuses to read, so it "
+                f"is refused here while the journal is still readable."
             )
+
+    def _publish_cancel_prepared_locked(
+            self, record: CancelPreparedRecord) -> None:
+        """
+        Record that this cancellation now exists. Lock must be held.
+
+        CALLED ONLY AFTER THE DURABLE APPEND RETURNED, and only from inside
+        the critical section that performed it. Publishing after the lock is
+        released would leave a window in which a second caller sees no
+        PREPARED for this identity, takes the next sequence and writes a
+        duplicate -- which replay then refuses, leaving a journal no process
+        can resume.
+        """
+        self._cancel_states[record.cancel_id] = _CancelWriteState(
+            target_broker_order_id=record.target_broker_order_id,
+            state=CancelJournalState.PREPARED,
+        )
 
     def append_cancel_transition(self, record: CancelTransitionRecord) -> None:
         """
@@ -1127,53 +1238,84 @@ class MutationJournalWriter:
 
         with self._lock:
             self._require_ready()
-
-            current = self._cancel_states.get(record.cancel_id)
-            if current is None:
-                raise MutationJournalError(
-                    f"cancellation {record.cancel_id!r} has no PREPARED "
-                    f"record in this journal, so there is no attempt for "
-                    f"this outcome to describe. An outcome that precedes "
-                    f"its commitment is exactly what write-before-send "
-                    f"exists to prevent."
-                )
-
-            if record.target_broker_order_id != current.target_broker_order_id:
-                raise MutationJournalError(
-                    f"cancellation {record.cancel_id!r} was prepared against "
-                    f"broker order {current.target_broker_order_id!r}, but "
-                    f"this outcome names {record.target_broker_order_id!r}. "
-                    f"The target is not re-resolved and never corrected: a "
-                    f"mismatch means the caller is describing a different "
-                    f"order than the one this cancellation committed to."
-                )
-
-            if record.prev_state is not current.state:
-                raise MutationJournalError(
-                    f"cancellation {record.cancel_id!r} is currently "
-                    f"{current.state.value}, but this outcome claims a "
-                    f"previous state of {record.prev_state.value}. There is "
-                    f"no last-write-wins here: a stale view must be refused "
-                    f"rather than overwrite what is already durable."
-                )
-
-            if record.state not in CANCEL_LEGAL_TRANSITIONS[current.state]:
-                allowed = sorted(
-                    s.value for s in CANCEL_LEGAL_TRANSITIONS[current.state])
-                raise MutationJournalError(
-                    f"cancellation {record.cancel_id!r} cannot move from "
-                    f"{current.state.value} to {record.state.value}. Legal "
-                    f"next states from {current.state.value}: "
-                    f"{allowed or 'none -- it is settled'}."
-                )
-
+            current = self._require_cancel_transition_locked(record)
             self._append_payload_locked(payload, record.seq)
+            self._publish_cancel_transition_locked(record, current)
 
-            # Durable first, then remembered -- same order, same reason.
-            self._cancel_states[record.cancel_id] = _CancelWriteState(
-                target_broker_order_id=current.target_broker_order_id,
-                state=record.state,
+    def append_cancel_transition_at_next_seq(
+            self, record: CancelTransitionRecord) -> CancelTransitionRecord:
+        """
+        Append one cancellation outcome at this journal's next sequence.
+
+        Identical preconditions to the exact-sequence form, in the same
+        order and the same critical section. Returns the durable record.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_cancel_transition(record)
+            current = self._require_cancel_transition_locked(record)
+            self._append_payload_locked(payload, record.seq)
+            self._publish_cancel_transition_locked(record, current)
+            return record
+
+    def _require_cancel_transition_locked(
+            self, record: CancelTransitionRecord) -> "_CancelWriteState":
+        """
+        Every precondition for a cancellation outcome, returning the state it
+        moves from. Lock must be held. Shared by both append forms.
+        """
+        current = self._cancel_states.get(record.cancel_id)
+        if current is None:
+            raise MutationJournalError(
+                f"cancellation {record.cancel_id!r} has no PREPARED "
+                f"record in this journal, so there is no attempt for "
+                f"this outcome to describe. An outcome that precedes "
+                f"its commitment is exactly what write-before-send "
+                f"exists to prevent."
             )
+
+        if record.target_broker_order_id != current.target_broker_order_id:
+            raise MutationJournalError(
+                f"cancellation {record.cancel_id!r} was prepared against "
+                f"broker order {current.target_broker_order_id!r}, but "
+                f"this outcome names {record.target_broker_order_id!r}. "
+                f"The target is not re-resolved and never corrected: a "
+                f"mismatch means the caller is describing a different "
+                f"order than the one this cancellation committed to."
+            )
+
+        if record.prev_state is not current.state:
+            raise MutationJournalError(
+                f"cancellation {record.cancel_id!r} is currently "
+                f"{current.state.value}, but this outcome claims a "
+                f"previous state of {record.prev_state.value}. There is "
+                f"no last-write-wins here: a stale view must be refused "
+                f"rather than overwrite what is already durable."
+            )
+
+        if record.state not in CANCEL_LEGAL_TRANSITIONS[current.state]:
+            allowed = sorted(
+                s.value for s in CANCEL_LEGAL_TRANSITIONS[current.state])
+            raise MutationJournalError(
+                f"cancellation {record.cancel_id!r} cannot move from "
+                f"{current.state.value} to {record.state.value}. Legal "
+                f"next states from {current.state.value}: "
+                f"{allowed or 'none -- it is settled'}."
+            )
+        return current
+
+    def _publish_cancel_transition_locked(
+            self, record: CancelTransitionRecord,
+            current: "_CancelWriteState") -> None:
+        """
+        Durable first, then remembered -- same order, same reason as the
+        PREPARED publication. Lock must be held.
+        """
+        self._cancel_states[record.cancel_id] = _CancelWriteState(
+            target_broker_order_id=current.target_broker_order_id,
+            state=record.state,
+        )
 
     def _require_journal_context(self, *, mode: JournalMode,
                                  fingerprint: str, what: str) -> None:

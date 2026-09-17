@@ -472,7 +472,7 @@ class TestBoundedRetryProtection:
         trading = _Trading(behaviour) if behaviour is not None else _Trading()
         client = _Client(trading)
         ex = _executor(rt, client=client)
-        rt.session.writer.append_transition = (
+        rt.session.writer.append_transition_at_next_seq = (
             lambda record: (_ for _ in ()).throw(RuntimeError("fsync failed")))
 
         with pytest.raises(RuntimeError, match="fsync failed"):
@@ -757,7 +757,7 @@ class TestMarketRetryProtection:
         _watch_order(rt.mutation_lease_manager, ordered)
         client = _Client(position=_Position("10"))
         ex = _executor(rt, client=client)
-        rt.session.writer.append_transition = (
+        rt.session.writer.append_transition_at_next_seq = (
             lambda record: (_ for _ in ()).throw(RuntimeError("fsync failed")))
 
         with pytest.raises(RuntimeError, match="fsync failed"):
@@ -1169,7 +1169,7 @@ class TestRuntimeClosed:
         client = _Client()
 
         def _close_mid_flight(req):
-            rt.session.writer.append_transition = (
+            rt.session.writer.append_transition_at_next_seq = (
                 lambda record: (_ for _ in ()).throw(
                     RuntimeError("journal closed during shutdown")))
             return _Order(client_order_id=getattr(req, "client_order_id", None))

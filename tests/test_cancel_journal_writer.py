@@ -309,7 +309,7 @@ class TestCancelStateMachine:
         """
         import inspect
         src = inspect.getsource(
-            J.MutationJournalWriter.append_cancel_transition)
+            J.MutationJournalWriter._require_cancel_transition_locked)
         assert "CANCEL_LEGAL_TRANSITIONS[current.state]" in src
         # And the current graph really does settle after one hop.
         for settled in (CS.ACKNOWLEDGED, CS.REJECTED, CS.AMBIGUOUS,
@@ -795,8 +795,13 @@ class TestScope:
     def test_the_append_surface_is_exactly_four_methods(self):
         surface = sorted(n for n in dir(J.MutationJournalWriter)
                          if n.startswith("append"))
-        assert surface == ["append_cancel_prepared", "append_cancel_transition",
-                           "append_prepared", "append_transition"]
+        # EIGHT NOW: four exact-sequence primitives and four atomic forms
+        # that let the journal assign the sequence. Still no generic append.
+        assert surface == [
+            "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
+            "append_cancel_transition", "append_cancel_transition_at_next_seq",
+            "append_prepared", "append_prepared_at_next_seq",
+            "append_transition", "append_transition_at_next_seq"]
 
     def test_there_is_no_generic_public_append(self):
         public = [n for n in dir(J.MutationJournalWriter)

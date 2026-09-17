@@ -69,6 +69,7 @@ from __future__ import annotations
 from typing import Any, Callable, NamedTuple, Optional
 
 from core.mutation_journal_record import (
+    SEQ_UNASSIGNED,
     JournalOrderType,
     JournalSide,
     JournalState,
@@ -383,7 +384,7 @@ class SubmissionBoundary:
     would silently re-grant every identity), and never closes or replaces
     either. Whoever opened them closes them.
 
-    NOTHING IS CACHED. Not the writer, not its state, not `next_seq`, not
+    NOTHING IS CACHED. Not the writer, not its state, not its sequence, not
     the replay. All of them change under this object's feet -- an append
     advances the sequence and a failed one can retire the writer -- so every
     use reads the live session.
@@ -517,22 +518,24 @@ class SubmissionBoundary:
         """
         Append exactly one transition out of PREPARED.
 
-        `next_seq` IS READ LIVE, here and at PREPARED, never carried between
-        them: `_append_payload` refuses a record whose `seq` is not the
-        writer's current one, because "a mismatch means the caller's view of
-        the journal has diverged".
+        THE JOURNAL ASSIGNS THE SEQUENCE, here and at PREPARED. This
+        boundary never reads `writer.next_seq`: a value read here and
+        appended a moment later describes a journal that another thread may
+        already have moved, and the loser of that race lost a real outcome
+        record. `append_transition_at_next_seq` takes the number under the
+        same lock that orders the append, so there is no window.
         """
         writer = self._session.writer
         record = new_transition_record(
             client_order_id=client_order_id,
-            seq=writer.next_seq,
+            seq=SEQ_UNASSIGNED,
             prev_state=JournalState.PREPARED,
             state=state,
             transition_at=now,
             broker_order_id=broker_order_id,
             last_observation=observation,
         )
-        writer.append_transition(record)
+        writer.append_transition_at_next_seq(record)
 
     # -- public API ------------------------------------------------------
 
@@ -637,7 +640,14 @@ class SubmissionBoundary:
             order_type=order_type,
             time_in_force=time_in_force,
             created_at=now,
-            seq=self._session.writer.next_seq,
+            # NOT A SEQUENCE, AND DELIBERATELY NOT READ FROM THE WRITER. The
+            # record exists at this point only to DERIVE `client_order_id`
+            # and to be drift-checked; the journal's sequence is handed out
+            # by the writer under its own lock at step 6. Reading
+            # `writer.next_seq` here and appending later is precisely the
+            # window in which another thread could take the number, which
+            # cost one legitimate submission per collision.
+            seq=SEQ_UNASSIGNED,
             qty=qty,
             notional=notional,
             limit_price=limit_price,
@@ -659,9 +669,11 @@ class SubmissionBoundary:
         # 5. First drift check: free, because nothing is durable yet.
         self._require_no_drift(record, request, prepared=False)
 
-        # 6. Durable PREPARED. A raise means the caller must not treat the
-        # record as recorded -- and means no permit is ever created.
-        self._session.writer.append_prepared(record)
+        # 6. Durable PREPARED, and the journal assigns its sequence here.
+        # A raise means the caller must not treat the record as recorded --
+        # and means no permit is ever created. The returned record is the
+        # one actually on disk, so it replaces the local draft.
+        record = self._session.writer.append_prepared_at_next_seq(record)
 
         # 7. Permission, only now. A permit for an identity with no durable
         # record would be a right nothing could reconcile.

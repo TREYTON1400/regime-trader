@@ -251,8 +251,14 @@ class _Recorder:
         registry = self._registry
         calls = self.calls
 
-        real_prepared = writer.append_prepared
-        real_transition = writer.append_transition
+        # PATCHED ON THE ATOMIC METHODS, because those are what the boundary
+        # calls now. The wrappers RETURN what the real methods return: the
+        # atomic appends hand back the durable record carrying the sequence
+        # the journal assigned, and the boundary rebinds to it. A wrapper
+        # that swallowed the return value would feed the boundary `None` and
+        # make every ordering test vacuous in a way that still passed.
+        real_prepared = writer.append_prepared_at_next_seq
+        real_transition = writer.append_transition_at_next_seq
         real_grant = registry.grant
         real_consume = registry.consume_before_send
 
@@ -272,8 +278,8 @@ class _Recorder:
             calls.append("consume")
             return real_consume(permit)
 
-        writer.append_prepared = prepared
-        writer.append_transition = transition
+        writer.append_prepared_at_next_seq = prepared
+        writer.append_transition_at_next_seq = transition
         registry.grant = grant
         registry.consume_before_send = consume
         return self
@@ -544,7 +550,7 @@ class TestOrdering:
 
 def _break_append_prepared(session, exc):
     """
-    Make the REAL writer's `append_prepared` raise *exc*.
+    Make the REAL writer's `append_prepared_at_next_seq` raise *exc*.
 
     THE WRITER CANNOT BE WRAPPED. `JournalSession.validate()` requires
     `writer` to be a `MutationJournalWriter` instance, so a proxy object
@@ -554,7 +560,7 @@ def _break_append_prepared(session, exc):
     """
     def _raise(_record):
         raise exc
-    session.writer.append_prepared = _raise
+    session.writer.append_prepared_at_next_seq = _raise
 
 
 class TestFailureGates:
@@ -696,14 +702,18 @@ def _drift_on_append(session, request, field, value):
     before the send -- can still catch it. Patches the real writer's bound
     method, because a proxy writer would not survive `validate()`.
     """
-    real = session.writer.append_prepared
+    real = session.writer.append_prepared_at_next_seq
 
     def _then_drift(record):
+        # The durable record must still be returned: the boundary rebinds to
+        # it, and the final pre-send drift check compares the REQUEST against
+        # that record. Dropping the return value here would compare against
+        # `None` and the test would stop proving anything.
         result = real(record)
         setattr(request, field, value)
         return result
 
-    session.writer.append_prepared = _then_drift
+    session.writer.append_prepared_at_next_seq = _then_drift
 
 
 class TestRequestDrift:
@@ -1129,14 +1139,34 @@ class TestIdentity:
             assert rec.calls.count("mutate") == 2
             assert rec.calls.count("append_transition") == 2
 
-    def test_52_next_seq_is_read_live_not_cached(self, tmp_path):
+    def test_52_the_journal_assigns_every_sequence(self, tmp_path):
         """
-        `_append_payload` refuses a record whose seq is not the writer's
-        current one, so a cached value would fail on the second submission.
-        A source pin backs the behavioural proof.
+        WAS "next_seq is read live, not cached", with a source pin REQUIRING
+        at least two `writer.next_seq` reads here. That pattern is exactly
+        what lost a legitimate submission whenever two threads read the same
+        value, so the pin is inverted: this boundary must now read the
+        journal's sequence ZERO times and let the writer assign it under the
+        lock that orders the append.
+
+        AST, NOT TEXT. `next_seq` still appears in this module's prose,
+        explaining why it is not read; a text count would fail on the
+        explanation and pass on the deletion of it.
         """
-        assert _code_only().count("writer.next_seq") >= 2, \
-            "next_seq must be read at each record construction"
+        import ast
+
+        tree = ast.parse(_source("core/submission_boundary.py"))
+        reads = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.Attribute) and n.attr == "next_seq"]
+        assert reads == [], "the boundary must not read the journal sequence"
+
+        called = _called()
+        assert "append_prepared_at_next_seq" in called
+        assert "append_transition_at_next_seq" in called
+        for raw in ("append_prepared", "append_transition"):
+            assert raw not in called, (
+                f"{raw} is the exact-sequence primitive; business logic must "
+                f"use the atomic form so the journal owns allocation")
+
         with journal_session(tmp_path) as session:
             b = _boundary(session)
             for trade in (TRADE_A, TRADE_B):
@@ -1415,3 +1445,198 @@ class TestExistingBehaviourFrozen:
             ("notional", "side", "symbol", "time_in_force"),
             ("qty", "side", "symbol", "time_in_force"),
         ], shapes
+
+
+# ===========================================================================
+# 78-83  CONCURRENT SUBMISSION (GATE E, closed)
+# ===========================================================================
+
+def _prepareds(path):
+    """Every PREPARED record in the journal at *path*, in order."""
+    import json
+    out = []
+    for line in pathlib.Path(path).read_text().splitlines():
+        payload = json.loads(line).get("payload", {})
+        if payload.get("record_type") == "prepared":
+            out.append(payload)
+    return out
+
+
+def _all_seqs(path):
+    import json
+    return [json.loads(line)["payload"]["seq"]
+            for line in pathlib.Path(path).read_text().splitlines()]
+
+
+def _run_together(fns, timeout=20):
+    """
+    Release every callable at the same instant and collect what happened.
+
+    A barrier rather than sleeps: the threads are genuinely in flight
+    together, and the test cannot pass by accidentally serialising.
+    """
+    import threading
+    gate = threading.Barrier(len(fns))
+    results, errors = [], []
+    guard = threading.Lock()
+
+    def wrap(fn):
+        def go():
+            gate.wait()
+            try:
+                value = fn()
+                with guard:
+                    results.append(value)
+            except Exception as exc:                      # noqa: BLE001
+                with guard:
+                    errors.append(exc)
+        return go
+
+    threads = [threading.Thread(target=wrap(f)) for f in fns]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=timeout)
+    assert not [t for t in threads if t.is_alive()], "deadlock"
+    return results, errors
+
+
+class TestConcurrentSubmission:
+    """
+    THE DEFECT THIS SECTION CLOSES. Both order-submitting paths in this
+    application reach ONE shared journal writer. While the boundary read
+    `writer.next_seq`, built a record, and appended a moment later, two
+    threads could read the same number; the second append was then refused
+    and a legitimate submission was LOST -- fail-closed, but lost to nothing
+    but timing. This was reproduced here 3 times out of 3 before the fix.
+
+    These tests are that reproduction with the expected result INVERTED:
+    both submissions must now succeed, because the journal assigns the
+    sequence inside the lock that orders the append.
+    """
+
+    def test_78_two_concurrent_submissions_both_succeed(self, tmp_path):
+        with journal_session(tmp_path) as session:
+            boundary = _boundary(session)
+
+            def submit(trade):
+                return boundary.submit(
+                    _entry(trade_id=trade), _Request(), mutate=_ok,
+                    **_params())
+
+            results, errors = _run_together([
+                lambda: submit(TRADE_A), lambda: submit(TRADE_B)])
+
+            assert errors == [], [repr(e) for e in errors]
+            assert len(results) == 2
+            assert {o.state for o in results} == {JournalState.ACKNOWLEDGED}
+            assert len({o.client_order_id for o in results}) == 2
+
+    def test_79_the_journal_is_contiguous_and_complete(self, tmp_path):
+        with journal_session(tmp_path) as session:
+            boundary = _boundary(session)
+            _run_together([
+                lambda: boundary.submit(_entry(trade_id=TRADE_A), _Request(),
+                                        mutate=_ok, **_params()),
+                lambda: boundary.submit(_entry(trade_id=TRADE_B), _Request(),
+                                        mutate=_ok, **_params())])
+
+            path = session.writer.path
+            seqs = _all_seqs(path)
+            assert seqs == list(range(1, 6)), seqs      # header + 2 + 2
+            assert len(seqs) == len(set(seqs))
+            assert len(_prepareds(path)) == 2
+            assert len(_transitions(path)) == 2
+            assert session.writer.state is WriterState.READY
+
+    def test_80_write_before_action_holds_per_intent(self, tmp_path):
+        """
+        THE INVARIANT THAT INTERLEAVING COULD HIDE. Counting records before
+        the first broker call proves nothing once two threads interleave --
+        thread B's PREPARED could be the one on disk. So each mutation
+        callable looks for ITS OWN identity, which is only durable if that
+        thread wrote before it acted.
+        """
+        with journal_session(tmp_path) as session:
+            boundary = _boundary(session)
+            seen = {}
+
+            def mutate(request):
+                ids = [p["client_order_id"] for p in
+                       _prepareds(session.writer.path)]
+                seen[request.client_order_id] = \
+                    request.client_order_id in ids
+                return _ok(request)
+
+            _, errors = _run_together([
+                lambda: boundary.submit(_entry(trade_id=TRADE_A), _Request(),
+                                        mutate=mutate, **_params()),
+                lambda: boundary.submit(_entry(trade_id=TRADE_B), _Request(),
+                                        mutate=mutate, **_params())])
+
+            assert errors == [], [repr(e) for e in errors]
+            assert len(seen) == 2
+            assert all(seen.values()), seen
+
+    def test_81_concurrent_transitions_after_the_send(self, tmp_path):
+        """
+        The second append in each submission races too. Holding both threads
+        INSIDE the broker call until both arrive guarantees the transition
+        appends collide rather than happening to be ordered.
+        """
+        import threading
+        with journal_session(tmp_path) as session:
+            boundary = _boundary(session)
+            both_sent = threading.Barrier(2, timeout=20)
+
+            def mutate(request):
+                order = _ok(request)
+                both_sent.wait()
+                return order
+
+            results, errors = _run_together([
+                lambda: boundary.submit(_entry(trade_id=TRADE_A), _Request(),
+                                        mutate=mutate, **_params()),
+                lambda: boundary.submit(_entry(trade_id=TRADE_B), _Request(),
+                                        mutate=mutate, **_params())])
+
+            assert errors == [], [repr(e) for e in errors]
+            assert {o.state for o in results} == {JournalState.ACKNOWLEDGED}
+            rows = _transitions(session.writer.path)
+            assert len(rows) == 2
+            assert {r["state"] for r in rows} == {"acknowledged"}
+            assert len({r["client_order_id"] for r in rows}) == 2
+
+    def test_82_each_outcome_carries_its_own_sequence(self, tmp_path):
+        """
+        A returned outcome that carried another thread's sequence would make
+        every downstream correlation wrong. Each PREPARED seq must belong to
+        exactly one identity.
+        """
+        with journal_session(tmp_path) as session:
+            boundary = _boundary(session)
+            _run_together([
+                lambda: boundary.submit(_entry(trade_id=TRADE_A), _Request(),
+                                        mutate=_ok, **_params()),
+                lambda: boundary.submit(_entry(trade_id=TRADE_B), _Request(),
+                                        mutate=_ok, **_params())])
+            rows = _prepareds(session.writer.path)
+            assert len({r["seq"] for r in rows}) == 2
+            assert len({r["client_order_id"] for r in rows}) == 2
+
+    def test_83_the_permit_registry_still_grants_once_each(self, tmp_path):
+        """
+        Concurrency must not have bought throughput by loosening the
+        exactly-one-attempt guarantee.
+        """
+        with journal_session(tmp_path) as session:
+            boundary = _boundary(session)
+            counter = _Counter()
+            _, errors = _run_together([
+                lambda: boundary.submit(_entry(trade_id=TRADE_A), _Request(),
+                                        mutate=counter, **_params()),
+                lambda: boundary.submit(_entry(trade_id=TRADE_B), _Request(),
+                                        mutate=counter, **_params())])
+            assert errors == [], [repr(e) for e in errors]
+            assert counter.count == 2
+            assert len(set(counter.seen)) == 2

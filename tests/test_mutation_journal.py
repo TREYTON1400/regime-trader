@@ -1272,6 +1272,10 @@ class TestApiAndWiring:
         # unnoticed.
         assert public == {"create", "append_prepared", "append_transition",
                           "append_cancel_prepared", "append_cancel_transition",
+                          "append_prepared_at_next_seq",
+                          "append_transition_at_next_seq",
+                          "append_cancel_prepared_at_next_seq",
+                          "append_cancel_transition_at_next_seq",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 

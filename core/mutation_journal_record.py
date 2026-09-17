@@ -124,6 +124,7 @@ from core.order_intent import (
 __all__ = [
     "JournalRecordError",
     "JOURNAL_SCHEMA",
+    "SEQ_UNASSIGNED",
     "JournalState",
     "JournalSide",
     "JournalOrderType",
@@ -190,6 +191,30 @@ class JournalRecordError(ValueError):
 #: unlike the identity schema whose prefix appears inside a broker-visible
 #: string.
 JOURNAL_SCHEMA: int = 1
+
+#: The `seq` a record carries before the journal has assigned it one.
+#:
+#: WHY A RECORD MAY EXIST WITHOUT A SEQUENCE AT ALL. A caller has to build a
+#: PREPARED record before it is durable, because the record is what DERIVES
+#: `client_order_id`, and that identity must reach the broker request before
+#: anything is written. But the journal sequence is the writer's to hand out,
+#: under the lock that orders every append -- a caller that reads it first and
+#: writes later is describing a journal that may already have moved on.
+#:
+#: SELF-DEFENDING, AND THAT IS THE WHOLE POINT OF THE VALUE. `1` is positive,
+#: so a record carrying it passes structural validation and can be built and
+#: drift-checked normally. It is also below `FIRST_RECORD_SEQ`, which is the
+#: lowest sequence any appendable record can ever take, so it can NEVER equal
+#: a live journal's next sequence. A placeholder record handed by mistake to
+#: one of the exact-sequence append primitives is therefore refused by the
+#: existing divergence check rather than quietly accepted on a fresh journal.
+#: The placeholder cannot be mistaken for authoritative sequence state,
+#: because using it as such always raises.
+#:
+#: This constant is a CALLER-SIDE marker. The writer never branches on it:
+#: its atomic append methods replace whatever sequence arrives, so there is
+#: no value a caller can pass that the writer would treat as special.
+SEQ_UNASSIGNED: int = 1
 
 #: Ceiling on any free-text diagnostic field. Not a venue rule and not
 #: ratified policy: it is a defensive implementation ceiling, chosen so a

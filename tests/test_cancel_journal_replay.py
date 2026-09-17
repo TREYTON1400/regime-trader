@@ -455,8 +455,11 @@ class TestIsolation:
         """
         public = sorted(n for n in dir(J.MutationJournalWriter)
                         if n.startswith("append"))
-        assert public == ["append_cancel_prepared", "append_cancel_transition",
-                          "append_prepared", "append_transition"], public
+        assert public == [
+            "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
+            "append_cancel_transition", "append_cancel_transition_at_next_seq",
+            "append_prepared", "append_prepared_at_next_seq",
+            "append_transition", "append_transition_at_next_seq"], public
 
         # Checked as AST import NAMES, not substrings: `serialize_cancel_*`
         # is a substring of the `deserialize_cancel_*` replay legitimately

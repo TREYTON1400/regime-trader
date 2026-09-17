@@ -300,7 +300,7 @@ class TestPreSendRefusals:
             raise _Detonator("the broker must not be reached")
 
         ex = _executor(rt, client=_Client(_Trading(_detonate)))
-        monkeypatch.setattr(rt.session.writer, "append_prepared",
+        monkeypatch.setattr(rt.session.writer, "append_prepared_at_next_seq",
                             lambda record: (_ for _ in ()).throw(
                                 RuntimeError("disk full")))
 
@@ -419,7 +419,7 @@ class TestPostSendDurabilityFailure:
 
     def _break_transition(self, rt, monkeypatch):
         monkeypatch.setattr(
-            rt.session.writer, "append_transition",
+            rt.session.writer, "append_transition_at_next_seq",
             lambda record: (_ for _ in ()).throw(RuntimeError("fsync failed")))
 
     @pytest.mark.parametrize("behaviour,label", [
@@ -478,7 +478,7 @@ class TestPostSendDurabilityFailure:
         ex = _executor(rt, client=_Client(_Trading(
             lambda req: _Order(client_order_id=req.client_order_id))))
         monkeypatch.setattr(
-            rt.session.writer, "append_transition",
+            rt.session.writer, "append_transition_at_next_seq",
             lambda record: (_ for _ in ()).throw(raised("interrupted")))
 
         with pytest.raises(raised):
@@ -496,7 +496,7 @@ class TestPostSendDurabilityFailure:
         ex = _executor(rt, client=_Client(_Trading(
             lambda req: (_ for _ in ()).throw(_Detonator("unreachable")))))
         monkeypatch.setattr(
-            rt.session.writer, "append_prepared",
+            rt.session.writer, "append_prepared_at_next_seq",
             lambda record: (_ for _ in ()).throw(KeyboardInterrupt()))
 
         with pytest.raises(KeyboardInterrupt):
@@ -1000,14 +1000,14 @@ class TestShutdownConditionalSafety:
         def _close_the_writer(record):
             raise RuntimeError("journal closed during shutdown")
 
-        original = rt.session.writer.append_transition
-        rt.session.writer.append_transition = _close_the_writer
+        original = rt.session.writer.append_transition_at_next_seq
+        rt.session.writer.append_transition_at_next_seq = _close_the_writer
         try:
             with pytest.raises(RuntimeError, match="journal closed"):
                 ex._protected_initial_submit(intent=_intent(),
                                              order_req=_request())
         finally:
-            rt.session.writer.append_transition = original
+            rt.session.writer.append_transition_at_next_seq = original
 
         assert client.mutate_calls == 1, "nothing was resent"
         assert rt.mutation_lease_manager.authority.state is (
@@ -1226,7 +1226,7 @@ class TestInitialOutcomeFirewall:
         client = _Client()
         ex, rung = self._armed_executor(rt, client, monkeypatch)
         monkeypatch.setattr(
-            rt.session.writer, "append_transition",
+            rt.session.writer, "append_transition_at_next_seq",
             lambda record: (_ for _ in ()).throw(RuntimeError("fsync failed")))
 
         with pytest.raises(RuntimeError, match="fsync failed"):
