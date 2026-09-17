@@ -242,15 +242,101 @@ class TestGateTruthTable:
             ReplayEligibility.RECONCILIATION_REQUIRED, ("coid",))
         assert v2.blocking_cancel_ids == ()
 
-    def test_a_replay_result_without_the_cancel_field_degrades_safely(self):
+    def test_a_replay_that_cannot_answer_fails_closed_in_both_families(self):
         """
-        An older `ReplayResult` -- a hand-built double, an unpickled one --
-        must read as "no cancel obligations", never raise.
+        WAS a test that asserted `getattr(old, "cancel_reconciliation", ())`
+        is `()` -- a tautology about `getattr` that never called the gate and
+        would have passed against ANY implementation, including the
+        fail-open one it was supposed to describe.
+
+        The real contract: a replay object that cannot answer "what do you
+        owe?" must stop the gate, not be read as owing nothing. Both
+        families are asserted, because the whole point of the change is that
+        they now behave the SAME way -- the cancel side used to degrade to
+        `()` while the submit side raised.
+
+        Driven through the real entry point. `JournalSession` is a
+        NamedTuple whose `validate()` checks origin/replay coherence and the
+        writer's type but NOT the replay's, so a session carrying an
+        inadequate replay is constructible -- which is exactly why the gate
+        must not trust it.
         """
-        class Old(tuple):
-            reconciliation = ()
-        old = Old()
-        assert tuple(getattr(old, "cancel_reconciliation", ())) == ()
+        d = tempfile.mkdtemp()
+        os.chmod(d, 0o700)
+        session = S.open_journal_session(
+            mode=J.JournalMode.PAPER, account_id=ACCOUNT,
+            path=os.path.join(d, "journal.jsonl"), base=d, allow_create=True)
+        try:
+            class MissingCancel:
+                reconciliation = ()          # answers for submissions only
+
+            class MissingSubmit:
+                cancel_reconciliation = ()   # answers for cancels only
+
+            for replay, label in ((MissingCancel(), "cancel_reconciliation"),
+                                  (MissingSubmit(), "reconciliation")):
+                forged = S.JournalSession(
+                    session.writer, S.JournalOrigin.RESUMED, replay)
+                # The session itself is accepted -- the replay is not typed.
+                forged.validate()
+                with pytest.raises(AttributeError) as exc:
+                    classify_replay_eligibility(forged)
+                assert label in str(exc.value), label
+        finally:
+            session.close()
+
+    def test_an_old_arity_replay_result_still_passes_through_the_gate(self):
+        """
+        THE REAL BACKWARD-COMPATIBILITY PATH, and the reason the `getattr`
+        default was never needed for it.
+
+        A `ReplayResult` built with the pre-cancel arity -- ten values, no
+        cancel fields -- does not lack `cancel_reconciliation`. It RECEIVES
+        it from the NamedTuple default, as `()`. So direct attribute access
+        costs this case nothing, and only the objects that could never have
+        come from `resume_journal` now fail.
+        """
+        d = tempfile.mkdtemp()
+        os.chmod(d, 0o700)
+        session = S.open_journal_session(
+            mode=J.JournalMode.PAPER, account_id=ACCOUNT,
+            path=os.path.join(d, "journal.jsonl"), base=d, allow_create=True)
+        try:
+            old = RP.ReplayResult(
+                1, "rt1", J.JournalMode.PAPER, fp(), 5, 6, {}, (), (), ())
+            assert old.cancel_reconciliation == ()
+            assert dict(old.cancel_states) == {}
+
+            verdict = classify_replay_eligibility(
+                S.JournalSession(session.writer, S.JournalOrigin.RESUMED, old))
+            assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+            assert verdict.blocking_cancel_ids == ()
+        finally:
+            session.close()
+
+    def test_the_gate_has_no_silent_fallback_for_either_family(self):
+        """
+        A structural companion to the test above: the fail-closed behaviour
+        must not be reintroduced as a `try/except AttributeError` that hands
+        back an empty tuple, which would look different and behave exactly
+        like the `getattr` default it replaced.
+        """
+        import ast
+
+        import core.mutation_replay_gate as gate
+
+        src = open(gate.__file__).read()
+        fn = [n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.FunctionDef)
+              and n.name == "classify_replay_eligibility"][0]
+        assert not [n for n in ast.walk(fn) if isinstance(n, ast.Try)], (
+            "no try/except may wrap the blocker reads")
+        # Both families read the same way: a plain attribute access.
+        reads = sorted(
+            n.attr for n in ast.walk(fn)
+            if isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name) and n.value.id == "replay")
+        assert reads == ["cancel_reconciliation", "reconciliation"], reads
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +502,7 @@ class TestScopeGuards:
                 f = node.func
                 called.add(f.id if isinstance(f, ast.Name)
                            else getattr(f, "attr", None))
-        assert called == {"ReplayEligibilityVerdict", "TypeError", "getattr",
+        assert called == {"ReplayEligibilityVerdict", "TypeError",
                           "tuple", "type", "validate"}, sorted(called)
 
     def test_the_order_executor_is_untouched_by_this_correction(self):

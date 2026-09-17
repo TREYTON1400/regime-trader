@@ -609,23 +609,57 @@ class Orchestrator:
         count is exact, the sample is small, and the omission is stated
         rather than silent.
 
+        TWO FAMILIES, REPORTED SEPARATELY. The journal records unresolved
+        SUBMISSIONS and unresolved CANCELLATIONS, and this message used to
+        read only the first. A cancel-only refusal therefore announced "0
+        unfinished broker mutation(s): (none reported)" while refusing to
+        start, and a mixed one undercounted. That is worse than unhelpful:
+        an operator told there is nothing unfinished, by a process that
+        will not start, has been pointed straight at the one action the
+        last sentence here forbids.
+
+        THE IDENTITIES ARE NOT INTERCHANGEABLE, so they are never pooled
+        into one list. A `client_order_id` addresses a real broker order; a
+        `cancel_id` is journal-local and the venue has never seen it.
+        Printing one under the other's heading would hand an operator a
+        string that looks like an order handle and resolves to nothing.
+
         NO IDENTIFIER HERE IS A CREDENTIAL. A client order id is a
-        deterministic per-intent name derived from a trade id; the account
-        is never printed, and nothing in this message is a secret.
+        deterministic per-intent name derived from a trade id; a cancel id
+        is a local correlation id; the account is never printed, and
+        nothing in this message is a secret.
 
         IT SUGGESTS NOTHING DESTRUCTIVE. There is no automatic
         reconciliation yet, and deleting or re-provisioning the journal
         would discard exactly the evidence that makes the next decision
         safe, so neither is offered.
         """
-        blocking = tuple(verdict.blocking_client_order_ids)
-        shown = ", ".join(blocking[:5]) if blocking else "(none reported)"
-        omitted = ""
-        if len(blocking) > 5:
-            omitted = " (+%d more not shown)" % (len(blocking) - 5)
+        submits = tuple(verdict.blocking_client_order_ids)
+        cancels = tuple(verdict.blocking_cancel_ids)
+
+        def _family(identities):
+            """One family's bounded sample, with its own omission notice."""
+            if not identities:
+                return "(none reported)"
+            text = ", ".join(identities[:5])
+            if len(identities) > 5:
+                text += " (+%d more not shown)" % (len(identities) - 5)
+            return text
+
+        # EACH FAMILY GETS ITS OWN BUDGET. Sharing one five-item sample
+        # between them would let a long list of submissions crowd out the
+        # cancellations entirely, and the operator would never learn that a
+        # second KIND of obligation exists.
+        #
+        # THE COUNT ADDS, AND DOES NOT DEDUPLICATE ACROSS THE TWO. A
+        # `cancel_id` is journal-local and a `client_order_id` addresses a
+        # broker order, so two equal strings in different families are two
+        # different obligations, not one seen twice.
+        total = len(submits) + len(cancels)
         return (
             "refusing to start: the mutation journal reports %s and owes "
-            "reconciliation for %d unfinished broker mutation(s): %s%s. "
+            "reconciliation for %d unfinished broker mutation(s). "
+            "submission identities: %s. cancellation identities: %s. "
             "Automatic reconciliation is not implemented, so this process "
             "will not trade until the outstanding intents are resolved "
             "manually. The journal was left untouched -- do not delete or "
@@ -637,7 +671,7 @@ class Orchestrator:
             # instead of the reason their start was refused. Startup still
             # fails closed either way; this is about saying why.
             % (getattr(verdict.eligibility, "name", verdict.eligibility),
-               len(blocking), shown, omitted)
+               total, _family(submits), _family(cancels))
         )
 
 

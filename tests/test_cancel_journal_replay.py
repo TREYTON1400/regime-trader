@@ -497,24 +497,52 @@ class TestIsolation:
         # everything else must still be free of all of these.
         assert users == [("mutation_replay_gate.py", "cancel_reconciliation")], users
 
-    def test_r38_journal_mode_duplication_is_untouched(self):
+    def test_r38_there_is_exactly_one_canonical_journal_mode(self):
         """
-        Replay compares WIRE VALUES, so the two classes never meet. The
-        duplication is carried forward as a writer-slice gate, not fixed here.
+        WAS "the duplication is untouched". The duplication is now GONE, and
+        this pins the state that replaced it.
+
+        The old invariant -- two distinct classes -- was never desirable; it
+        was carried as a writer-slice gate because replay only ever compares
+        WIRE VALUES and so never noticed. A writer would have: the runtime
+        carries the storage-layer mode, and the record layer's
+        `_require_member` would have refused it with an error in which the
+        type NAME matched but the class did not.
+
+        What must hold now is the opposite and it is stronger: ONE class,
+        owned by the record layer (where wire semantics live), re-exported
+        under the old name so no import path moved.
         """
-        assert R.JournalMode is not J.JournalMode
-        text = open(RP.__file__).read()
-        assert "from core.mutation_journal_record import" in text
-        # the record-module JournalMode is NOT imported into replay
         import ast
-        tree = ast.parse(text)
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.ImportFrom)
-                    and node.module == "core.mutation_journal_record"):
-                names = {a.name for a in node.names}
-                assert "JournalMode" not in names, (
-                    "replay must not import the record-layer JournalMode; it "
-                    "would shadow the storage-layer one it validates with")
+        import pathlib
+
+        # ONE object, not two that merely compare equal.
+        assert J.JournalMode is R.JournalMode
+        assert J.JournalMode.PAPER is R.JournalMode.PAPER
+        assert J.JournalMode.LIVE is R.JournalMode.LIVE
+
+        # The wire is untouched by the consolidation.
+        assert J.JournalMode.PAPER.value == "paper"
+        assert J.JournalMode.LIVE.value == "live"
+
+        # Exactly one production definition, and it is the record layer's.
+        defs = []
+        for f in sorted(pathlib.Path("core").glob("*.py")):
+            for node in ast.walk(ast.parse(f.read_text())):
+                if isinstance(node, ast.ClassDef) and node.name == "JournalMode":
+                    defs.append(f.name)
+        assert defs == ["mutation_journal_record.py"], defs
+
+        # The old public path still resolves, and to the same object.
+        from core.mutation_journal import JournalMode as ViaStorage
+        assert ViaStorage is R.JournalMode
+        assert "JournalMode" in J.__all__
+
+        # Replay still introduces no alternate or shadowing definition of
+        # its own -- it imports the one canonical class like everyone else.
+        text = open(RP.__file__).read()
+        assert "class JournalMode" not in text
+        assert RP.JournalMode is R.JournalMode
 
     def test_r39_r42_replay_consumes_no_broker_lookup(self):
         text = open(RP.__file__).read()

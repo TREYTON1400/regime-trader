@@ -58,6 +58,7 @@ from typing import Any, Mapping, Optional
 
 from core.mutation_journal_record import (
     JOURNAL_SCHEMA,
+    JournalMode,
     PreparedRecord,
     TransitionRecord,
     serialize_prepared,
@@ -135,12 +136,23 @@ class JournalPoisonedError(MutationJournalError):
 # Constants
 # ---------------------------------------------------------------------------
 
-class JournalMode(Enum):
-    """Trading destination a journal is bound to. Semantic input, never
-    inferred from a filename."""
-
-    PAPER = "paper"
-    LIVE = "live"
+#: `JournalMode` IS IMPORTED, NOT DEFINED HERE, and is re-exported below.
+#:
+#: There used to be a second `JournalMode` in this module with the same two
+#: members and the same wire values. The two classes were never equal and
+#: never `isinstance` of one another, so a mode that crossed the layer
+#: boundary was refused by `_require_member` with an error in which the type
+#: NAME matched but the class did not -- about the least helpful diagnostic
+#: available. Nothing broke only because the header serialises `mode.value`
+#: and no writer has ever constructed a cancellation record; the first one
+#: that did would have been handed the runtime's mode and refused.
+#:
+#: THE DIRECTION IS FORCED, not chosen. This module already imports the
+#: record module, and the record module's `_FINGERPRINT_HEX_LENGTH` comment
+#: records that importing back would create a cycle. So the record layer --
+#: where wire semantics belong anyway -- owns the enum, and every existing
+#: `from core.mutation_journal import JournalMode` keeps working unchanged
+#: because the import binds the name here and `__all__` already lists it.
 
 
 class WriterState(Enum):

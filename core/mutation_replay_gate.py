@@ -219,12 +219,23 @@ def classify_replay_eligibility(
     # could still be classified SAFE_TO_MUTATE -- the exact opposite of what
     # this enum member promises.
     #
-    # `cancel_reconciliation` is read with `getattr` and a default so a
-    # `ReplayResult` built before the field existed -- an older pickle, a
-    # hand-built test double -- degrades to "no cancel obligations" rather
-    # than raising. It can only ever ADD blockers, never remove one.
+    # BOTH READ DIRECTLY, WHICH IS THE POINT. `cancel_reconciliation` was
+    # briefly read through `getattr` with an `()` default, for a
+    # compatibility case that does not exist: a `ReplayResult` built with
+    # the old positional arity ALREADY receives the field from its
+    # NamedTuple default, and a `ReplayResult` cannot be pickled at all
+    # (one of its fields is a mappingproxy), so there is no older pickle
+    # to degrade from. What the default did buy was a fail-OPEN path -- a
+    # replay object missing the attribute read as "owes nothing" and the
+    # journal was classified SAFE_TO_MUTATE -- while the submission line
+    # directly above it fail-CLOSED on exactly the same malformation.
+    #
+    # An asymmetry like that at a safety boundary is worth more than the
+    # convenience of a hand-built test double. Both lines now raise on a
+    # replay object that cannot answer the question, and NEITHER is wrapped
+    # in a try/except that would put the silent default back.
     blocking_submits = tuple(replay.reconciliation)
-    blocking_cancels = tuple(getattr(replay, "cancel_reconciliation", ()))
+    blocking_cancels = tuple(replay.cancel_reconciliation)
 
     if not blocking_submits and not blocking_cancels:
         return ReplayEligibilityVerdict(

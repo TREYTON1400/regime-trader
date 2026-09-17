@@ -355,9 +355,11 @@ class TestStartupRefusals:
         class _V:
             eligibility = ReplayEligibility.RECONCILIATION_REQUIRED
 
-            def __init__(self, n):
+            def __init__(self, n, c=0):
                 self.blocking_client_order_ids = tuple(
                     "rt1-%032d-en-1" % i for i in range(n))
+                self.blocking_cancel_ids = tuple(
+                    "cid-%032d" % i for i in range(c))
 
         for n, expect_more in ((0, False), (1, False), (5, False), (9, True)):
             v = _V(n)
@@ -373,6 +375,82 @@ class TestStartupRefusals:
             assert ("more not shown" in msg) is expect_more, n
             assert "do not delete" in msg.lower()
             assert ACCOUNT_A not in msg
+
+    def test_09b_both_reconciliation_families_are_reported(self, journal_cwd):
+        """
+        THE DEFECT THIS REPLACES. Reading only `blocking_client_order_ids`
+        made a cancel-only refusal announce "0 unfinished broker mutation(s):
+        (none reported)" WHILE REFUSING TO START, and made a mixed refusal
+        undercount. An operator told there is nothing unfinished, by a
+        process that will not start, is being pointed at deleting the
+        journal -- which the last sentence of the same message forbids.
+
+        The two families stay separately labelled: a `cancel_id` is
+        journal-local and addresses no broker order, so it must never appear
+        under a heading that claims otherwise.
+        """
+        class _V:
+            eligibility = ReplayEligibility.RECONCILIATION_REQUIRED
+
+            def __init__(self, subs, cans):
+                self.blocking_client_order_ids = tuple(subs)
+                self.blocking_cancel_ids = tuple(cans)
+
+        COID = "rt1-3f2504e04f8911d39a0c0305e82c3301-en-1"
+        CID = "11111111-2222-4333-8444-555555555555"
+
+        # OM1 submit-only: count 1, cancel family honestly empty.
+        m = Orchestrator._reconciliation_refusal(_V([COID], []))
+        assert "owes reconciliation for 1 " in m
+        assert COID in m
+        assert "cancellation identities: (none reported)" in m
+
+        # OM2 cancel-only: count 1, and NOT zero.
+        m = Orchestrator._reconciliation_refusal(_V([], [CID]))
+        assert "owes reconciliation for 1 " in m
+        assert "owes reconciliation for 0 " not in m
+        assert CID in m
+        assert "submission identities: (none reported)" in m
+
+        # OM3 mixed: combined count 2, both identities present.
+        m = Orchestrator._reconciliation_refusal(_V([COID], [CID]))
+        assert "owes reconciliation for 2 " in m
+        assert COID in m and CID in m
+
+        # OM4/OM5 each family owns its own sample budget and its own
+        # omission notice -- one long family must not crowd out the other.
+        subs = ["rt1-%032d-en-1" % i for i in range(9)]
+        cans = ["cid-%032d" % i for i in range(7)]
+        m = Orchestrator._reconciliation_refusal(_V(subs, cans))
+        assert "owes reconciliation for 16 " in m
+        assert m.count("rt1-") == 5 and m.count("cid-") == 5
+        assert "(+4 more not shown)" in m and "(+2 more not shown)" in m
+
+        # OM6/OM7 domain separation, asserted on the text between the two
+        # headings rather than on the whole message.
+        head = m.index("submission identities:")
+        mid = m.index("cancellation identities:")
+        submit_section, cancel_section = m[head:mid], m[mid:]
+        assert "rt1-" in submit_section and "cid-" not in submit_section
+        assert "cid-" in cancel_section and "rt1-" not in cancel_section
+        for mislabel in ("broker order id", "client order id",
+                         "client_order_id", "order id"):
+            assert mislabel not in cancel_section.lower(), mislabel
+
+        # OM8 the recovery guidance survives IN FULL. Asserting only the
+        # "do not delete or re-provision it" fragment is not enough: a
+        # mutation that truncated the sentence there still satisfied it
+        # while dropping the clause that says WHY, which is the part that
+        # stops an operator reasoning "the journal says nothing is
+        # unfinished, so it must be junk". The whole sentence is pinned.
+        assert ("The journal was left untouched -- do not delete or "
+                "re-provision it, it is the only record of what is "
+                "unfinished.") in m
+        assert ("Automatic reconciliation is not implemented, so this "
+                "process will not trade until the outstanding intents are "
+                "resolved manually.") in m
+        # OM9 nothing account-identifying leaks.
+        assert ACCOUNT_A not in m
 
     def test_10_missing_journal_fails_startup(self, journal_cwd, monkeypatch):
         orc = _orc(monkeypatch)
@@ -410,6 +488,12 @@ class TestStartupRefusals:
         class _Verdict:
             eligibility = "SOME_FUTURE_STATE"
             blocking_client_order_ids = ()
+            # A real verdict is a NamedTuple with BOTH families defaulted,
+            # so a double that omits one is modelling an object that cannot
+            # exist. The unknown ELIGIBILITY is the forward-compatibility
+            # case this test exercises -- a missing FIELD is not, and the
+            # refusal builder is deliberately not defensive about it.
+            blocking_cancel_ids = ()
 
         class _Runtime:
             replay_verdict = _Verdict()
