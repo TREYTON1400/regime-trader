@@ -539,19 +539,25 @@ class TestUnwired:
                    "serialize_cancel_transition",
                    "deserialize_cancel_transition")
 
-    #: The ONE sanctioned consumer, added by the cancel REPLAY slice. Replay
-    #: reconstructs history from bytes already on disk; it cannot write one.
-    #: Every other production module must still be free of these symbols.
+    #: The sanctioned consumers, one per slice and in the order safety
+    #: required. Replay came first -- it reconstructs history from bytes
+    #: already on disk and cannot write one -- and the WRITER came second,
+    #: only once every record it can emit was known to replay back. Every
+    #: other production module must still be free of these symbols.
     SANCTIONED_CONSUMERS = {"mutation_journal_record.py",
-                            "mutation_journal_replay.py"}
+                            "mutation_journal_replay.py",
+                            "mutation_journal.py"}
 
-    def test_only_replay_references_the_cancel_record(self):
+    def test_only_replay_and_the_writer_reference_the_cancel_record(self):
         """
-        WAS "nothing references it", NOW "only replay does". The change is
-        deliberate and is the whole point of the replay slice: a durable
-        record a reader cannot fold is a restart hazard. The guard did not
-        weaken -- it still fails for the writer, the runtime, the executor,
-        the boundary and everything else.
+        WAS "only replay does", NOW "replay and the writer do". The addition
+        is the cancel writer slice, and the ORDERING is the safety property:
+        replay learned to read these records before anything could produce
+        one, so no build can write bytes a later startup cannot fold.
+
+        The guard did not weaken. It still fails for the runtime, the
+        executor, the submission boundary, the orchestrator and everything
+        else -- the writer is durable storage, not a decision to cancel.
         """
         root = pathlib.Path("core")
         users = []
@@ -564,15 +570,24 @@ class TestUnwired:
                     users.append((f.name, sym))
         assert users == [], users
 
-    def test_the_journal_writer_cannot_append_a_cancel_record(self):
+    def test_the_journal_writer_appends_cancel_records_through_two_methods(
+            self):
         """
-        THE SAFETY ORDERING. An appendable-but-unreplayable durable record
-        is a restart hazard: a process could write bytes a later startup
-        cannot fold. Replay support lands before writer support.
+        WAS "the writer cannot append a cancel record". It can now, and the
+        ordering that made it safe already happened: replay support landed
+        first, so nothing this writer can emit is unreadable.
+
+        What replaces the old assertion is narrower, not looser -- exactly
+        four append methods, two per record family, and no generic append
+        that would let an arbitrary payload reach the file.
         """
         public = [n for n in dir(J.MutationJournalWriter)
                   if n.startswith("append")]
-        assert sorted(public) == ["append_prepared", "append_transition"], public
+        assert sorted(public) == [
+            "append_cancel_prepared", "append_cancel_transition",
+            "append_prepared", "append_transition"], public
+        assert "append" not in [n for n in dir(J.MutationJournalWriter)
+                                if not n.startswith("_")]
 
     def test_replay_consumes_the_record_but_cannot_produce_one(self):
         """

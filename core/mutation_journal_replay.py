@@ -1360,7 +1360,13 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         writer = MutationJournalWriter._adopt(
             path=journal_path, mode=mode,
             fingerprint=result.account_fingerprint,
-            fd=fd, next_seq=result.next_seq)
+            fd=fd, next_seq=result.next_seq,
+            # The adopted writer inherits what this replay reconstructed
+            # about cancellations, exactly as it already inherits the
+            # fingerprint and the next sequence from the same result. Without
+            # it a resumed process would not know a cancellation is already
+            # PREPARED and could append a duplicate the next replay refuses.
+            cancel_states=result.cancel_states)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

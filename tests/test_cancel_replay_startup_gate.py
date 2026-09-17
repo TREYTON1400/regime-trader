@@ -450,10 +450,26 @@ class TestScopeGuards:
                      "filled_qty"):
             assert name not in ReplayEligibilityVerdict._fields, name
 
-    def test_the_writer_still_cannot_append_a_cancel_record(self):
+    def test_the_writer_appends_cancel_records_but_grants_no_authority(self):
+        """
+        WAS "the writer still cannot append a cancel record". It can now, and
+        what this file cares about is unchanged by that: producing a durable
+        cancellation record is not permission to mutate anything. The startup
+        gate remains the only thing that decides eligibility, and the writer
+        must not consult or grant it -- otherwise a journal whose unresolved
+        cancellation denies authority could never have that cancellation
+        resolved.
+        """
         public = sorted(n for n in dir(J.MutationJournalWriter)
                         if n.startswith("append"))
-        assert public == ["append_prepared", "append_transition"], public
+        assert public == ["append_cancel_prepared", "append_cancel_transition",
+                          "append_prepared", "append_transition"], public
+
+        text = open(J.__file__).read()
+        for authority in ("MutationAuthority", "MutationLeaseManager",
+                          "classify_replay_eligibility", "ReplayEligibility",
+                          "SubmissionPermit"):
+            assert authority not in text, authority
 
     def test_the_gate_consumes_no_broker_lookup(self):
         import core.mutation_replay_gate as gate

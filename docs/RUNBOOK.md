@@ -375,6 +375,51 @@ writing provenance into it would record an assumption as if it were a fact.
 
 ---
 
+## 8b. Startup Refuses the Mutation Journal (Compatibility)
+
+Startup can abort with a `JournalIntegrityError` naming an **unknown `record_type`** —
+`cancel_prepared` or `cancel_transition` — and a byte offset in the mutation journal. Like §8a
+this is a deliberate refusal, not a crash, and not a sign that anything is broken.
+
+**Why it happens.** The mutation journal is the durable record of every broker mutation this
+system commits to. Cancellation records were added to it at checkpoint `de60e8a`. A binary
+older than that checkpoint does not know those record types, and a journal it cannot read in
+full is a journal whose unfinished business it cannot see — so it refuses to resume rather than
+guess. You will see this after starting an older build against a journal written by a newer one.
+
+**This is a compatibility refusal. It does not mean the journal is corrupt.** The bytes are
+intact and the checksums pass. A newer build reads the same file without complaint. Genuine
+corruption reports differently — a checksum mismatch, a sequence break, or a torn final record —
+and replay never repairs or rewrites the file in either case.
+
+**Recovery: use a build that understands the records.**
+
+```bash
+# 1. Confirm the refusal names an unknown record_type, not a checksum or sequence failure
+grep -i "record_type\|JournalIntegrityError" logs/main.log | tail -5
+
+# 2. Return to a build at or after the checkpoint that added cancellation records
+git log --oneline de60e8a -1
+
+# 3. Start again with that build. The journal is read as-is; nothing is migrated.
+python main.py --mode dry-run
+```
+
+> **Do NOT delete the journal. Do NOT re-provision, truncate, or move it aside** to get past
+> the refusal. It is the only record of which broker mutations were committed to and never
+> confirmed. Removing it does not resolve anything — it destroys the evidence any reconciliation
+> would need, and converts a recoverable situation into an unknown broker position.
+
+**A separate refusal you may see instead.** A journal holding an **unresolved** cancellation —
+one prepared but never confirmed, ambiguous, or explicitly unresolved — blocks mutation
+authority at startup by design, on a build that reads it perfectly well. That refusal names the
+outstanding identities rather than an unknown record type. **Automatic cancellation
+reconciliation is not implemented**, so there is no command that clears it; the outstanding work
+must be resolved against the broker by hand, and the same rule applies — the journal is
+preserved, never deleted.
+
+---
+
 ## 9. Credential Rotation
 
 Alpaca broker credentials live in the **project-root `.env`** file, not in

@@ -54,13 +54,19 @@ import os
 import platform
 import threading
 from enum import Enum
-from typing import Any, Mapping, Optional
+from typing import Any, Dict, Mapping, NamedTuple, Optional
 
 from core.mutation_journal_record import (
+    CANCEL_LEGAL_TRANSITIONS,
     JOURNAL_SCHEMA,
+    CancelJournalState,
+    CancelPreparedRecord,
+    CancelTransitionRecord,
     JournalMode,
     PreparedRecord,
     TransitionRecord,
+    serialize_cancel_prepared,
+    serialize_cancel_transition,
     serialize_prepared,
     serialize_transition,
 )
@@ -449,6 +455,30 @@ def resolve_paths(*, mode: JournalMode, path: Optional[str],
 # Writer
 # ---------------------------------------------------------------------------
 
+class _CancelWriteState(NamedTuple):
+    """
+    The minimum the writer must remember about one cancellation to refuse an
+    append that replay would later reject. Internal; never serialised.
+
+    TWO FIELDS, AND THE OMISSIONS ARE THE DESIGN. `account_fingerprint` and
+    `mode` are NOT here because they are journal-wide facts the writer
+    already holds once, so storing them per identity would create a second
+    copy that could disagree with the header. `prepared_seq`, `last_seq` and
+    `transition_count` are replay's audit concern, not an append precondition.
+    `last_observation` is broker meaning this layer must never interpret.
+
+    THIS IS NOT A SECOND STATE MACHINE. It is one target to compare against
+    and one current state to look up in `CANCEL_LEGAL_TRANSITIONS`, which
+    the record layer owns. Replay keeps its own richer reconstruction and
+    re-verifies the persisted bytes independently; neither trusts the other.
+    """
+
+    #: The broker order this cancellation names, as its PREPARED recorded it.
+    target_broker_order_id: str
+    #: Where this cancellation currently stands, per durable records so far.
+    state: CancelJournalState
+
+
 class MutationJournalWriter:
     """
     Exclusive, durable, append-only writer for ONE new journal.
@@ -470,7 +500,8 @@ class MutationJournalWriter:
     """
 
     def __init__(self, *, path: str, mode: JournalMode, fingerprint: str,
-                 fd: int, next_seq: int) -> None:
+                 fd: int, next_seq: int,
+                 cancel_states: Optional[Mapping[str, Any]] = None) -> None:
         self._path = path
         self._mode = mode
         self._fingerprint = fingerprint
@@ -478,6 +509,21 @@ class MutationJournalWriter:
         self._next_seq = next_seq
         self._lock = threading.Lock()
         self._state = WriterState.READY
+        # HYDRATED AT CONSTRUCTION, NEVER AFTERWARDS. There is deliberately
+        # no `hydrate_cancel_states()` step: a writer that existed for even
+        # one statement without its cancel history would accept a duplicate
+        # PREPARED, and the window would be invisible at the call site.
+        #
+        # COPIED, NOT ALIASED. `ReplayResult.cancel_states` is a
+        # mappingproxy over replay's own reconstruction; keeping a reference
+        # would tie this mutable append state to an object that is supposed
+        # to be an immutable record of what was read back.
+        self._cancel_states: Dict[str, _CancelWriteState] = {}
+        for cancel_id, replayed in (cancel_states or {}).items():
+            self._cancel_states[cancel_id] = _CancelWriteState(
+                target_broker_order_id=replayed.target_broker_order_id,
+                state=replayed.state,
+            )
 
     # -- introspection -------------------------------------------------
 
@@ -601,7 +647,9 @@ class MutationJournalWriter:
 
     @classmethod
     def _adopt(cls, *, path: str, mode: JournalMode, fingerprint: str,
-               fd: int, next_seq: int) -> "MutationJournalWriter":
+               fd: int, next_seq: int,
+               cancel_states: Optional[Mapping[str, Any]] = None
+               ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
 
@@ -616,7 +664,12 @@ class MutationJournalWriter:
             continuously since before the first byte was read, so nothing
             could have written between verification and adoption;
           * the whole file has been replayed and verified;
-          * *next_seq* is the verified last sequence plus one.
+          * *next_seq* is the verified last sequence plus one;
+          * *cancel_states* is that same replay's reconstruction, so the
+            adopted writer knows which cancellations already exist and where
+            they stand. Passed HERE rather than set afterwards for the
+            reason given in `__init__`: there must be no moment at which an
+            adopted writer would accept a duplicate PREPARED.
 
         Underscore-prefixed and absent from `__all__` on purpose: `create`
         must not become create-or-reopen, and no public caller may supply a
@@ -634,7 +687,7 @@ class MutationJournalWriter:
                 f"{next_seq!r}."
             )
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
-                   next_seq=next_seq)
+                   next_seq=next_seq, cancel_states=cancel_states)
 
     # -- directory / file safety ---------------------------------------
 
@@ -890,38 +943,58 @@ class MutationJournalWriter:
         Failures BEFORE any byte is written -- sequence mismatch, size
         bound, serialization -- leave the journal untouched and the writer
         usable. Failures at or after the write poison it.
+
+        THE LOCK IS TAKEN HERE AND THE WORK IS DONE IN
+        `_append_payload_locked`. The split exists so the cancel appends can
+        run their semantic checks and this append inside ONE critical
+        section: `threading.Lock` is not reentrant, so a caller holding it
+        could not call this method, and re-acquiring would deadlock.
+        Converting to an `RLock` to dodge that was rejected -- reentrancy
+        would let a future edit nest appends without noticing -- and so was
+        duplicating the framing and barrier, which would be a second place
+        for durability rules to drift.
         """
         with self._lock:
-            self._require_ready()
+            self._append_payload_locked(payload, seq)
 
-            if seq != self._next_seq:
-                raise MutationJournalError(
-                    f"record carries seq {seq}, but this journal's next "
-                    f"sequence is {self._next_seq}. The record's own "
-                    f"sequence is never silently rewritten: a mismatch "
-                    f"means the caller's view of the journal has diverged."
-                )
+    def _append_payload_locked(self, payload: Mapping[str, Any],
+                               seq: int) -> None:
+        """
+        The append critical section itself. CALLER MUST HOLD `self._lock`.
 
-            line = frame_record(payload)          # may raise: nothing written
+        Byte-for-byte the work `_append_payload` has always done; only the
+        acquisition moved out. Nothing here may acquire the lock again.
+        """
+        self._require_ready()
 
-            fd = self._fd
-            if fd is None:                      # closed between checks
-                raise MutationJournalError(
-                    f"journal writer for {self._path!r} has no open file."
-                )
-            try:
-                self._write_all(fd, line)
-            except BaseException:
-                self._poison()
-                raise
-            try:
-                _durability_barrier(fd)
-            except BaseException:
-                self._poison()
-                raise
+        if seq != self._next_seq:
+            raise MutationJournalError(
+                f"record carries seq {seq}, but this journal's next "
+                f"sequence is {self._next_seq}. The record's own "
+                f"sequence is never silently rewritten: a mismatch "
+                f"means the caller's view of the journal has diverged."
+            )
 
-            # Only after durability succeeds.
-            self._next_seq = seq + 1
+        line = frame_record(payload)          # may raise: nothing written
+
+        fd = self._fd
+        if fd is None:                      # closed between checks
+            raise MutationJournalError(
+                f"journal writer for {self._path!r} has no open file."
+            )
+        try:
+            self._write_all(fd, line)
+        except BaseException:
+            self._poison()
+            raise
+        try:
+            _durability_barrier(fd)
+        except BaseException:
+            self._poison()
+            raise
+
+        # Only after durability succeeds.
+        self._next_seq = seq + 1
 
     # -- public API -----------------------------------------------------
 
@@ -941,6 +1014,201 @@ class MutationJournalWriter:
         Returns only when the line is durable.
         """
         self._append_payload(serialize_transition(record), record.seq)
+
+    # -- cancellation records -------------------------------------------
+    #
+    # SEPARATE METHODS, NOT UNION DISPATCH ON `append_prepared`. A
+    # cancellation and a submission are different records with different
+    # contextual preconditions, and one entry point taking either would make
+    # the call site the only place the difference is visible. These also
+    # carry validation the submit pair does not: a submission's identity is
+    # derived from the intent, while a cancellation's identity is supplied,
+    # so the writer has to check what the caller claims about this journal.
+    #
+    # NOTHING HERE REACHES A BROKER. No client, no lookup, no permit, no
+    # authority, no lease. These record what a caller intends to do and what
+    # it observed; doing it is a different layer's job and does not exist
+    # yet.
+
+    def append_cancel_prepared(self, record: CancelPreparedRecord) -> None:
+        """
+        Append one durable cancellation PREPARED record.
+
+        WHAT THE CALLER GETS: when this returns, the record is on the device
+        and a later replay will reconstruct it. A raise means the caller must
+        not treat the cancellation as recorded, and -- once a boundary exists
+        -- must not attempt it.
+
+        WHY THE WRITER RE-CHECKS WHAT THE RECORD ALREADY CARRIES. The record
+        layer proves the record CLAIMS a PAPER mode and a well-formed
+        fingerprint. Only the writer can prove the claim matches THIS open
+        journal, because only the writer holds the header identity it was
+        opened with. Those two facts are independent, and a record that is
+        internally perfect can still belong to another account or another
+        destination.
+
+        Raises:
+            JournalRecordError: the record is malformed. Raised by the
+                serializer, before the lock and before any byte.
+            MutationJournalError: the writer is not ready, the record does
+                not belong to this journal, the cancellation is already
+                known, or the sequence has moved. The journal is untouched
+                and the writer stays READY -- a caller's mistake is not a
+                durability failure and must not poison anything.
+            JournalDurabilityError: the write or the barrier failed. The
+                writer is POISONED.
+        """
+        # Structural validation first, deliberately OUTSIDE the lock: a
+        # malformed record should not make a well-formed one wait, and this
+        # raises before anything can be observed.
+        payload = serialize_cancel_prepared(record)
+
+        with self._lock:
+            self._require_ready()
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="cancellation PREPARED",
+            )
+
+            # NOT IDEMPOTENT, ON PURPOSE. Replay treats a second PREPARED
+            # for one `cancel_id` as an integrity failure, so accepting one
+            # here -- even byte-identical -- would durably create a journal
+            # this build cannot read back. A repeat is a caller bug, and the
+            # honest answer is to refuse it while the journal is still good.
+            if record.cancel_id in self._cancel_states:
+                known = self._cancel_states[record.cancel_id]
+                raise MutationJournalError(
+                    f"cancellation {record.cancel_id!r} is already recorded "
+                    f"in this journal (target "
+                    f"{known.target_broker_order_id!r}, state "
+                    f"{known.state.value}). A second PREPARED for one "
+                    f"cancellation id is what replay refuses to read, so it "
+                    f"is refused here while the journal is still readable."
+                )
+
+            self._append_payload_locked(payload, record.seq)
+
+            # ONLY NOW. The append raises unless the bytes reached the
+            # device, so reaching this line is the proof that the state this
+            # records actually exists on disk.
+            self._cancel_states[record.cancel_id] = _CancelWriteState(
+                target_broker_order_id=record.target_broker_order_id,
+                state=CancelJournalState.PREPARED,
+            )
+
+    def append_cancel_transition(self, record: CancelTransitionRecord) -> None:
+        """
+        Append one durable outcome for a cancellation already PREPARED here.
+
+        THE JOURNAL CONTEXT IS INHERITED, NOT REPEATED. A
+        `CancelTransitionRecord` carries no mode and no account fingerprint,
+        which is not an omission to work around: the transition is bound to
+        this journal THROUGH its `cancel_id`, whose PREPARED already proved
+        the binding under this same lock. Re-stating the account on every
+        outcome would create a second copy that could disagree with the
+        first, and the only way to check it would be against the same writer
+        field the PREPARED was checked against.
+
+        ONE OUTCOME, AND THE TABLE SAYS SO. `CANCEL_LEGAL_TRANSITIONS` gives
+        PREPARED four successors and every other state none, so a
+        cancellation that has been answered cannot be answered again. That
+        is read from the record layer's table rather than re-asserted here,
+        so widening the graph later is one edit in one place.
+
+        Raises:
+            JournalRecordError: malformed record, from the serializer.
+            MutationJournalError: writer not ready, unknown cancellation,
+                target mismatch, stale `prev_state`, illegal edge, or a
+                moved sequence. Journal untouched, writer stays READY.
+            JournalDurabilityError: write or barrier failed; writer POISONED.
+        """
+        payload = serialize_cancel_transition(record)
+
+        with self._lock:
+            self._require_ready()
+
+            current = self._cancel_states.get(record.cancel_id)
+            if current is None:
+                raise MutationJournalError(
+                    f"cancellation {record.cancel_id!r} has no PREPARED "
+                    f"record in this journal, so there is no attempt for "
+                    f"this outcome to describe. An outcome that precedes "
+                    f"its commitment is exactly what write-before-send "
+                    f"exists to prevent."
+                )
+
+            if record.target_broker_order_id != current.target_broker_order_id:
+                raise MutationJournalError(
+                    f"cancellation {record.cancel_id!r} was prepared against "
+                    f"broker order {current.target_broker_order_id!r}, but "
+                    f"this outcome names {record.target_broker_order_id!r}. "
+                    f"The target is not re-resolved and never corrected: a "
+                    f"mismatch means the caller is describing a different "
+                    f"order than the one this cancellation committed to."
+                )
+
+            if record.prev_state is not current.state:
+                raise MutationJournalError(
+                    f"cancellation {record.cancel_id!r} is currently "
+                    f"{current.state.value}, but this outcome claims a "
+                    f"previous state of {record.prev_state.value}. There is "
+                    f"no last-write-wins here: a stale view must be refused "
+                    f"rather than overwrite what is already durable."
+                )
+
+            if record.state not in CANCEL_LEGAL_TRANSITIONS[current.state]:
+                allowed = sorted(
+                    s.value for s in CANCEL_LEGAL_TRANSITIONS[current.state])
+                raise MutationJournalError(
+                    f"cancellation {record.cancel_id!r} cannot move from "
+                    f"{current.state.value} to {record.state.value}. Legal "
+                    f"next states from {current.state.value}: "
+                    f"{allowed or 'none -- it is settled'}."
+                )
+
+            self._append_payload_locked(payload, record.seq)
+
+            # Durable first, then remembered -- same order, same reason.
+            self._cancel_states[record.cancel_id] = _CancelWriteState(
+                target_broker_order_id=current.target_broker_order_id,
+                state=record.state,
+            )
+
+    def _require_journal_context(self, *, mode: JournalMode,
+                                 fingerprint: str, what: str) -> None:
+        """
+        Require a record to belong to THIS open journal. Lock must be held.
+
+        THE ACCOUNT IS COMPARED BY FINGERPRINT, and the writer holds no raw
+        account id to compare instead -- `create` derives the fingerprint
+        and keeps only that. So no message here can leak an account number,
+        and neither value is printed: saying WHICH account mismatched adds
+        nothing an operator can act on, and the fingerprint is not something
+        to scatter through logs.
+
+        MODE IS COMPARED BY IDENTITY, which became possible only once the
+        duplicate `JournalMode` classes were consolidated. Before that the
+        runtime's mode and the record layer's were different classes with
+        equal values, and this check would have refused every correct call
+        with an error whose type name matched.
+        """
+        if mode is not self._mode:
+            raise MutationJournalError(
+                f"this journal is {self._mode.value}, but the {what} record "
+                f"is {getattr(mode, 'value', mode)!r}. A record is never "
+                f"rewritten to match the journal it was handed to: the "
+                f"disagreement means the caller's view of the destination "
+                f"has diverged, and PAPER and LIVE are the one distinction "
+                f"this system must never blur."
+            )
+        if fingerprint != self._fingerprint:
+            raise MutationJournalError(
+                f"the {what} record's account fingerprint does not match "
+                f"this journal's. The journal is bound to one account, and "
+                f"a record from another belongs in that account's journal, "
+                f"not appended here. Neither fingerprint is printed."
+            )
 
     def close(self) -> None:
         """

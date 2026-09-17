@@ -1266,7 +1266,12 @@ class TestApiAndWiring:
     def test_72_api_is_narrow(self):
         public = {n for n in dir(MutationJournalWriter)
                   if not n.startswith("_")}
+        # The cancel writer slice added exactly two append methods and
+        # nothing else: no generic `append`, no state accessor, no broker
+        # handle. The census is exact so a third family cannot arrive
+        # unnoticed.
         assert public == {"create", "append_prepared", "append_transition",
+                          "append_cancel_prepared", "append_cancel_transition",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 

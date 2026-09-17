@@ -444,10 +444,33 @@ class TestTargetTerminalityFirewall:
 # ---------------------------------------------------------------------------
 
 class TestIsolation:
-    def test_r35_the_writer_still_cannot_append_a_cancel_record(self):
+    def test_r35_the_writer_appends_cancel_records_and_replay_still_cannot(
+            self):
+        """
+        WAS "the writer still cannot append a cancel record". It can now.
+        What this file must keep pinning is the OTHER direction: replay
+        reconstructs from bytes and must never gain the ability to produce
+        them, which is what keeps the reader an independent check on the
+        writer rather than a second copy of it.
+        """
         public = sorted(n for n in dir(J.MutationJournalWriter)
                         if n.startswith("append"))
-        assert public == ["append_prepared", "append_transition"], public
+        assert public == ["append_cancel_prepared", "append_cancel_transition",
+                          "append_prepared", "append_transition"], public
+
+        # Checked as AST import NAMES, not substrings: `serialize_cancel_*`
+        # is a substring of the `deserialize_cancel_*` replay legitimately
+        # imports, so a raw-text ban would fail on the correct import.
+        import ast
+
+        imported = set()
+        for node in ast.walk(ast.parse(open(RP.__file__).read())):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imported.update(a.name for a in node.names)
+        for producing in ("serialize_cancel_prepared",
+                          "serialize_cancel_transition", "serialize_prepared",
+                          "serialize_transition", "frame_record"):
+            assert producing not in imported, producing
 
     def test_r36_the_gate_reads_cancel_blockers_without_importing_replay(self):
         """
@@ -491,11 +514,18 @@ class TestIsolation:
                         "CancelPreparedRecord", "CancelTransitionRecord"):
                 if sym in text:
                     users.append((f.name, sym))
-        # The GATE is the one sanctioned reader, and only of the blocker
-        # tuple -- it consumes `cancel_reconciliation` to decide eligibility
-        # and touches no cancel type. Runtime, executor, boundary, writer and
-        # everything else must still be free of all of these.
-        assert users == [("mutation_replay_gate.py", "cancel_reconciliation")], users
+        # TWO sanctioned consumers, each narrow and for a different reason.
+        # The GATE reads only the blocker tuple, to decide eligibility, and
+        # touches no cancel type. The WRITER holds the record types it
+        # appends and the replay state it is hydrated from, and nothing else.
+        # Runtime, executor, boundary, orchestrator and everything else must
+        # still be free of all of these.
+        assert users == [
+            ("mutation_journal.py", "cancel_states"),
+            ("mutation_journal.py", "CancelPreparedRecord"),
+            ("mutation_journal.py", "CancelTransitionRecord"),
+            ("mutation_replay_gate.py", "cancel_reconciliation"),
+        ], users
 
     def test_r38_there_is_exactly_one_canonical_journal_mode(self):
         """
