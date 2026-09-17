@@ -1,0 +1,626 @@
+"""
+tests/test_cancel_journal_record.py — the durable CANCEL record (audit F17).
+
+WHAT THIS PINS. One property dominates: **a cancellation record must never
+be able to say something a cancellation does not know.** The submit record's
+mandatory `side`, `order_type`, `time_in_force` and positive `qty`/`notional`
+have no truthful value for an operation that submits nothing, so a cancel
+represented there would have to fabricate them -- in the one artifact an
+operator reads after a crash and a reconciler folds. The tests below pin the
+separation structurally, not just by convention.
+
+THE SECOND PROPERTY IS DOMAIN SEPARATION. A submit payload must not parse as
+a cancel, and a cancel payload must not parse as a submit, in either
+direction and regardless of how the `record_type` token is relabelled.
+
+UNWIRED, AND NOT APPENDABLE. This slice adds datatypes and pure serializers.
+`MutationJournalWriter` exposes only `append_prepared` and
+`append_transition`, so no production path can persist a cancel record yet.
+`TestUnwired` pins that, because an appendable-but-unreplayable durable
+record is a restart hazard rather than progress.
+
+Fully offline: no journal is created, no file is written, no broker is
+contacted. Every test operates on records and plain dicts.
+"""
+import ast
+import datetime as dt
+import pathlib
+import uuid
+
+import pytest
+
+import core.mutation_journal as J
+import core.mutation_journal_record as R
+from core.mutation_journal_record import (
+    CANCEL_LEGAL_TRANSITIONS,
+    CANCEL_PREPARED_KEYS,
+    CANCEL_TRANSITION_KEYS,
+    CancelJournalState,
+    CancelPreparedRecord,
+    CancelTransitionRecord,
+    JOURNAL_SCHEMA,
+    JournalMode,
+    JournalRecordError,
+    JournalState,
+    Observation,
+    cancel_legal_transitions,
+    deserialize_cancel_prepared,
+    deserialize_cancel_transition,
+    serialize_cancel_prepared,
+    serialize_cancel_transition,
+)
+
+CANCEL_ID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+#: Deliberately contains hex LETTERS: an all-digit uuid is unchanged by
+#: `.upper()`, which would make the canonical-spelling test vacuous.
+TARGET_ID = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+OTHER_ID = "99999999-8888-7777-6666-555555555555"
+#: A real fingerprint, produced by the journal's own helper.
+FP = J.account_fingerprint(J.JournalMode.PAPER, "acct-test-0001")
+NOW = dt.datetime(2026, 9, 16, 12, 0, 0, tzinfo=dt.timezone.utc)
+LATER = dt.datetime(2026, 9, 16, 12, 0, 1, tzinfo=dt.timezone.utc)
+
+
+def prepared(**over):
+    kw = dict(journal_schema=JOURNAL_SCHEMA, cancel_id=CANCEL_ID,
+              target_broker_order_id=TARGET_ID, account_fingerprint=FP,
+              mode=JournalMode.PAPER, created_at=NOW, seq=1)
+    kw.update(over)
+    return CancelPreparedRecord(**kw)
+
+
+def transition(**over):
+    kw = dict(journal_schema=JOURNAL_SCHEMA, cancel_id=CANCEL_ID,
+              target_broker_order_id=TARGET_ID, seq=2,
+              prev_state=CancelJournalState.PREPARED,
+              state=CancelJournalState.ACKNOWLEDGED,
+              transition_at=LATER, last_observation=None)
+    kw.update(over)
+    return CancelTransitionRecord(**kw)
+
+
+# ---------------------------------------------------------------------------
+# CP1-CP20  Cancel PREPARED
+# ---------------------------------------------------------------------------
+
+class TestCancelPrepared:
+    def test_cp1_round_trip_is_exact(self):
+        rec = prepared()
+        payload = serialize_cancel_prepared(rec)
+        assert payload["record_type"] == "cancel_prepared"
+        assert deserialize_cancel_prepared(payload) == rec
+
+    def test_cp1b_the_payload_key_set_is_exactly_declared(self):
+        assert set(serialize_cancel_prepared(prepared())) == set(
+            CANCEL_PREPARED_KEYS)
+
+    @pytest.mark.parametrize("missing", sorted(CANCEL_PREPARED_KEYS))
+    def test_cp2_cp7_every_missing_key_is_fatal(self, missing):
+        """
+        A MISSING KEY WOULD MEAN DEFAULTING PART OF AN IDENTITY. Covers
+        cancel_id, target_broker_order_id, account provenance, mode,
+        created_at, seq, journal_schema and record_type in one sweep.
+        """
+        payload = serialize_cancel_prepared(prepared())
+        payload.pop(missing)
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_prepared(payload)
+
+    def test_cp8_an_unknown_extra_key_is_fatal(self):
+        payload = serialize_cancel_prepared(prepared())
+        payload["surprise"] = 1
+        with pytest.raises(JournalRecordError, match="cancel_prepared"):
+            deserialize_cancel_prepared(payload)
+
+    def test_cp9_a_wrong_record_type_is_refused(self):
+        payload = serialize_cancel_prepared(prepared())
+        payload["record_type"] = "prepared"
+        with pytest.raises(JournalRecordError, match="cancel_prepared"):
+            deserialize_cancel_prepared(payload)
+
+    @pytest.mark.parametrize("bad", [
+        "", "   ", "not-a-uuid", "3f2504e0-4f89-11d3-9a0c", 1, True, 1.5,
+        b"3f2504e0-4f89-11d3-9a0c-0305e82c3301", None,
+    ])
+    def test_cp10_malformed_cancel_id_is_refused(self, bad):
+        with pytest.raises(JournalRecordError, match="cancel_id"):
+            serialize_cancel_prepared(prepared(cancel_id=bad))
+
+    @pytest.mark.parametrize("bad", [
+        "", "   ", "not-a-uuid", "11111111-2222-3333-4444", 1, True, None,
+    ])
+    def test_cp11_malformed_target_uuid_is_refused(self, bad):
+        with pytest.raises(JournalRecordError,
+                           match="target_broker_order_id"):
+            serialize_cancel_prepared(prepared(target_broker_order_id=bad))
+
+    @pytest.mark.parametrize("spelling", [
+        TARGET_ID.upper(), "urn:uuid:" + TARGET_ID, "{" + TARGET_ID + "}",
+    ])
+    def test_cp12_a_noncanonical_uuid_spelling_is_refused(self, spelling):
+        """
+        TWO SPELLINGS MUST NOT BECOME TWO IDENTITIES. The stored text is
+        what is checksummed and compared, so a non-canonical spelling is
+        refused rather than silently rewritten.
+        """
+        with pytest.raises(JournalRecordError, match="CANONICAL"):
+            serialize_cancel_prepared(
+                prepared(target_broker_order_id=spelling))
+
+    def test_cp12b_an_arbitrary_object_with_dunder_str_is_refused(self):
+        class Sneaky:
+            def __str__(self):
+                return TARGET_ID
+
+        with pytest.raises(JournalRecordError):
+            serialize_cancel_prepared(
+                prepared(target_broker_order_id=Sneaky()))
+
+    def test_cp12c_a_str_subclass_is_refused(self):
+        class S(str):
+            pass
+
+        with pytest.raises(JournalRecordError):
+            serialize_cancel_prepared(
+                prepared(target_broker_order_id=S(TARGET_ID)))
+
+    @pytest.mark.parametrize("bad", [
+        "", "   ", "not-hex", FP[:-1], FP + "a", FP.upper(), 1, True, None,
+        " " + FP,
+    ])
+    def test_cp13_invalid_account_fingerprint_is_refused(self, bad):
+        with pytest.raises(JournalRecordError, match="account_fingerprint"):
+            serialize_cancel_prepared(prepared(account_fingerprint=bad))
+
+    def test_cp14_live_mode_is_refused(self):
+        """F17 protects PAPER only; a record must not be able to claim LIVE."""
+        with pytest.raises(JournalRecordError, match="PAPER"):
+            serialize_cancel_prepared(prepared(mode=JournalMode.LIVE))
+
+    @pytest.mark.parametrize("bad", ["paper", "live", 1, True, None])
+    def test_cp14b_a_raw_mode_value_is_not_a_mode(self, bad):
+        with pytest.raises(JournalRecordError):
+            serialize_cancel_prepared(prepared(mode=bad))
+
+    @pytest.mark.parametrize("bad", [
+        "2026-09-16T12:00:00", dt.datetime(2026, 9, 16, 12, 0), "nonsense",
+        1, None, True,
+    ])
+    def test_cp15_a_bad_timestamp_is_refused(self, bad):
+        with pytest.raises(JournalRecordError):
+            serialize_cancel_prepared(prepared(created_at=bad))
+
+    @pytest.mark.parametrize("bad", [0, -1, 1.5, True, "1", None])
+    def test_cp16_a_bad_seq_is_refused(self, bad):
+        with pytest.raises(JournalRecordError, match="seq"):
+            serialize_cancel_prepared(prepared(seq=bad))
+
+    def test_cp17_cp20_tampering_any_identity_field_changes_the_checksum(self):
+        """
+        CHECKSUM COVERAGE, PROVEN FIELD BY FIELD. `payload_checksum` digests
+        the whole canonical payload, so this asserts the real mechanism
+        rather than a hand-maintained field list.
+        """
+        base = serialize_cancel_prepared(prepared())
+        digest = J.payload_checksum(base)
+        for key, tampered in (
+                ("cancel_id", OTHER_ID),
+                ("target_broker_order_id", OTHER_ID),
+                ("record_type", "prepared"),
+                ("account_fingerprint", "0" * 32),
+                ("mode", "live"),
+                ("seq", 99),
+                ("created_at", LATER.isoformat()),
+                ("journal_schema", 2)):
+            mutated = dict(base)
+            mutated[key] = tampered
+            assert J.payload_checksum(mutated) != digest, key
+
+    def test_a_cancel_id_equal_to_the_target_is_refused(self):
+        """
+        Two different namespaces. Collapsing them would let a corrupted
+        record read as self-consistent.
+        """
+        with pytest.raises(JournalRecordError, match="namespaces"):
+            serialize_cancel_prepared(prepared(cancel_id=TARGET_ID))
+
+    def test_a_non_record_is_refused(self):
+        with pytest.raises(JournalRecordError):
+            serialize_cancel_prepared({"cancel_id": CANCEL_ID})
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_prepared(["not", "a", "mapping"])
+
+
+# ---------------------------------------------------------------------------
+# CT1-CT20  Cancel transition
+# ---------------------------------------------------------------------------
+
+class TestCancelTransition:
+    @pytest.mark.parametrize("state", [
+        CancelJournalState.ACKNOWLEDGED,
+        CancelJournalState.REJECTED,
+        CancelJournalState.AMBIGUOUS,
+        CancelJournalState.UNRESOLVED,
+    ])
+    def test_ct1_ct4_every_legal_outcome_round_trips(self, state):
+        rec = transition(state=state)
+        payload = serialize_cancel_transition(rec)
+        assert payload["record_type"] == "cancel_transition"
+        assert deserialize_cancel_transition(payload) == rec
+
+    def test_a_bounded_observation_round_trips(self):
+        obs = Observation(http_status=500, broker_code=None,
+                          exception_type="APIError", note=None)
+        rec = transition(state=CancelJournalState.AMBIGUOUS,
+                         last_observation=obs)
+        assert deserialize_cancel_transition(
+            serialize_cancel_transition(rec)) == rec
+
+    def test_ct_key_set_is_exactly_declared(self):
+        assert set(serialize_cancel_transition(transition())) == set(
+            CANCEL_TRANSITION_KEYS)
+
+    @pytest.mark.parametrize("missing", sorted(CANCEL_TRANSITION_KEYS))
+    def test_ct5_ct8_every_missing_key_is_fatal(self, missing):
+        payload = serialize_cancel_transition(transition())
+        payload.pop(missing)
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(payload)
+
+    @pytest.mark.parametrize("bad", ["prepared", "closed", "nope", None, 1])
+    def test_ct9_ct10_an_unknown_state_value_fails_closed(self, bad):
+        payload = serialize_cancel_transition(transition())
+        payload["state"] = bad
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(payload)
+
+    def test_ct11_an_illegal_transition_pair_is_refused(self):
+        """
+        Only PREPARED has outgoing edges in this slice. An outcome leaving
+        AMBIGUOUS would require cancel reconciliation, which does not exist.
+        """
+        with pytest.raises(JournalRecordError, match="legal cancellation"):
+            serialize_cancel_transition(transition(
+                prev_state=CancelJournalState.AMBIGUOUS,
+                state=CancelJournalState.ACKNOWLEDGED))
+
+    def test_ct11b_prepared_to_prepared_is_refused(self):
+        with pytest.raises(JournalRecordError, match="legal cancellation"):
+            serialize_cancel_transition(transition(
+                state=CancelJournalState.PREPARED))
+
+    def test_ct12_an_extra_key_is_fatal(self):
+        payload = serialize_cancel_transition(transition())
+        payload["extra"] = True
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(payload)
+
+    def test_ct13_a_wrong_record_type_is_refused(self):
+        payload = serialize_cancel_transition(transition())
+        payload["record_type"] = "transition"
+        with pytest.raises(JournalRecordError, match="cancel_transition"):
+            deserialize_cancel_transition(payload)
+
+    def test_ct14_ct17_tampering_changes_the_checksum(self):
+        base = serialize_cancel_transition(transition())
+        digest = J.payload_checksum(base)
+        for key, tampered in (
+                ("cancel_id", OTHER_ID),
+                ("target_broker_order_id", OTHER_ID),
+                ("seq", 77),
+                ("record_type", "transition"),
+                ("state", "rejected"),
+                ("prev_state", "ambiguous"),
+                ("transition_at", NOW.isoformat())):
+            mutated = dict(base)
+            mutated[key] = tampered
+            assert J.payload_checksum(mutated) != digest, key
+
+    def test_ct18_a_malformed_timestamp_is_refused(self):
+        payload = serialize_cancel_transition(transition())
+        payload["transition_at"] = "not-a-time"
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(payload)
+
+    def test_ct19_lookup_reported_absent_is_not_a_cancel_state(self):
+        """
+        EXCLUDED UNTIL THE PAPER PROBE PASSES. That state's reviewed
+        evidence is a 404 plus code 40410000 on an exact CLIENT-ORDER-ID
+        lookup; the by-id equivalent has not been probed, so it must not
+        become a durable cancel outcome.
+        """
+        assert not hasattr(CancelJournalState, "LOOKUP_REPORTED_ABSENT")
+        assert "lookup_reported_absent" not in {
+            s.value for s in CancelJournalState}
+        payload = serialize_cancel_transition(transition())
+        payload["state"] = "lookup_reported_absent"
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(payload)
+
+    def test_ct20_closed_is_not_a_cancel_state(self):
+        assert not hasattr(CancelJournalState, "CLOSED")
+        payload = serialize_cancel_transition(transition())
+        payload["state"] = "closed"
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(payload)
+
+    def test_the_transition_carries_no_broker_order_id_field(self):
+        """A cancellation creates no broker order, so no field may imply one."""
+        assert "broker_order_id" not in CancelTransitionRecord._fields
+        assert "broker_order_id" not in CANCEL_TRANSITION_KEYS
+
+
+# ---------------------------------------------------------------------------
+# State model
+# ---------------------------------------------------------------------------
+
+class TestCancelStateModel:
+    def test_the_enum_is_separate_from_the_submit_enum(self):
+        assert CancelJournalState is not JournalState
+        for member in CancelJournalState:
+            assert not isinstance(member, JournalState)
+
+    def test_the_five_states_are_exactly_these(self):
+        assert {s.value for s in CancelJournalState} == {
+            "prepared", "acknowledged", "rejected", "ambiguous", "unresolved"}
+
+    def test_only_prepared_has_outgoing_edges(self):
+        """
+        DELIBERATELY INCOMPLETE, NOT TERMINAL. The empty sets record that
+        cancel reconciliation does not exist yet, never that AMBIGUOUS is
+        finished.
+        """
+        assert cancel_legal_transitions(CancelJournalState.PREPARED) == (
+            frozenset({CancelJournalState.ACKNOWLEDGED,
+                       CancelJournalState.REJECTED,
+                       CancelJournalState.AMBIGUOUS,
+                       CancelJournalState.UNRESOLVED}))
+        for state in (CancelJournalState.ACKNOWLEDGED,
+                      CancelJournalState.REJECTED,
+                      CancelJournalState.AMBIGUOUS,
+                      CancelJournalState.UNRESOLVED):
+            assert cancel_legal_transitions(state) == frozenset()
+
+    def test_no_cancel_terminal_set_is_exported(self):
+        """
+        Deriving terminality from "no outgoing edges" would read AMBIGUOUS
+        as finished, which is the opposite of true. No such set exists.
+        """
+        for name in dir(R):
+            if "CANCEL" in name.upper() and "TERMINAL" in name.upper():
+                pytest.fail(f"a cancel terminal set was exported: {name}")
+
+    def test_every_state_is_reachable_from_prepared_or_is_prepared(self):
+        reachable = {CancelJournalState.PREPARED} | cancel_legal_transitions(
+            CancelJournalState.PREPARED)
+        assert reachable == set(CancelJournalState)
+
+
+# ---------------------------------------------------------------------------
+# X1-X6  Submit / cancel domain separation
+# ---------------------------------------------------------------------------
+
+class TestDomainSeparation:
+    @staticmethod
+    def _submit_payload():
+        from tests.conftest import entry_intent
+        rec = R.new_prepared_record(
+            entry_intent(), symbol="SPY", side=R.JournalSide.BUY,
+            order_type=R.JournalOrderType.LIMIT,
+            time_in_force=R.JournalTimeInForce.DAY,
+            qty=1.0, limit_price=100.0, created_at=NOW, seq=1)
+        return R.serialize_prepared(rec)
+
+    def test_x1_a_submit_prepared_cannot_parse_as_cancel_prepared(self):
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_prepared(self._submit_payload())
+
+    def test_x2_a_cancel_prepared_cannot_parse_as_submit_prepared(self):
+        with pytest.raises(JournalRecordError):
+            R.deserialize_prepared(serialize_cancel_prepared(prepared()))
+
+    def test_x3_a_submit_transition_cannot_parse_as_cancel_transition(self):
+        submit = R.serialize_transition(R.new_transition_record(
+            client_order_id="rt1-abcdefgh-en-1", seq=2,
+            prev_state=JournalState.PREPARED, state=JournalState.ACKNOWLEDGED,
+            transition_at=LATER, broker_order_id="b-1"))
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_transition(submit)
+
+    def test_x4_a_cancel_transition_cannot_parse_as_submit_transition(self):
+        with pytest.raises(JournalRecordError):
+            R.deserialize_transition(serialize_cancel_transition(transition()))
+
+    def test_x5_relabelling_record_type_alone_never_works(self):
+        """
+        Both directions, and both record families. Relabelling changes the
+        canonical payload, so it also breaks the checksum.
+        """
+        cancel = serialize_cancel_prepared(prepared())
+        relabelled = dict(cancel, record_type="prepared")
+        with pytest.raises(JournalRecordError):
+            R.deserialize_prepared(relabelled)
+        assert J.payload_checksum(relabelled) != J.payload_checksum(cancel)
+
+        submit = self._submit_payload()
+        relabelled = dict(submit, record_type="cancel_prepared")
+        with pytest.raises(JournalRecordError):
+            deserialize_cancel_prepared(relabelled)
+
+    def test_x6_same_cancel_id_different_target_is_a_different_record(self):
+        a = serialize_cancel_prepared(prepared())
+        b = serialize_cancel_prepared(prepared(target_broker_order_id=OTHER_ID))
+        assert a["cancel_id"] == b["cancel_id"]
+        assert a != b
+        assert J.payload_checksum(a) != J.payload_checksum(b)
+
+    def test_the_two_key_sets_are_disjoint_enough_to_never_collide(self):
+        assert CANCEL_PREPARED_KEYS != R.PREPARED_KEYS
+        assert CANCEL_TRANSITION_KEYS != R.TRANSITION_KEYS
+
+
+# ---------------------------------------------------------------------------
+# No fake submit semantics
+# ---------------------------------------------------------------------------
+
+class TestNoFakeSubmitFields:
+    FORBIDDEN = ("side", "qty", "notional", "order_type", "time_in_force",
+                 "limit_price", "client_order_id", "trade_id", "kind",
+                 "ordinal", "symbol", "id_schema")
+
+    @pytest.mark.parametrize("name", FORBIDDEN)
+    def test_cancel_prepared_has_no_submission_field(self, name):
+        assert name not in CancelPreparedRecord._fields, name
+        assert name not in CANCEL_PREPARED_KEYS, name
+        assert name not in serialize_cancel_prepared(prepared()), name
+
+    @pytest.mark.parametrize("name", FORBIDDEN)
+    def test_cancel_transition_has_no_submission_field(self, name):
+        assert name not in CancelTransitionRecord._fields, name
+        assert name not in CANCEL_TRANSITION_KEYS, name
+
+    def test_no_synthetic_default_could_satisfy_the_submit_record(self):
+        """
+        THE REASON THE FAMILIES ARE SEPARATE, stated as a test. The submit
+        record REQUIRES a side, an order type, a TIF and exactly one
+        positive qty/notional -- none of which a cancellation has.
+        """
+        for field in ("side", "order_type", "time_in_force"):
+            assert field in R.PREPARED_KEYS
+        assert "qty" in R.PREPARED_KEYS and "notional" in R.PREPARED_KEYS
+
+
+# ---------------------------------------------------------------------------
+# Provenance
+# ---------------------------------------------------------------------------
+
+class TestProvenance:
+    def test_p1_a_real_fingerprint_is_accepted(self):
+        rec = prepared(account_fingerprint=J.account_fingerprint(
+            J.JournalMode.PAPER, "another-account"))
+        assert deserialize_cancel_prepared(
+            serialize_cancel_prepared(rec)) == rec
+
+    def test_the_record_stores_the_fingerprint_not_a_raw_account_id(self):
+        """
+        No new identity material. The journal header already binds an
+        account by fingerprint; a cancel record repeats that derived value.
+        """
+        payload = serialize_cancel_prepared(prepared())
+        assert payload["account_fingerprint"] == FP
+        assert "acct-test-0001" not in str(payload)
+
+    def test_the_fingerprint_length_matches_the_journal_helper(self):
+        """The literal in the record module must not drift from its source."""
+        assert R._FINGERPRINT_HEX_LENGTH == J.FINGERPRINT_HEX_LENGTH
+        assert len(FP) == J.FINGERPRINT_HEX_LENGTH
+
+    def test_a_different_account_produces_a_different_record(self):
+        a = serialize_cancel_prepared(prepared())
+        b = serialize_cancel_prepared(prepared(
+            account_fingerprint=J.account_fingerprint(
+                J.JournalMode.PAPER, "different")))
+        assert J.payload_checksum(a) != J.payload_checksum(b)
+
+    def test_mode_is_stored_explicitly_as_well_as_in_the_header(self):
+        assert serialize_cancel_prepared(prepared())["mode"] == "paper"
+
+
+# ---------------------------------------------------------------------------
+# Unwired / isolation
+# ---------------------------------------------------------------------------
+
+class TestUnwired:
+    NEW_SYMBOLS = ("CancelJournalState", "CancelPreparedRecord",
+                   "CancelTransitionRecord", "CANCEL_LEGAL_TRANSITIONS",
+                   "CANCEL_PREPARED_KEYS", "CANCEL_TRANSITION_KEYS",
+                   "cancel_legal_transitions", "serialize_cancel_prepared",
+                   "deserialize_cancel_prepared",
+                   "serialize_cancel_transition",
+                   "deserialize_cancel_transition")
+
+    def test_no_production_module_references_the_cancel_record(self):
+        root = pathlib.Path("core")
+        users = []
+        for f in sorted(root.glob("*.py")):
+            if f.name == "mutation_journal_record.py":
+                continue
+            text = f.read_text()
+            for sym in self.NEW_SYMBOLS:
+                if sym in text:
+                    users.append((f.name, sym))
+        assert users == [], users
+
+    def test_the_journal_writer_cannot_append_a_cancel_record(self):
+        """
+        THE SAFETY ORDERING. An appendable-but-unreplayable durable record
+        is a restart hazard: a process could write bytes a later startup
+        cannot fold. Replay support lands before writer support.
+        """
+        public = [n for n in dir(J.MutationJournalWriter)
+                  if n.startswith("append")]
+        assert sorted(public) == ["append_prepared", "append_transition"], public
+
+    def test_replay_is_untouched_by_this_slice(self):
+        text = pathlib.Path("core/mutation_journal_replay.py").read_text()
+        for sym in self.NEW_SYMBOLS:
+            assert sym not in text, sym
+        assert "cancel_prepared" not in text
+        assert "cancel_transition" not in text
+
+    def test_the_cancel_code_uses_no_order_intent_machinery(self):
+        """
+        The MODULE imports `order_intent` for the SUBMIT record, which this
+        slice does not touch. What matters is that no cancel function or
+        type reaches any of it.
+        """
+        tree = ast.parse(pathlib.Path(
+            "core/mutation_journal_record.py").read_text())
+        forbidden = ("OrderIntent", "IntentKind", "encode_client_order_id",
+                     "new_intent", "CLIENT_ORDER_ID_SCHEMA")
+        checked = 0
+        for node in tree.body:
+            name = getattr(node, "name", "")
+            if not ("cancel" in name.lower() or "Cancel" in name):
+                continue
+            checked += 1
+            dumped = ast.dump(node)
+            for sym in forbidden:
+                assert sym not in dumped, f"{name} references {sym}"
+        assert checked >= 8, checked
+
+    def test_no_cancel_intent_kind_was_added(self):
+        from core.order_intent import IntentKind
+        assert not hasattr(IntentKind, "CANCEL")
+        assert "cancel" not in {k.value for k in IntentKind}
+
+    def test_journal_schema_was_not_bumped(self):
+        """Additive via record_type; the file envelope is unchanged."""
+        assert JOURNAL_SCHEMA == 1
+        assert J.JOURNAL_SCHEMA == 1
+
+    def test_the_cancel_code_generates_no_uuid_and_stays_pure(self):
+        """
+        `uuid` IS IMPORTED FOR PARSING ONLY. The record layer validates
+        canonical uuid TEXT; it must never MINT one. A generator here would
+        put randomness (and, for uuid1, the host MAC and clock) inside a
+        pure semantic model, and would also mean this module silently
+        deciding an identity its caller is responsible for supplying.
+        """
+        src = pathlib.Path("core/mutation_journal_record.py").read_text()
+        for generator in ("uuid1", "uuid3", "uuid4", "uuid5", "getnode"):
+            assert generator not in src, generator
+        tree = ast.parse(src)
+        called = {n.func.attr for n in ast.walk(tree)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        assert called & {"uuid1", "uuid3", "uuid4", "uuid5"} == set(), called
+
+    def test_the_module_still_owns_no_integrity_algorithm(self):
+        """
+        Storage integrity belongs to `mutation_journal`, not here. Pinned
+        alongside the cancel primitive because its provenance field is
+        DERIVED by that layer, which makes the boundary easy to blur.
+        """
+        src = pathlib.Path("core/mutation_journal_record.py").read_text()
+        for token in ("hashlib", "sha256", "md5", "crc32", "blake2"):
+            assert token not in src.lower(), token

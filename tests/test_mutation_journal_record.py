@@ -1312,8 +1312,13 @@ class TestHeaderModel:
 
 class TestPurity:
 
+    # `uuid` joined the allowlist with the cancel record primitive, which
+    # validates canonical uuid TEXT for `cancel_id` and
+    # `target_broker_order_id`. It is neither I/O, broker, clock nor hash:
+    # only `uuid.UUID(...)` PARSING is used, never a generator -- `test_97`
+    # bans the calls and the cancel suite pins that no uuid1/uuid4 appears.
     ALLOWED_IMPORTS = {"__future__", "datetime", "math", "enum", "typing",
-                       "core"}
+                       "core", "uuid"}
 
     def test_96_module_imports_no_io_or_broker_modules(self):
         """X/Y: proven from the AST, not from behaviour."""

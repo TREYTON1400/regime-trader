@@ -109,6 +109,7 @@ from __future__ import annotations
 
 import datetime as _datetime
 import math
+import uuid as _uuid
 from enum import Enum
 from typing import Any, Mapping, NamedTuple, Optional
 
@@ -153,6 +154,18 @@ __all__ = [
     "transitions_are_identical",
     "transitions_conflict",
     "prepared_records_conflict",
+    # -- cancel durable record primitive (F17) ------------------------------
+    "CancelJournalState",
+    "CANCEL_LEGAL_TRANSITIONS",
+    "CANCEL_PREPARED_KEYS",
+    "CANCEL_TRANSITION_KEYS",
+    "CancelPreparedRecord",
+    "CancelTransitionRecord",
+    "cancel_legal_transitions",
+    "serialize_cancel_prepared",
+    "deserialize_cancel_prepared",
+    "serialize_cancel_transition",
+    "deserialize_cancel_transition",
 ]
 
 
@@ -1535,3 +1548,516 @@ def prepared_records_conflict(a: PreparedRecord,
         or a.notional != b.notional
         or a.limit_price != b.limit_price
     )
+
+
+# ===========================================================================
+# CANCEL DURABLE RECORD PRIMITIVE (audit F17)
+# ===========================================================================
+#
+# WHY A SEPARATE FAMILY RATHER THAN A WIDER `PreparedRecord`. A cancellation
+# is not a submission, and the submit record's MANDATORY fields are the
+# proof: `side`, `order_type`, `time_in_force` and exactly one positive
+# `qty`/`notional` have NO truthful value for an operation that submits
+# nothing. Representing a cancel here would mean writing `side=buy`,
+# `qty=1`, `order_type=market` -- fabricated values in the one artifact an
+# operator reads after a crash, and the one a reconciler folds. Widening the
+# submit record to make those optional would instead weaken the validation
+# that protects real submissions. Both are worse than a second family, so
+# there is a second family.
+#
+# WHAT A CANCEL IS KEYED ON, AND WHY IT DIFFERS. A submission is keyed on a
+# `client_order_id` this process MINTS and SENDS, which is what makes an
+# exact by-client-id lookup possible afterwards. `DELETE /orders/{id}`
+# carries no client-supplied identifier at all, so nothing this process
+# generates ever reaches the venue. The authoritative handle is therefore
+# the VENUE's own `target_broker_order_id`, and `cancel_id` is a purely
+# LOCAL correlation key -- journal, logs and (later) permits. That asymmetry
+# is the single most important thing to understand about these records:
+# `cancel_id` carries NO claim that the broker ever saw it.
+#
+# UNWIRED, AND DELIBERATELY NOT APPENDABLE. This slice adds the datatypes
+# and their pure serializers only. `MutationJournalWriter` exposes
+# `append_prepared` and `append_transition` and keeps `_append_payload`
+# private, so no production path can persist a cancel record. That ordering
+# is intentional: an appendable-but-unreplayable durable record is a restart
+# hazard, because a process could write bytes that a later startup cannot
+# fold. Replay support is the next slice; writer support comes after it.
+
+
+class CancelJournalState(Enum):
+    """
+    The state of one CANCELLATION mutation, as recorded locally.
+
+    A SEPARATE ENUM FROM `JournalState`, and not for tidiness.
+    `JournalState.ACKNOWLEDGED` documents its evidence as *"the broker
+    returned an order object whose client_order_id matched"*. A cancel
+    returns no order object and has no client_order_id, so reusing that
+    member would either make its documented evidence rule false or force it
+    to be widened -- and widening it would weaken the contract that protects
+    submissions. A narrow second enum costs one type and keeps both honest.
+
+    THESE STATES DESCRIBE THE MUTATION, NEVER THE TARGET ORDER. This is the
+    distinction the whole cancel design turns on. `ACKNOWLEDGED` means the
+    venue definitively accepted the cancellation REQUEST. It does NOT mean
+    the target order is cancelled, dead, or unable to fill -- an order can
+    sit in `pending_cancel` and still fill. Establishing what happened to
+    the target is a READ against that order, and it belongs to a later
+    reconciliation slice, not to this record.
+
+    DELIBERATELY ABSENT, both of them:
+
+      * `LOOKUP_REPORTED_ABSENT` -- its reviewed evidence contract is a 404
+        carrying Alpaca code 40410000 on an exact CLIENT-ORDER-ID lookup.
+        The equivalent contract for `GET /orders/{id}` has NOT been probed
+        in PAPER, so making by-id absence a durable cancel state would put
+        an unverified claim in the journal. It is excluded until that probe
+        passes.
+      * `CLOSED` -- currently means "an acknowledged broker order reached a
+        broker-terminal status", i.e. a fact about the intent's OWN order.
+        A cancel has no order of its own, and overloading the token to mean
+        "the order this cancel targeted is now dead" would make one name
+        carry two different relationships.
+    """
+
+    #: This process durably committed to at most ONE cancellation attempt
+    #: against the target. Whether the broker was contacted is UNKNOWN from
+    #: this record alone, exactly as for a submission.
+    PREPARED = "prepared"
+
+    #: The venue definitively accepted the cancellation REQUEST. Says
+    #: nothing about the target order's resulting status.
+    ACKNOWLEDGED = "acknowledged"
+
+    #: The venue definitively refused the cancellation request, so it was
+    #: never applied. Not evidence that the target is gone, and not evidence
+    #: that it is alive.
+    REJECTED = "rejected"
+
+    #: An ambiguous outcome was OBSERVED -- 5xx, a timeout, a reset. The
+    #: cancellation may or may not have been applied.
+    AMBIGUOUS = "ambiguous"
+
+    #: Reconciliation was attempted and established nothing.
+    UNRESOLVED = "unresolved"
+
+
+#: The legal cancel transition graph, deliberately INCOMPLETE.
+#:
+#: READ THE ABSENCES CORRECTLY. Only `PREPARED` has outgoing edges. That is
+#: NOT a claim that `AMBIGUOUS` or `UNRESOLVED` are terminal -- they are the
+#: opposite, an outstanding obligation. It is that cancel RECONCILIATION
+#: does not exist yet, so this build knows of no evidence that could justify
+#: leaving them, and inventing edges for transitions nothing can currently
+#: produce would be guessing. The reconciliation slice adds them with the
+#: evidence rules that earn them.
+#:
+#: FOR THE SAME REASON THIS MODULE EXPORTS NO CANCEL "TERMINAL" SET. The
+#: submit side derives terminality from "has no outgoing edges", which would
+#: be actively wrong here and would read `AMBIGUOUS` as finished.
+CANCEL_LEGAL_TRANSITIONS: "Mapping[CancelJournalState, frozenset]" = {
+    CancelJournalState.PREPARED: frozenset({
+        CancelJournalState.ACKNOWLEDGED,
+        CancelJournalState.REJECTED,
+        CancelJournalState.AMBIGUOUS,
+        CancelJournalState.UNRESOLVED,
+    }),
+    CancelJournalState.ACKNOWLEDGED: frozenset(),
+    CancelJournalState.REJECTED: frozenset(),
+    CancelJournalState.AMBIGUOUS: frozenset(),
+    CancelJournalState.UNRESOLVED: frozenset(),
+}
+
+
+CANCEL_PREPARED_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "cancel_id", "target_broker_order_id",
+    "account_fingerprint", "mode", "created_at", "seq",
+})
+
+CANCEL_TRANSITION_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "cancel_id", "target_broker_order_id",
+    "seq", "prev_state", "state", "transition_at", "last_observation",
+})
+
+
+def cancel_legal_transitions(state: "CancelJournalState") -> frozenset:
+    """States reachable from *state* for a cancellation mutation."""
+    _require_member(state, CancelJournalState, "state")
+    return CANCEL_LEGAL_TRANSITIONS[state]
+
+
+def _require_canonical_uuid(value: object, field: str) -> str:
+    """
+    Require canonical lower-case uuid TEXT, or raise.
+
+    EXACT TYPE, NOT `isinstance`. A `str` subclass may override `__eq__`,
+    `__hash__` or `__str__`, so the value compared during reconciliation
+    need not be the value that was recorded -- and these two identifiers ARE
+    the record's identity. `bool` is rejected before anything else because
+    it is an `int` subclass. Nothing is ever coerced with `str()`.
+
+    CANONICAL, NOT MERELY PARSEABLE. `uuid.UUID` accepts upper case, braces
+    and a `urn:uuid:` prefix, all of which denote the same value but are
+    different TEXT -- and the stored text is what the storage layer digests
+    and what a reader compares. Storing a non-canonical spelling would let
+    one target order acquire two record identities, so the stored form must
+    already be the canonical one rather than being silently rewritten here.
+    """
+    if isinstance(value, bool) or type(value) is not str:
+        raise JournalRecordError(
+            f"{field} must be an exact str carrying a uuid, got "
+            f"{type(value).__name__}. Coercing an arbitrary object would "
+            f"let anything with a __str__ name a broker order."
+        )
+    try:
+        parsed = _uuid.UUID(value)
+    except Exception:
+        raise JournalRecordError(
+            f"{field} {value!r} is not a valid uuid. A malformed or "
+            f"truncated identifier would name a different order, or none."
+        ) from None
+    if str(parsed) != value:
+        raise JournalRecordError(
+            f"{field} {value!r} is not the CANONICAL spelling of that uuid "
+            f"({str(parsed)!r}). Two spellings of one order must not become "
+            f"two record identities."
+        )
+    return value
+
+
+def _require_account_fingerprint(value: object) -> str:
+    """
+    Require the journal's account fingerprint form.
+
+    THE FINGERPRINT, NOT THE ACCOUNT ID. `MutationJournal` binds a file to
+    an account by storing `account_fingerprint` -- a value DERIVED from the
+    mode and the account identity by `mutation_journal.account_fingerprint`
+    -- rather than the identifier itself, and that choice is deliberate. A
+    cancel record repeats the SAME derived value, so per-record provenance
+    costs no new identity material and can be compared directly against the
+    header a future reader already has. This module neither derives it nor
+    knows how it is derived; it validates the shape and stores the text.
+    """
+    if isinstance(value, bool) or type(value) is not str:
+        raise JournalRecordError(
+            f"account_fingerprint must be an exact str, got "
+            f"{type(value).__name__}."
+        )
+    if not value or value != value.strip():
+        raise JournalRecordError(
+            f"account_fingerprint {value!r} must be non-empty and carry no "
+            f"surrounding whitespace."
+        )
+    if len(value) != _FINGERPRINT_HEX_LENGTH or any(
+            c not in "0123456789abcdef" for c in value):
+        raise JournalRecordError(
+            f"account_fingerprint {value!r} is not {_FINGERPRINT_HEX_LENGTH} "
+            f"lower-case hex characters. It must be the value "
+            f"`account_fingerprint()` produces, never a raw account id."
+        )
+    return value
+
+
+#: Mirrors `mutation_journal.FINGERPRINT_HEX_LENGTH`. Duplicated as a literal
+#: rather than imported because `mutation_journal` imports THIS module, and
+#: importing back would create a cycle. A test pins the two together.
+_FINGERPRINT_HEX_LENGTH: int = 32
+
+
+def _require_paper_mode(value: object) -> "JournalMode":
+    """
+    Require `JournalMode.PAPER`.
+
+    F17 protects PAPER only, and a durable record that could CLAIM LIVE
+    would be a record asserting something this build must never do. LIVE is
+    refused at the record layer as well as above it, so no future caller can
+    produce one by accident.
+    """
+    _require_member(value, JournalMode, "mode")
+    if value is not JournalMode.PAPER:
+        raise JournalRecordError(
+            f"mode must be {JournalMode.PAPER!r} for a cancellation record, "
+            f"got {value!r}. F17 protects PAPER only."
+        )
+    return value
+
+
+class CancelPreparedRecord(NamedTuple):
+    """
+    One durable commitment to attempt ONE cancellation.
+
+    EXACTLY WHAT THIS RECORD ASSERTS, and nothing beyond it: this process
+    durably committed to making AT MOST ONE cancellation attempt against
+    broker order `target_broker_order_id`, under the account identified by
+    `account_fingerprint`, in PAPER mode. Whether the broker was contacted
+    is NOT knowable from this record -- that is the same crash-window
+    honesty `JournalState.PREPARED` carries for a submission.
+
+    IT DOES NOT ASSERT: that the broker was reached; that the cancellation
+    was accepted; that the target order is cancelled, dead or even exists;
+    that the target is still open; or that any retry is authorised.
+
+    WHAT IS ABSENT IS PART OF THE CONTRACT. There is no `side`, `qty`,
+    `notional`, `order_type`, `time_in_force`, `limit_price` or
+    `client_order_id`, because a cancellation has none of them and a record
+    that invented them would be lying in the one artifact a reconciler
+    trusts. There is also no `trade_id` and no `symbol`: neither is cancel
+    identity, a shutdown-time cancel may have no trade at all, and a future
+    reconciler that wants the symbol can read the target order for it.
+    """
+
+    journal_schema: int
+    #: LOCAL correlation identity, canonical uuid text. NEVER sent to the
+    #: broker -- `DELETE /orders/{id}` has nowhere to carry it -- so it has
+    #: strictly weaker evidentiary value than a submission's
+    #: `client_order_id` and must never be used to ask the venue anything.
+    cancel_id: str
+    #: The venue's own id for the order being cancelled: the authoritative
+    #: target, and the only handle a later reconciliation can read.
+    target_broker_order_id: str
+    account_fingerprint: str
+    mode: "JournalMode"
+    created_at: _datetime.datetime
+    seq: int
+
+
+class CancelTransitionRecord(NamedTuple):
+    """
+    One durable outcome for a cancellation mutation.
+
+    CARRIES THE TARGET ID, DELIBERATELY. The submit transition carries only
+    `client_order_id` because its `broker_order_id` is an OUTPUT -- the id
+    of the order the submission created. A cancellation creates nothing; its
+    target existed beforehand. Repeating `target_broker_order_id` here means
+    a corruption that re-points an outcome at a different order is detectable
+    from the record itself rather than only by cross-referencing the earlier
+    PREPARED, which is exactly the class of damage a journal exists to catch.
+
+    THERE IS NO `broker_order_id` FIELD, and that absence is the honest
+    naming: a cancel produces no broker order, so a field of that name could
+    only be read as one.
+    """
+
+    journal_schema: int
+    cancel_id: str
+    target_broker_order_id: str
+    seq: int
+    prev_state: CancelJournalState
+    state: CancelJournalState
+    transition_at: _datetime.datetime
+    #: Bounded diagnostics only, reusing the submit side's `Observation`.
+    #: Evidence for an operator, never part of identity.
+    last_observation: Optional[Observation] = None
+
+
+def _enum_from_value(raw: object, enum_cls: type, field: str):
+    """
+    Rebuild an enum member from its STORED VALUE, or raise.
+
+    Mirrors the submit deserializers' local `_state` closure rather than
+    replacing it: those live inside reviewed, pushed code and are not
+    touched by this slice. An unknown value fails closed -- a record written
+    by a newer build must not be silently reinterpreted by an older one.
+    """
+    try:
+        return enum_cls(raw)
+    except ValueError as exc:
+        raise JournalRecordError(
+            f"{field} {raw!r} is not a known {enum_cls.__name__} value "
+            f"({sorted(m.value for m in enum_cls)}). Unknown values fail "
+            f"closed."
+        ) from exc
+
+
+def _observation_from_raw(raw: object) -> Optional[Observation]:
+    """
+    Rebuild a bounded diagnostic `Observation`, or None.
+
+    Reuses the submit side's `Observation` and its exact-key rule, so one
+    diagnostic shape covers both record families and broker text cannot be
+    parked in a cancel record any more freely than in a submission's.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise JournalRecordError(
+            f"last_observation must be a mapping or None, got {raw!r} of "
+            f"type {type(raw).__name__}."
+        )
+    _require_exact_keys(raw, OBSERVATION_KEYS, "observation")
+    return _validate_observation(Observation(
+        http_status=raw.get("http_status"),
+        broker_code=raw.get("broker_code"),
+        exception_type=raw.get("exception_type"),
+        note=raw.get("note"),
+    ))
+
+
+def _validate_cancel_prepared(record: "CancelPreparedRecord") -> None:
+    """Validate every field of a cancel PREPARED record, or raise."""
+    if not isinstance(record, CancelPreparedRecord):
+        raise JournalRecordError(
+            f"record must be a CancelPreparedRecord, got {record!r} of type "
+            f"{type(record).__name__}."
+        )
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_canonical_uuid(record.cancel_id, "cancel_id")
+    _require_canonical_uuid(record.target_broker_order_id,
+                            "target_broker_order_id")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_utc(record.created_at, "created_at")
+    _require_positive_int(record.seq, "seq")
+    if record.cancel_id == record.target_broker_order_id:
+        raise JournalRecordError(
+            "cancel_id and target_broker_order_id are the same value. The "
+            "local correlation id and the venue's order id are different "
+            "namespaces, and collapsing them would let a corrupted record "
+            "read as self-consistent."
+        )
+
+
+def _validate_cancel_transition(record: "CancelTransitionRecord") -> None:
+    """Validate every field of a cancel transition record, or raise."""
+    if not isinstance(record, CancelTransitionRecord):
+        raise JournalRecordError(
+            f"record must be a CancelTransitionRecord, got {record!r} of "
+            f"type {type(record).__name__}."
+        )
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_canonical_uuid(record.cancel_id, "cancel_id")
+    _require_canonical_uuid(record.target_broker_order_id,
+                            "target_broker_order_id")
+    _require_positive_int(record.seq, "seq")
+    _require_member(record.prev_state, CancelJournalState, "prev_state")
+    _require_member(record.state, CancelJournalState, "state")
+    _require_utc(record.transition_at, "transition_at")
+    _validate_observation(record.last_observation)
+    if record.state not in CANCEL_LEGAL_TRANSITIONS[record.prev_state]:
+        raise JournalRecordError(
+            f"{record.prev_state.value} -> {record.state.value} is not a "
+            f"legal cancellation transition. An edge absent from "
+            f"CANCEL_LEGAL_TRANSITIONS fails loudly rather than being "
+            f"assumed: cancel reconciliation does not exist yet, so no "
+            f"evidence can currently justify leaving a non-PREPARED state."
+        )
+
+
+def serialize_cancel_prepared(record: "CancelPreparedRecord") -> dict:
+    """
+    Render a cancel PREPARED record as JSON-compatible primitives.
+
+    Enums become their VALUES and the timestamp becomes ISO-8601, matching
+    the submit serializers exactly, so one canonicalisation rule covers
+    every record type in the file. The storage layer digests this WHOLE
+    mapping, which is why every field here -- `cancel_id`,
+    `target_broker_order_id`, provenance, `seq`, `record_type` -- is covered
+    against tampering without this module making any per-field decision, and
+    without this module choosing or naming an integrity algorithm.
+    """
+    _validate_cancel_prepared(record)
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "cancel_prepared",
+        "cancel_id": record.cancel_id,
+        "target_broker_order_id": record.target_broker_order_id,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "created_at": record.created_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_cancel_prepared(
+        mapping: Mapping[str, Any]) -> "CancelPreparedRecord":
+    """
+    Rebuild a `CancelPreparedRecord` from stored primitives.
+
+    EXACT KEYS, BOTH WAYS. A missing key and an unknown key are equally
+    fatal: the first would mean defaulting part of an identity, the second
+    that the writer knew something this reader does not. Neither may be
+    tolerated silently in a record that authorises a broker mutation.
+    """
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored cancel_prepared record must be a mapping, got "
+            f"{type(mapping).__name__}."
+        )
+    record_type = mapping.get("record_type")
+    if record_type != "cancel_prepared":
+        raise JournalRecordError(
+            f"record_type must be 'cancel_prepared', got {record_type!r}. A "
+            f"submission record must never parse as a cancellation."
+        )
+    _require_exact_keys(mapping, CANCEL_PREPARED_KEYS, "cancel_prepared")
+    record = CancelPreparedRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        cancel_id=_require_canonical_uuid(mapping["cancel_id"], "cancel_id"),
+        target_broker_order_id=_require_canonical_uuid(
+            mapping["target_broker_order_id"], "target_broker_order_id"),
+        account_fingerprint=_require_account_fingerprint(
+            mapping["account_fingerprint"]),
+        mode=_require_paper_mode(
+            _enum_from_value(mapping["mode"], JournalMode, "mode")),
+        created_at=_parse_utc(mapping["created_at"], "created_at"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+    )
+    _validate_cancel_prepared(record)
+    return record
+
+
+def serialize_cancel_transition(record: "CancelTransitionRecord") -> dict:
+    """Render a cancel transition record as JSON-compatible primitives."""
+    _validate_cancel_transition(record)
+    observation = record.last_observation
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "cancel_transition",
+        "cancel_id": record.cancel_id,
+        "target_broker_order_id": record.target_broker_order_id,
+        "seq": record.seq,
+        "prev_state": record.prev_state.value,
+        "state": record.state.value,
+        "transition_at": record.transition_at.isoformat(),
+        "last_observation": (
+            None if observation is None else {
+                "http_status": observation.http_status,
+                "broker_code": observation.broker_code,
+                "exception_type": observation.exception_type,
+                "note": observation.note,
+            }
+        ),
+    }
+
+
+def deserialize_cancel_transition(
+        mapping: Mapping[str, Any]) -> "CancelTransitionRecord":
+    """Rebuild a `CancelTransitionRecord` from stored primitives."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored cancel_transition record must be a mapping, got "
+            f"{type(mapping).__name__}."
+        )
+    record_type = mapping.get("record_type")
+    if record_type != "cancel_transition":
+        raise JournalRecordError(
+            f"record_type must be 'cancel_transition', got {record_type!r}."
+        )
+    _require_exact_keys(mapping, CANCEL_TRANSITION_KEYS, "cancel_transition")
+    record = CancelTransitionRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        cancel_id=_require_canonical_uuid(mapping["cancel_id"], "cancel_id"),
+        target_broker_order_id=_require_canonical_uuid(
+            mapping["target_broker_order_id"], "target_broker_order_id"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+        prev_state=_enum_from_value(
+            mapping["prev_state"], CancelJournalState, "prev_state"),
+        state=_enum_from_value(
+            mapping["state"], CancelJournalState, "state"),
+        transition_at=_parse_utc(mapping["transition_at"], "transition_at"),
+        last_observation=_observation_from_raw(
+            mapping["last_observation"]),
+    )
+    _validate_cancel_transition(record)
+    return record
