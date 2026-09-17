@@ -539,11 +539,24 @@ class TestUnwired:
                    "serialize_cancel_transition",
                    "deserialize_cancel_transition")
 
-    def test_no_production_module_references_the_cancel_record(self):
+    #: The ONE sanctioned consumer, added by the cancel REPLAY slice. Replay
+    #: reconstructs history from bytes already on disk; it cannot write one.
+    #: Every other production module must still be free of these symbols.
+    SANCTIONED_CONSUMERS = {"mutation_journal_record.py",
+                            "mutation_journal_replay.py"}
+
+    def test_only_replay_references_the_cancel_record(self):
+        """
+        WAS "nothing references it", NOW "only replay does". The change is
+        deliberate and is the whole point of the replay slice: a durable
+        record a reader cannot fold is a restart hazard. The guard did not
+        weaken -- it still fails for the writer, the runtime, the executor,
+        the boundary and everything else.
+        """
         root = pathlib.Path("core")
         users = []
         for f in sorted(root.glob("*.py")):
-            if f.name == "mutation_journal_record.py":
+            if f.name in self.SANCTIONED_CONSUMERS:
                 continue
             text = f.read_text()
             for sym in self.NEW_SYMBOLS:
@@ -561,12 +574,26 @@ class TestUnwired:
                   if n.startswith("append")]
         assert sorted(public) == ["append_prepared", "append_transition"], public
 
-    def test_replay_is_untouched_by_this_slice(self):
+    def test_replay_consumes_the_record_but_cannot_produce_one(self):
+        """
+        Replay now folds both cancel record types. It must do so through the
+        record layer's own parsers rather than re-implementing them, and it
+        must gain no ability to serialise or append one.
+        """
         text = pathlib.Path("core/mutation_journal_replay.py").read_text()
-        for sym in self.NEW_SYMBOLS:
-            assert sym not in text, sym
-        assert "cancel_prepared" not in text
-        assert "cancel_transition" not in text
+        tree = ast.parse(text)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                imported.update(a.name for a in node.names)
+        assert "deserialize_cancel_prepared" in imported
+        assert "deserialize_cancel_transition" in imported
+        # CHECKED AS NAMES, NOT SUBSTRINGS: "deserialize_cancel_prepared"
+        # CONTAINS "serialize_cancel_prepared", so a substring ban would
+        # fail on the very import that makes replay correct.
+        assert "serialize_cancel_prepared" not in imported
+        assert "serialize_cancel_transition" not in imported
+        assert "append_cancel" not in text
 
     def test_the_cancel_code_uses_no_order_intent_machinery(self):
         """

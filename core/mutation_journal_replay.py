@@ -106,9 +106,14 @@ from core.mutation_journal import (
 from core.mutation_journal_record import (
     RECONCILIATION_STATES,
     TERMINAL_STATES,
+    CANCEL_LEGAL_TRANSITIONS,
+    CancelJournalState,
+    CancelPreparedRecord,
     JournalState,
     PreparedRecord,
     JournalRecordError,
+    deserialize_cancel_prepared,
+    deserialize_cancel_transition,
     deserialize_prepared,
     deserialize_transition,
     prepared_records_conflict,
@@ -123,6 +128,8 @@ __all__ = [
     "JournalTailDamageError",
     "TailDamage",
     "IntentReplayState",
+    "CancelReplayState",
+    "CANCEL_RECONCILIATION_STATES",
     "ReplayResult",
     "ResumedJournal",
     "ENVELOPE_KEYS",
@@ -267,6 +274,65 @@ class IntentReplayState(NamedTuple):
     transition_count: int
 
 
+#: Cancel states whose truth is NOT ESTABLISHED and which therefore remain an
+#: outstanding reconciliation obligation.
+#:
+#: LISTED EXPLICITLY, NEVER DERIVED FROM "no outgoing edges". The cancel
+#: transition graph is deliberately incomplete -- only `PREPARED` has
+#: successors, because cancel reconciliation is not designed yet -- so the
+#: submit side's rule ("terminal == nothing onward") would classify
+#: `AMBIGUOUS` and `UNRESOLVED` as finished, which is the exact opposite of
+#: what they mean. Writing the three states out is the only honest form.
+#:
+#: `ACKNOWLEDGED` and `REJECTED` are ABSENT because the MUTATION is settled:
+#: the venue definitively accepted or definitively refused the cancellation
+#: request. That says nothing about the target order, and this module does
+#: not claim otherwise -- see `CancelReplayState`.
+CANCEL_RECONCILIATION_STATES: frozenset = frozenset({
+    CancelJournalState.PREPARED,
+    CancelJournalState.AMBIGUOUS,
+    CancelJournalState.UNRESOLVED,
+})
+
+
+class CancelReplayState(NamedTuple):
+    """
+    One cancellation mutation's reconstructed local state.
+
+    MUTATION HISTORY ONLY, AND THE OMISSIONS ARE THE CONTRACT. This records
+    what the journal says about the CANCELLATION REQUEST: which target it
+    named, under which account and mode, and how far the mutation got. It
+    records nothing about the TARGET ORDER, because the journal contains
+    nothing about it -- there is no `target_terminal`, no `order_cancelled`,
+    no `retry_allowed`, no `remaining_qty` and no `filled_qty`, and none may
+    be added from these records. Establishing what happened to the target is
+    a READ against that order, and it belongs to a reconciliation slice that
+    does not exist.
+
+    `state is ACKNOWLEDGED` therefore means the venue accepted the REQUEST,
+    never that the order is dead. An order can sit in `pending_cancel` and
+    still fill.
+
+    IMMUTABLE, like `IntentReplayState`, so a caller cannot edit reconstructed
+    history instead of appending a record to the journal.
+    """
+
+    cancel_id: str
+    #: The venue's id for the order this cancellation names. Fixed by the
+    #: PREPARED record and immutable thereafter; every later transition must
+    #: repeat it exactly.
+    target_broker_order_id: str
+    #: Provenance carried by the PREPARED record and cross-checked against
+    #: the journal header at fold time.
+    account_fingerprint: str
+    mode: str
+    state: CancelJournalState
+    prepared_seq: int
+    last_seq: int
+    transition_count: int
+    last_observation: Optional[object] = None
+
+
 class ReplayResult(NamedTuple):
     """
     What an existing journal's verified bytes establish.
@@ -290,6 +356,35 @@ class ReplayResult(NamedTuple):
     reconciliation: Tuple[str, ...]
     terminal: Tuple[str, ...]
     acknowledged: Tuple[str, ...]
+    #: Reconstructed CANCELLATION mutations, keyed by `cancel_id`. Appended
+    #: with a default so every existing constructor -- production and test --
+    #: keeps working unchanged, and a journal with no cancel records produces
+    #: an empty mapping rather than a new failure mode.
+    cancel_states: Mapping[str, "CancelReplayState"] = MappingProxyType({})
+    #: The `cancel_id`s whose MUTATION outcome is unresolved.
+    #:
+    #: A SEPARATE TUPLE FROM `reconciliation`, DELIBERATELY. That one is
+    #: consumed by `MutationReplayEligibilityGate` and surfaced as
+    #: `blocking_client_order_ids`, whose contract says those strings
+    #: "address real broker orders". A `cancel_id` does not -- it is a
+    #: journal-local correlation id the venue never sees -- so mixing the two
+    #: would make that field's own documentation false. See
+    #: `mutation_reconciliation_required` for the combined question, and the
+    #: slice notes for why the gate does not consume this yet.
+    cancel_reconciliation: Tuple[str, ...] = ()
+
+    @property
+    def mutation_reconciliation_required(self) -> bool:
+        """
+        Does ANY mutation identity -- submission or cancellation -- still owe
+        a reconciliation?
+
+        THE COMBINED QUESTION, ANSWERED IN ONE PLACE. A cancel outcome can be
+        unresolved while every submission is settled, and that is still a
+        journal this process must not mutate from. No cancel state can make
+        an unresolved submission look safe: this is an OR, never a vote.
+        """
+        return bool(self.reconciliation) or bool(self.cancel_reconciliation)
 
 
 class ResumedJournal(NamedTuple):
@@ -646,8 +741,127 @@ def _deserialize(deserializer, payload, offset: int, what: str):
         ) from exc
 
 
+def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
+                          offset: int, *, header_fingerprint: str,
+                          header_mode_value: str) -> None:
+    """
+    Fold one `cancel_prepared` record, or raise.
+
+    PROVENANCE IS CROSS-CHECKED HERE, AND THIS IS THE EARLIEST PLACE IT CAN
+    BE. The record repeats `account_fingerprint` and `mode` specifically so a
+    reader can catch a record that does not belong to the journal holding it,
+    and replay is the first layer that holds BOTH the record and the header.
+    Deferring the comparison to a future writer would leave the repeated
+    fields inert for every byte already on disk -- which is precisely the
+    case a journal exists to police. A mismatch is corruption or a
+    cross-account splice, and either way nothing downstream may proceed.
+
+    COMPARED BY WIRE VALUE, NOT BY ENUM IDENTITY. `JournalMode` is defined
+    twice in this codebase -- once here in the record layer and once in the
+    storage layer -- as two distinct classes with equal members. Replay holds
+    the storage layer's; the record carries the record layer's. Comparing
+    `.value` strings sidesteps that entirely and needs no consolidation,
+    which is why this slice does not touch the duplication.
+    """
+    record = _deserialize(deserialize_cancel_prepared, payload,
+                          offset, "cancel_prepared")
+    if record.account_fingerprint != header_fingerprint:
+        raise JournalIntegrityError(
+            f"cancel_prepared at offset {offset} carries account "
+            f"fingerprint {record.account_fingerprint!r}, but this journal's "
+            f"header binds it to {header_fingerprint!r}. A cancellation "
+            f"record naming a different account is refused: the record "
+            f"repeats provenance so exactly this can be caught."
+        )
+    if record.mode.value != header_mode_value:
+        raise JournalIntegrityError(
+            f"cancel_prepared at offset {offset} claims mode "
+            f"{record.mode.value!r}, but this journal's header is "
+            f"{header_mode_value!r}."
+        )
+    existing = cancels.get(record.cancel_id)
+    if existing is not None:
+        raise JournalIntegrityError(
+            f"DUPLICATE cancel_prepared for {record.cancel_id!r} at offset "
+            f"{offset} (already prepared at seq {existing.prepared_seq} "
+            f"against target {existing.target_broker_order_id!r}, this one "
+            f"names {record.target_broker_order_id!r}). Refused whether or "
+            f"not the two agree: a second PREPARED asserts that a second "
+            f"cancellation was prepared under an identity that already had "
+            f"one, and collapsing that would hide duplicate-mutation "
+            f"evidence. There is no reopen."
+        )
+    cancels[record.cancel_id] = CancelReplayState(
+        cancel_id=record.cancel_id,
+        target_broker_order_id=record.target_broker_order_id,
+        account_fingerprint=record.account_fingerprint,
+        mode=record.mode.value,
+        state=CancelJournalState.PREPARED,
+        prepared_seq=record.seq,
+        last_seq=record.seq,
+        transition_count=0,
+    )
+
+
+def _fold_cancel_transition(cancels: dict, payload: Mapping[str, Any],
+                            offset: int) -> None:
+    """
+    Fold one `cancel_transition` record, or raise.
+
+    THREE INDEPENDENT CHECKS, AND EACH CATCHES A DIFFERENT CORRUPTION. The
+    identity must already be prepared -- an outcome for a cancellation this
+    journal never committed to is not history, it is a fabricated one. The
+    target must match the PREPARED record's exactly, which is the reason that
+    field is repeated on every transition rather than being looked up. And
+    `prev_state` must equal the state replay actually holds, so a stale or
+    forked outcome cannot be applied as though it followed.
+
+    The record layer already refuses an illegal PAIR; this refuses an illegal
+    PLACE for a legal pair, which is a different fact and not implied by it.
+    """
+    record = _deserialize(deserialize_cancel_transition, payload,
+                          offset, "cancel_transition")
+    current = cancels.get(record.cancel_id)
+    if current is None:
+        raise JournalIntegrityError(
+            f"cancel_transition at offset {offset} names {record.cancel_id!r}, "
+            f"which has no cancel_prepared in this journal. An outcome "
+            f"without a durable commitment is refused rather than "
+            f"synthesised: nothing here may invent the PREPARED that would "
+            f"make it legal."
+        )
+    if record.target_broker_order_id != current.target_broker_order_id:
+        raise JournalIntegrityError(
+            f"cancel_transition at offset {offset} for {record.cancel_id!r} "
+            f"names target {record.target_broker_order_id!r}, but its "
+            f"cancel_prepared named {current.target_broker_order_id!r}. A "
+            f"cancellation's target is immutable once prepared."
+        )
+    if record.prev_state is not current.state:
+        raise JournalIntegrityError(
+            f"cancel_transition at offset {offset} for {record.cancel_id!r} "
+            f"claims a previous state of {record.prev_state.value!r}, but "
+            f"replay holds {current.state.value!r}. Never repaired toward "
+            f"what probably happened: a stale or forked outcome is refused."
+        )
+    if record.state not in CANCEL_LEGAL_TRANSITIONS[current.state]:
+        raise JournalIntegrityError(
+            f"cancel_transition at offset {offset} for {record.cancel_id!r} "
+            f"moves {current.state.value} -> {record.state.value}, which is "
+            f"not a legal cancellation transition."
+        )
+    cancels[record.cancel_id] = current._replace(
+        state=record.state,
+        last_seq=record.seq,
+        transition_count=current.transition_count + 1,
+        last_observation=record.last_observation,
+    )
+
+
 def _fold_record(intents: dict, payload: Mapping[str, Any],
-                 offset: int) -> None:
+                 offset: int, *, cancels: dict,
+                 header_fingerprint: str,
+                 header_mode_value: str) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -765,6 +979,19 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
         )
         return
 
+    if record_type == "cancel_prepared":
+        _fold_cancel_prepared(cancels, payload, offset,
+                              header_fingerprint=header_fingerprint,
+                              header_mode_value=header_mode_value)
+        return
+
+    if record_type == "cancel_transition":
+        _fold_cancel_transition(cancels, payload, offset)
+        return
+
+    # UNCHANGED, AND STILL THE LAST WORD. Two known types were added above by
+    # NAME; nothing became permissive, and an unrecognised record_type still
+    # fails closed rather than being skipped.
     raise JournalIntegrityError(
         f"record at offset {offset} has unknown record_type "
         f"{record_type!r}."
@@ -1016,6 +1243,11 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         #: Replay has no external side effects, so there is nothing to roll
         #: back.
         intents: dict = {}
+        #: Cancellation mutations, folded alongside submissions from the ONE
+        #: global sequence. A separate accumulator, not a separate stream:
+        #: the two families share the journal's ordering and must never leak
+        #: into each other's map.
+        cancels: dict = {}
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1051,7 +1283,10 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                 # raise from inside this loop today and their precedence is
                 # deliberately left alone.
                 try:
-                    _fold_record(intents, payload, offset)
+                    _fold_record(
+                        intents, payload, offset, cancels=cancels,
+                        header_fingerprint=expected_fingerprint,
+                        header_mode_value=mode.value)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1099,6 +1334,10 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             acknowledged=tuple(sorted(
                 cid for cid, s in intents.items()
                 if s.state is JournalState.ACKNOWLEDGED)),
+            cancel_states=MappingProxyType(dict(cancels)),
+            cancel_reconciliation=tuple(sorted(
+                cid for cid, c in cancels.items()
+                if c.state in CANCEL_RECONCILIATION_STATES)),
         )
 
         if tail is not None:

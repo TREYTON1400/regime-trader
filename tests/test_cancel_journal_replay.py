@@ -1,0 +1,578 @@
+"""
+tests/test_cancel_journal_replay.py — replaying CANCELLATION records (F17).
+
+WHAT THIS PINS. Replay now reconstructs cancellation mutations from durable
+bytes, and the single most important property is what it REFUSES to conclude:
+a cancel record says what happened to the cancellation REQUEST and nothing
+about the target order. `ACKNOWLEDGED` means the venue accepted the request,
+never that the order is dead -- an order can sit in `pending_cancel` and still
+fill. `TestTargetTerminalityFirewall` pins that no field, flag or tuple in
+this layer can be read as a claim about the target.
+
+THE SECOND PROPERTY IS FAMILY ISOLATION. Submissions and cancellations share
+one journal and one sequence but must never leak into each other's map, and a
+journal written before cancellations existed must replay byte-identically.
+
+STILL NOT WRITABLE. `MutationJournalWriter` exposes only `append_prepared`
+and `append_transition`, so no production path can emit these records; the
+tests frame them directly. That ordering is deliberate -- replay lands before
+the writer, never after.
+
+Fully offline: journals are built in temp dirs with the real framing helpers.
+No broker, no network, no production journal path.
+"""
+import os
+import socket
+import stat
+import tempfile
+import uuid
+
+import pytest
+
+import core.mutation_journal as J
+import core.mutation_journal_record as R
+import core.mutation_journal_replay as RP
+from core.mutation_journal_replay import (
+    CANCEL_RECONCILIATION_STATES,
+    CancelReplayState,
+    JournalIntegrityError,
+)
+from core.order_intent import IntentKind, encode_client_order_id, new_intent
+
+import datetime as dt
+
+ACCOUNT = "acct-cancel-replay-0001"
+NOW = dt.datetime(2026, 9, 16, 12, 0, 0, tzinfo=dt.timezone.utc)
+TRADE = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+CID_A = "11111111-2222-4333-8444-555555555555"
+CID_B = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+TARGET_A = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+TARGET_B = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    def _boom(*a, **k):
+        raise AssertionError("this suite must not reach the network")
+    monkeypatch.setattr(socket.socket, "connect", _boom, raising=False)
+    monkeypatch.setattr(socket, "create_connection", _boom, raising=False)
+    yield
+
+
+# ---------------------------------------------------------------------------
+# Journal construction
+# ---------------------------------------------------------------------------
+
+def fingerprint(account=ACCOUNT, mode=None):
+    return J.account_fingerprint(mode or J.JournalMode.PAPER, account)
+
+
+def header(fp=None, mode="paper"):
+    return {"journal_schema": 1, "id_schema": R.CLIENT_ORDER_ID_SCHEMA,
+            "record_type": "header", "mode": mode,
+            "account_fingerprint": fp if fp is not None else fingerprint(),
+            "seq": J.HEADER_SEQ}
+
+
+def cancel_prepared(seq, cancel_id=CID_A, target=TARGET_A, fp=None,
+                    mode=None):
+    return R.serialize_cancel_prepared(R.CancelPreparedRecord(
+        journal_schema=1, cancel_id=cancel_id, target_broker_order_id=target,
+        account_fingerprint=fp if fp is not None else fingerprint(),
+        mode=mode or R.JournalMode.PAPER, created_at=NOW, seq=seq))
+
+
+def cancel_transition(seq, state, prev=R.CancelJournalState.PREPARED,
+                      cancel_id=CID_A, target=TARGET_A, observation=None):
+    return R.serialize_cancel_transition(R.CancelTransitionRecord(
+        journal_schema=1, cancel_id=cancel_id, target_broker_order_id=target,
+        seq=seq, prev_state=prev, state=state, transition_at=NOW,
+        last_observation=observation))
+
+
+def submit_pair(seq, kind=IntentKind.ENTRY):
+    intent = new_intent(TRADE, kind, 1)
+    rec = R.new_prepared_record(
+        intent, symbol="SPY", side=R.JournalSide.BUY,
+        order_type=R.JournalOrderType.LIMIT,
+        time_in_force=R.JournalTimeInForce.DAY, qty=1.0, limit_price=100.0,
+        created_at=NOW, seq=seq)
+    cid = encode_client_order_id(intent)
+    trans = R.serialize_transition(R.new_transition_record(
+        client_order_id=cid, seq=seq + 1,
+        prev_state=R.JournalState.PREPARED,
+        state=R.JournalState.ACKNOWLEDGED, transition_at=NOW,
+        broker_order_id="b-1"))
+    return R.serialize_prepared(rec), trans, cid
+
+
+def build(records, account=ACCOUNT, mode=None):
+    """Frame *records* into a real journal file and return its path."""
+    d = tempfile.mkdtemp()
+    os.chmod(d, 0o700)
+    p = os.path.join(d, "journal.jsonl")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        for rec in records:
+            os.write(fd, J.frame_record(rec))
+    finally:
+        os.close(fd)
+    os.chmod(p, 0o600)
+    return p
+
+
+def replay(records, account=ACCOUNT, mode=None):
+    p = build(records)
+    resumed = RP.resume_journal(path=p, mode=mode or J.JournalMode.PAPER,
+                                account_id=account)
+    try:
+        return resumed.result
+    finally:
+        try:
+            resumed.writer.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# R1-R5  Happy histories
+# ---------------------------------------------------------------------------
+
+class TestCancelHistories:
+    def test_r1_prepared_only(self):
+        res = replay([header(), cancel_prepared(2)])
+        st = res.cancel_states[CID_A]
+        assert isinstance(st, CancelReplayState)
+        assert st.state is R.CancelJournalState.PREPARED
+        assert st.target_broker_order_id == TARGET_A
+        assert st.account_fingerprint == fingerprint()
+        assert st.mode == "paper"
+        assert (st.prepared_seq, st.last_seq, st.transition_count) == (2, 2, 0)
+        assert res.cancel_reconciliation == (CID_A,)
+        assert res.mutation_reconciliation_required is True
+
+    @pytest.mark.parametrize("state,reconciles", [
+        (R.CancelJournalState.ACKNOWLEDGED, False),
+        (R.CancelJournalState.REJECTED, False),
+        (R.CancelJournalState.AMBIGUOUS, True),
+        (R.CancelJournalState.UNRESOLVED, True),
+    ])
+    def test_r2_r5_every_outcome_replays(self, state, reconciles):
+        res = replay([header(), cancel_prepared(2),
+                      cancel_transition(3, state)])
+        st = res.cancel_states[CID_A]
+        assert st.state is state
+        assert (st.prepared_seq, st.last_seq, st.transition_count) == (2, 3, 1)
+        assert (CID_A in res.cancel_reconciliation) is reconciles
+        assert res.mutation_reconciliation_required is reconciles
+
+    def test_r23_last_observation_is_preserved(self):
+        obs = R.Observation(http_status=500, broker_code=None,
+                            exception_type="APIError", note=None)
+        res = replay([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.AMBIGUOUS,
+                                        observation=obs)])
+        assert res.cancel_states[CID_A].last_observation == obs
+
+    def test_r22_two_independent_cancels_stay_distinct(self):
+        res = replay([header(), cancel_prepared(2),
+                      cancel_prepared(3, cancel_id=CID_B, target=TARGET_B),
+                      cancel_transition(4, R.CancelJournalState.ACKNOWLEDGED)])
+        assert set(res.cancel_states) == {CID_A, CID_B}
+        assert res.cancel_states[CID_A].state is R.CancelJournalState.ACKNOWLEDGED
+        assert res.cancel_states[CID_B].state is R.CancelJournalState.PREPARED
+        assert res.cancel_reconciliation == (CID_B,)
+
+    def test_r20_two_cancel_ids_may_name_the_same_target(self):
+        """
+        IDENTITY IS THE cancel_id, NOT THE TARGET. One order could be the
+        subject of more than one cancellation attempt over a process
+        lifetime, so the target is evidence, never the key.
+        """
+        res = replay([header(), cancel_prepared(2),
+                      cancel_prepared(3, cancel_id=CID_B, target=TARGET_A)])
+        assert set(res.cancel_states) == {CID_A, CID_B}
+        assert all(s.target_broker_order_id == TARGET_A
+                   for s in res.cancel_states.values())
+
+
+# ---------------------------------------------------------------------------
+# R6-R15  Corruption
+# ---------------------------------------------------------------------------
+
+class TestCancelCorruption:
+    def test_r6_transition_before_prepared(self):
+        with pytest.raises(JournalIntegrityError, match="no cancel_prepared"):
+            replay([header(),
+                    cancel_transition(2, R.CancelJournalState.ACKNOWLEDGED)])
+
+    def test_r7_duplicate_prepared_exact(self):
+        """
+        No idempotent re-PREPARE, mirroring the submit discipline: a second
+        PREPARED asserts a second cancellation under one identity.
+        """
+        with pytest.raises(JournalIntegrityError, match="DUPLICATE"):
+            replay([header(), cancel_prepared(2), cancel_prepared(3)])
+
+    def test_r8_duplicate_prepared_conflicting_target(self):
+        with pytest.raises(JournalIntegrityError, match="DUPLICATE"):
+            replay([header(), cancel_prepared(2),
+                    cancel_prepared(3, target=TARGET_B)])
+
+    def test_r9_prepared_fingerprint_not_matching_header(self):
+        other = J.account_fingerprint(J.JournalMode.PAPER, "someone-else")
+        with pytest.raises(JournalIntegrityError, match="fingerprint"):
+            replay([header(), cancel_prepared(2, fp=other)])
+
+    def test_r11_transition_target_mismatch(self):
+        with pytest.raises(JournalIntegrityError, match="immutable once"):
+            replay([header(), cancel_prepared(2),
+                    cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED,
+                                      target=TARGET_B)])
+
+    def test_r12_transition_prev_state_mismatch(self):
+        """
+        The record layer refuses an illegal PAIR; this refuses a legal pair
+        in an illegal PLACE. Both are needed.
+        """
+        with pytest.raises(JournalIntegrityError, match="previous state"):
+            replay([header(), cancel_prepared(2),
+                    cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                    cancel_transition(4, R.CancelJournalState.REJECTED)])
+
+    def test_r13_repeated_transition_is_refused(self):
+        with pytest.raises(JournalIntegrityError, match="previous state"):
+            replay([header(), cancel_prepared(2),
+                    cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                    cancel_transition(4, R.CancelJournalState.ACKNOWLEDGED)])
+
+    def test_r14_second_prepared_after_a_transition(self):
+        with pytest.raises(JournalIntegrityError, match="DUPLICATE"):
+            replay([header(), cancel_prepared(2),
+                    cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                    cancel_prepared(4)])
+
+    def test_r15_illegal_transition_pair_never_reaches_replay(self):
+        """The record layer refuses to serialize it at all."""
+        with pytest.raises(R.JournalRecordError, match="legal cancellation"):
+            cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED,
+                              prev=R.CancelJournalState.AMBIGUOUS)
+
+    def test_r16_malformed_cancel_payload_fails(self):
+        bad = cancel_prepared(2)
+        bad["cancel_id"] = "not-a-uuid"
+        with pytest.raises(JournalIntegrityError):
+            replay([header(), bad])
+
+    def test_r32_unknown_record_type_still_fails(self):
+        rec = dict(cancel_prepared(2))
+        rec["record_type"] = "cancel_something_else"
+        with pytest.raises(JournalIntegrityError, match="unknown record_type"):
+            replay([header(), rec])
+
+
+# ---------------------------------------------------------------------------
+# R17-R19, R31  Family isolation and compatibility
+# ---------------------------------------------------------------------------
+
+class TestFamilyIsolation:
+    def test_r17_r31_submit_only_journal_is_unchanged(self):
+        prep, trans, cid = submit_pair(2)
+        res = replay([header(), prep, trans])
+        assert set(res.intents) == {cid}
+        assert res.acknowledged == (cid,)
+        assert dict(res.cancel_states) == {}
+        assert res.cancel_reconciliation == ()
+        assert res.mutation_reconciliation_required is False
+
+    def test_r34_empty_journal_has_empty_cancel_collection(self):
+        res = replay([header()])
+        assert dict(res.cancel_states) == {}
+        assert res.cancel_reconciliation == ()
+        assert res.mutation_reconciliation_required is False
+
+    def test_r18_cancel_only_journal(self):
+        res = replay([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.REJECTED)])
+        assert dict(res.intents) == {}
+        assert set(res.cancel_states) == {CID_A}
+
+    def test_r19_mixed_journal_replays_both_families(self):
+        """
+        ONE GLOBAL SEQUENCE, TWO FAMILIES. The records interleave and the
+        journal's monotonic seq covers both, which is why there is no
+        separate cancel stream.
+        """
+        prep, trans, cid = submit_pair(2)          # seq 2, 3
+        res = replay([header(), prep, trans,
+                      cancel_prepared(4),
+                      cancel_transition(5, R.CancelJournalState.AMBIGUOUS)])
+        assert set(res.intents) == {cid}
+        assert set(res.cancel_states) == {CID_A}
+        assert res.acknowledged == (cid,)
+        assert res.cancel_reconciliation == (CID_A,)
+        assert cid not in res.cancel_states
+        assert CID_A not in res.intents
+
+    def test_r50_neither_family_is_lost_when_a_cancel_comes_first(self):
+        """The other interleaving: a cancel record before the submit pair."""
+        prep, trans, cid = submit_pair(3)          # seq 3, 4
+        res = replay([header(), cancel_prepared(2), prep, trans,
+                      cancel_transition(5, R.CancelJournalState.ACKNOWLEDGED)])
+        assert len(res.intents) == 1 and len(res.cancel_states) == 1
+        assert res.cancel_states[CID_A].state is (
+            R.CancelJournalState.ACKNOWLEDGED)
+
+
+# ---------------------------------------------------------------------------
+# C1-C9  Combined reconciliation
+# ---------------------------------------------------------------------------
+
+class TestCombinedReconciliation:
+    @staticmethod
+    def _unresolved_submit(seq):
+        """A submit PREPARED with no transition: reconciliation-required."""
+        intent = new_intent(TRADE, IntentKind.MARKET_RETRY, 1)
+        rec = R.new_prepared_record(
+            intent, symbol="SPY", side=R.JournalSide.SELL,
+            order_type=R.JournalOrderType.MARKET,
+            time_in_force=R.JournalTimeInForce.DAY, qty=2.0,
+            created_at=NOW, seq=seq)
+        return R.serialize_prepared(rec), encode_client_order_id(intent)
+
+    @pytest.mark.parametrize("state,required", [
+        (R.CancelJournalState.PREPARED, True),
+        (R.CancelJournalState.AMBIGUOUS, True),
+        (R.CancelJournalState.UNRESOLVED, True),
+        (R.CancelJournalState.ACKNOWLEDGED, False),
+        (R.CancelJournalState.REJECTED, False),
+    ])
+    def test_c1_c5_submit_safe_plus_one_cancel(self, state, required):
+        prep, trans, _ = submit_pair(2)
+        records = [header(), prep, trans, cancel_prepared(4)]
+        if state is not R.CancelJournalState.PREPARED:
+            records.append(cancel_transition(5, state))
+        res = replay(records)
+        assert res.reconciliation == ()
+        assert res.mutation_reconciliation_required is required
+
+    @pytest.mark.parametrize("state", [
+        R.CancelJournalState.ACKNOWLEDGED, R.CancelJournalState.REJECTED])
+    def test_c6_c7_a_resolved_cancel_never_rescues_an_unresolved_submit(
+            self, state):
+        """AN OR, NEVER A VOTE. No cancel outcome can make a submit safe."""
+        prep, cid = self._unresolved_submit(2)
+        res = replay([header(), prep, cancel_prepared(3),
+                      cancel_transition(4, state)])
+        assert res.reconciliation == (cid,)
+        assert res.cancel_reconciliation == ()
+        assert res.mutation_reconciliation_required is True
+
+    def test_c8_one_unresolved_cancel_among_many_still_blocks(self):
+        res = replay([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                      cancel_prepared(4, cancel_id=CID_B, target=TARGET_B)])
+        assert res.cancel_reconciliation == (CID_B,)
+        assert res.mutation_reconciliation_required is True
+
+    def test_c9_all_resolved_cancels_drive_no_reconciliation(self):
+        res = replay([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                      cancel_prepared(4, cancel_id=CID_B, target=TARGET_B),
+                      cancel_transition(5, R.CancelJournalState.REJECTED,
+                                        cancel_id=CID_B, target=TARGET_B)])
+        assert res.cancel_reconciliation == ()
+        assert res.mutation_reconciliation_required is False
+
+    def test_the_reconciliation_set_is_explicit_not_derived(self):
+        assert CANCEL_RECONCILIATION_STATES == frozenset({
+            R.CancelJournalState.PREPARED,
+            R.CancelJournalState.AMBIGUOUS,
+            R.CancelJournalState.UNRESOLVED})
+        assert R.CancelJournalState.ACKNOWLEDGED not in CANCEL_RECONCILIATION_STATES
+        assert R.CancelJournalState.REJECTED not in CANCEL_RECONCILIATION_STATES
+
+
+# ---------------------------------------------------------------------------
+# Target-terminality firewall
+# ---------------------------------------------------------------------------
+
+class TestTargetTerminalityFirewall:
+    FORBIDDEN = ("target_terminal", "retry_allowed", "safe_to_retry",
+                 "cancel_confirmed", "order_cancelled", "remaining_qty",
+                 "filled_qty", "target_state", "terminal")
+
+    def test_cancel_replay_state_exposes_no_target_claim(self):
+        for name in self.FORBIDDEN:
+            assert name not in CancelReplayState._fields, name
+
+    def test_the_replay_result_exposes_no_cancel_target_claim(self):
+        for name in self.FORBIDDEN:
+            assert f"cancel_{name}" not in RP.ReplayResult._fields, name
+
+    def test_an_acknowledged_cancel_makes_no_target_claim(self):
+        res = replay([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED)])
+        st = res.cancel_states[CID_A]
+        assert st.state is R.CancelJournalState.ACKNOWLEDGED
+        assert set(st._fields) == {
+            "cancel_id", "target_broker_order_id", "account_fingerprint",
+            "mode", "state", "prepared_seq", "last_seq", "transition_count",
+            "last_observation"}
+
+    def test_no_cancel_terminal_set_is_exported(self):
+        for name in dir(RP):
+            if "CANCEL" in name.upper() and "TERMINAL" in name.upper():
+                pytest.fail(f"a cancel terminal set was exported: {name}")
+
+    def test_replay_never_derives_resolution_from_empty_edges(self):
+        """
+        The cancel graph is intentionally incomplete, so `not
+        cancel_legal_transitions(state)` would read AMBIGUOUS as finished.
+        """
+        src = RP.__file__
+        text = open(src).read()
+        assert "cancel_legal_transitions" not in text
+
+    def test_the_absent_and_closed_states_cannot_appear(self):
+        assert not hasattr(R.CancelJournalState, "LOOKUP_REPORTED_ABSENT")
+        assert not hasattr(R.CancelJournalState, "CLOSED")
+
+
+# ---------------------------------------------------------------------------
+# Isolation
+# ---------------------------------------------------------------------------
+
+class TestIsolation:
+    def test_r35_the_writer_still_cannot_append_a_cancel_record(self):
+        public = sorted(n for n in dir(J.MutationJournalWriter)
+                        if n.startswith("append"))
+        assert public == ["append_prepared", "append_transition"], public
+
+    def test_r36_the_gate_reads_cancel_blockers_without_importing_replay(self):
+        """
+        WAS "the gate is untouched", NOW "the gate reads the cancel blockers
+        but owns nothing about them". The change is the startup-gate
+        correction: an unresolved cancellation replay accepts must block
+        mutation eligibility, so the gate has to read that tuple.
+
+        The guard did not weaken -- it got sharper. The gate must NOT import
+        cancel replay or record types, must NOT concatenate the two identity
+        domains, and must keep them in separate verdict fields.
+        """
+        import ast
+        import core.mutation_replay_gate as gate
+        text = open(gate.__file__).read()
+        assert "cancel_reconciliation" in text
+        assert "blocking_cancel_ids" in text
+        # never merged into one heterogeneous tuple
+        assert "replay.reconciliation + " not in text
+        tree = ast.parse(text)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imported.update(f"{node.module}.{a.name}" for a in node.names)
+        for forbidden in ("CancelReplayState", "CancelJournalState",
+                          "CancelPreparedRecord", "CancelTransitionRecord",
+                          "CANCEL_RECONCILIATION_STATES"):
+            assert not any(i.endswith(forbidden) for i in imported), forbidden
+
+    def test_r37_no_runtime_or_executor_consumes_cancel_replay(self):
+        import pathlib
+        root = pathlib.Path("core")
+        users = []
+        for f in sorted(root.glob("*.py")):
+            if f.name in ("mutation_journal_replay.py",
+                          "mutation_journal_record.py"):
+                continue
+            text = f.read_text()
+            for sym in ("CancelReplayState", "CANCEL_RECONCILIATION_STATES",
+                        "cancel_states", "cancel_reconciliation",
+                        "CancelPreparedRecord", "CancelTransitionRecord"):
+                if sym in text:
+                    users.append((f.name, sym))
+        # The GATE is the one sanctioned reader, and only of the blocker
+        # tuple -- it consumes `cancel_reconciliation` to decide eligibility
+        # and touches no cancel type. Runtime, executor, boundary, writer and
+        # everything else must still be free of all of these.
+        assert users == [("mutation_replay_gate.py", "cancel_reconciliation")], users
+
+    def test_r38_journal_mode_duplication_is_untouched(self):
+        """
+        Replay compares WIRE VALUES, so the two classes never meet. The
+        duplication is carried forward as a writer-slice gate, not fixed here.
+        """
+        assert R.JournalMode is not J.JournalMode
+        text = open(RP.__file__).read()
+        assert "from core.mutation_journal_record import" in text
+        # the record-module JournalMode is NOT imported into replay
+        import ast
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.ImportFrom)
+                    and node.module == "core.mutation_journal_record"):
+                names = {a.name for a in node.names}
+                assert "JournalMode" not in names, (
+                    "replay must not import the record-layer JournalMode; it "
+                    "would shadow the storage-layer one it validates with")
+
+    def test_r39_r42_replay_consumes_no_broker_lookup(self):
+        text = open(RP.__file__).read()
+        # THE SYMBOLS, NOT THE WORD. An earlier form banned the bare string
+        # "ABSENT" and tripped on this module's own prose explaining why
+        # ACKNOWLEDGED and REJECTED are absent from the reconciliation set.
+        for token in ("lookup_order_by_broker_order_id", "OrderLookupOutcome",
+                      "LOOKUP_REPORTED_ABSENT", "alpaca_client", "alpaca."):
+            assert token not in text, token
+
+
+class TestHeaderModeCrossCheck:
+    """
+    THE MODE HALF OF THE PROVENANCE CROSS-CHECK, which the fingerprint tests
+    do not cover. Found by the slice's own sensitivity campaign: deleting the
+    mode comparison left every other test green, because every other journal
+    here is PAPER and the record type only permits PAPER. The mismatch is
+    only reachable from a LIVE journal, so that is what this builds.
+
+    COMPARED BY WIRE VALUE. `JournalMode` exists as two distinct classes --
+    storage layer and record layer -- so replay compares `.value` strings and
+    never needs the two to meet. That is why this slice leaves the
+    duplication alone.
+    """
+
+    def test_a_paper_cancel_record_is_refused_inside_a_live_journal(self):
+        """
+        The record carries the LIVE journal's OWN fingerprint, so the
+        fingerprint check passes and the MODE check is what refuses. The two
+        guards are independent and ordered; this isolates the second.
+        """
+        live_fp = J.account_fingerprint(J.JournalMode.LIVE, ACCOUNT)
+        records = [header(fp=live_fp, mode="live"),
+                   cancel_prepared(2, fp=live_fp)]
+        p = build(records)
+        with pytest.raises(JournalIntegrityError, match="claims mode"):
+            RP.resume_journal(path=p, mode=J.JournalMode.LIVE,
+                              account_id=ACCOUNT)
+
+    def test_a_mismatched_fingerprint_is_caught_before_the_mode_check(self):
+        """Both guards fire; the fingerprint one is first."""
+        live_fp = J.account_fingerprint(J.JournalMode.LIVE, ACCOUNT)
+        p = build([header(fp=live_fp, mode="live"), cancel_prepared(2)])
+        with pytest.raises(JournalIntegrityError, match="fingerprint"):
+            RP.resume_journal(path=p, mode=J.JournalMode.LIVE,
+                              account_id=ACCOUNT)
+
+    def test_a_paper_cancel_record_is_accepted_inside_a_paper_journal(self):
+        res = replay([header(), cancel_prepared(2)])
+        assert res.cancel_states[CID_A].mode == "paper"
+
+    def test_replay_compares_mode_by_wire_value_not_enum_identity(self):
+        import ast
+        text = open(RP.__file__).read()
+        assert "header_mode_value" in text
+        assert "record.mode.value != header_mode_value" in text
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.ImportFrom)
+                    and node.module == "core.mutation_journal_record"):
+                assert "JournalMode" not in {a.name for a in node.names}

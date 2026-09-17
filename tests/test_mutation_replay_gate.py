@@ -480,8 +480,14 @@ class TestMixedAndIdentity:
         assert isinstance(verdict, tuple)
         with pytest.raises(AttributeError):
             verdict.eligibility = ReplayEligibility.RECONCILIATION_REQUIRED
+        # THREE FIELDS SINCE CANCEL REPLAY. `blocking_cancel_ids` was
+        # appended with a default -- this very construction, passing only
+        # `eligibility`, is the proof that the addition is backward
+        # compatible. The two identity families stay separately typed.
         assert verdict._fields == (
-            "eligibility", "blocking_client_order_ids")
+            "eligibility", "blocking_client_order_ids",
+            "blocking_cancel_ids")
+        assert verdict.blocking_cancel_ids == ()
         for leaked in ("writer", "session", "replay", "registry", "permit"):
             assert leaked not in verdict._fields
 

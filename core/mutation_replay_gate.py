@@ -14,6 +14,12 @@ it cannot see.
     reconciliation obligations outstanding  ->  RECONCILIATION_REQUIRED
     none outstanding                        ->  SAFE_TO_MUTATE
 
+"Reconciliation obligations" means BOTH mutation families the journal can
+record: unresolved submissions and unresolved cancellations. The rule was
+always written that way; until cancel replay existed there was only one
+family to read, and reading only submissions afterwards would have made
+SAFE_TO_MUTATE say something the journal did not support.
+
 WHY THE BLOCK IS ALL-OR-NOTHING. An unresolved intent is an ACCOUNT-level
 fact, not a per-symbol one: `RiskManager` sizes from equity and buying power
 and `CircuitBreaker` from realised P&L, so an order that may already have
@@ -76,10 +82,14 @@ class ReplayEligibility(Enum):
     `.value` is what may be written, never `.name` and never `str(...)`.
     """
 
-    #: The journal records no outstanding reconciliation obligation.
+    #: The journal records no outstanding reconciliation obligation of ANY
+    #: mutation family -- neither a submission nor a cancellation.
     SAFE_TO_MUTATE = "safe_to_mutate"
-    #: At least one intent's outcome was never established. New mutations
-    #: must wait until those are resolved against the broker.
+    #: At least one mutation's outcome was never established -- a submission
+    #: or a cancellation. New mutations must wait until those are resolved
+    #: against the broker. The FAMILY is reported by the verdict's two id
+    #: tuples; the eligibility itself is deliberately family-blind, because
+    #: an unresolved mutation is an account-level fact either way.
     RECONCILIATION_REQUIRED = "reconciliation_required"
 
 
@@ -97,12 +107,32 @@ class ReplayEligibilityVerdict(NamedTuple):
     own order, with no normalisation of any kind. These strings address real
     broker orders: trimming, re-casing or re-encoding one would produce an
     identity that looks similar and addresses nothing.
+
+    `blocking_cancel_ids` is the same promise for CANCELLATION identities,
+    and it is a separate field precisely because the two are not the same
+    kind of thing. A `cancel_id` is journal-local -- the venue never sees it,
+    so it addresses no broker order and must never be handed to anything
+    that expects one. Either tuple being non-empty means the same thing for
+    eligibility; only the remedy differs.
     """
 
     #: SAFE_TO_MUTATE or RECONCILIATION_REQUIRED.
     eligibility: ReplayEligibility
-    #: The unresolved identities, empty iff SAFE_TO_MUTATE.
+    #: The unresolved SUBMISSION identities, in replay's own order.
     blocking_client_order_ids: Tuple[str, ...] = ()
+    #: The unresolved CANCELLATION identities, in replay's own order.
+    #:
+    #: A SECOND TUPLE RATHER THAN MORE ENTRIES IN THE FIRST. A `cancel_id` is
+    #: a journal-local correlation id the venue never receives; a
+    #: `client_order_id` addresses a real broker order. Putting one in the
+    #: other's tuple would make the field above's contract false and would
+    #: hand an operator an identity that looks like an order handle and
+    #: addresses nothing. The ELIGIBILITY is what says "blocked"; these two
+    #: say "by what", and they stay separately typed.
+    #:
+    #: Appended with a default so every existing construction -- production
+    #: and test -- keeps working unchanged.
+    blocking_cancel_ids: Tuple[str, ...] = ()
 
 
 def classify_replay_eligibility(
@@ -148,8 +178,9 @@ def classify_replay_eligibility(
             function neither opens nor closes one.
 
     Returns:
-        ReplayEligibilityVerdict: SAFE_TO_MUTATE with no blocking ids, or
-        RECONCILIATION_REQUIRED with the exact identities replay reported.
+        ReplayEligibilityVerdict: SAFE_TO_MUTATE with both blocking tuples
+        empty, or RECONCILIATION_REQUIRED with the exact identities replay
+        reported, each in its own family's tuple.
 
     Raises:
         TypeError: *session* is not EXACTLY a `JournalSession`. A subclass
@@ -177,19 +208,38 @@ def classify_replay_eligibility(
         return ReplayEligibilityVerdict(
             eligibility=ReplayEligibility.SAFE_TO_MUTATE,
             blocking_client_order_ids=(),
+            blocking_cancel_ids=(),
         )
 
-    blocking = replay.reconciliation
-    if not blocking:
+    # BOTH MUTATION FAMILIES, BECAUSE THE JOURNAL HOLDS BOTH. A submission
+    # and a cancellation are different operations with different identities,
+    # but "does this journal owe a reconciliation?" is ONE question, and the
+    # answer must not depend on which family happens to owe it. Reading only
+    # the submissions was how a journal recording an unresolved cancellation
+    # could still be classified SAFE_TO_MUTATE -- the exact opposite of what
+    # this enum member promises.
+    #
+    # `cancel_reconciliation` is read with `getattr` and a default so a
+    # `ReplayResult` built before the field existed -- an older pickle, a
+    # hand-built test double -- degrades to "no cancel obligations" rather
+    # than raising. It can only ever ADD blockers, never remove one.
+    blocking_submits = tuple(replay.reconciliation)
+    blocking_cancels = tuple(getattr(replay, "cancel_reconciliation", ()))
+
+    if not blocking_submits and not blocking_cancels:
         return ReplayEligibilityVerdict(
             eligibility=ReplayEligibility.SAFE_TO_MUTATE,
             blocking_client_order_ids=(),
+            blocking_cancel_ids=(),
         )
 
-    # Passed through verbatim. Replay decided which intents owe a
-    # reconciliation; re-deciding that here would be a second opinion on a
-    # question already answered by the layer that read the bytes.
+    # Passed through verbatim, both of them. Replay decided which identities
+    # owe a reconciliation; re-deciding that here would be a second opinion
+    # on a question already answered by the layer that read the bytes. The
+    # two tuples stay in their own domains so a reader never has to guess
+    # which kind of identity it is holding.
     return ReplayEligibilityVerdict(
         eligibility=ReplayEligibility.RECONCILIATION_REQUIRED,
-        blocking_client_order_ids=tuple(blocking),
+        blocking_client_order_ids=blocking_submits,
+        blocking_cancel_ids=blocking_cancels,
     )
