@@ -1141,21 +1141,29 @@ class TestUnwired:
     SYMBOLS = ("CancelPermitRegistry", "CancelPermit", "CancelPermitError",
                "CancelPermitState")
 
-    #: The one production module allowed to name the permit API. It is the
-    #: cancellation boundary, which is the layer that decides a
+    #: The production modules allowed to name the permit API, AND THE ONE
+    #: SYMBOL EACH MAY NAME. Two modules qualify now and their rights are
+    #: not the same, so a single flat set would be a lie in the permissive
+    #: direction: the composition root may name the REGISTRY TYPE in order
+    #: to build one, and must never touch `CancelPermit` itself, because a
+    #: module holding a permit is a module that could spend it without a
+    #: durable record behind it. The boundary is the layer that decides a
     #: cancellation is happening and therefore the only one with a
-    #: cancellation to permit. Anything else naming these types would be a
-    #: second admission path.
-    SANCTIONED_CONSUMERS = {"cancel_boundary.py"}
+    #: cancellation to permit.
+    SANCTIONED_CONSUMERS = {
+        "cancel_boundary.py": {"CancelPermitRegistry", "CancelPermit",
+                               "CancelPermitError", "CancelPermitState"},
+        "mutation_runtime.py": {"CancelPermitRegistry"},
+    }
 
-    def test_60_only_the_boundary_references_the_permit(self):
+    def test_60_only_sanctioned_modules_reference_the_permit(self):
         """
-        WAS "zero production consumers", NOW "exactly one, named". The
-        distinction the earlier wording lost is the one that matters: the
-        permit API now has a production MODULE consuming it, and still has
-        no reachable runtime caller, because nothing constructs that
-        module. Those are different facts and collapsing them would let a
-        real wiring slip past a census that reads as unchanged.
+        WAS "exactly one module, named", NOW "two modules, each named with
+        the symbols its role needs". The permit API has gained a second
+        production consumer -- the composition root that builds the one
+        registry -- and the two roles are different: one CONSTRUCTS, one
+        SPENDS. Granting the root the boundary's symbol set would make this
+        census read as unchanged while admitting a second admission path.
 
         Counting names and attributes, not only calls: a bound reference is
         exposure one statement before it is a call.
@@ -1166,57 +1174,95 @@ class TestUnwired:
                 continue
             tree = ast.parse(f.read_text())
             names = _plain_names(tree) | _attr_names(tree)
+            allowed = self.SANCTIONED_CONSUMERS.get(f.name, set())
             for symbol in self.SYMBOLS:
-                if symbol in names and f.name not in self.SANCTIONED_CONSUMERS:
+                if symbol in names and symbol not in allowed:
                     offenders.append((f.name, symbol))
         assert offenders == [], offenders
 
     def test_60b_the_sanctioned_consumer_list_is_pinned_by_value(self):
-        """Adding a second consumer has to be a visible edit to this list."""
-        assert self.SANCTIONED_CONSUMERS == {"cancel_boundary.py"}
+        """Adding a consumer, or a symbol, has to be a visible edit here."""
+        assert self.SANCTIONED_CONSUMERS == {
+            "cancel_boundary.py": {"CancelPermitRegistry", "CancelPermit",
+                                   "CancelPermitError", "CancelPermitState"},
+            "mutation_runtime.py": {"CancelPermitRegistry"},
+        }, self.SANCTIONED_CONSUMERS
+        # THE ROOT'S GRANT IS NARROW, AND STAYS NARROW. Stated separately so
+        # widening it cannot ride along inside a larger edit to the map.
+        assert self.SANCTIONED_CONSUMERS["mutation_runtime.py"] == {
+            "CancelPermitRegistry"}
 
-    def test_60c_the_boundary_has_no_runtime_caller(self):
+    def test_60c_the_boundary_is_constructed_but_never_called(self):
         """
-        THE PROPERTY THAT ACTUALLY KEEPS THE VENUE OUT OF REACH. The
-        boundary may consume the permit API all it likes while nothing
-        constructs the boundary.
+        THE PROPERTY THAT ACTUALLY KEEPS THE VENUE OUT OF REACH, RESTATED
+        NOW THAT CONSTRUCTION EXISTS. The old wording -- "no runtime
+        caller" -- was true when nothing built the boundary and would now
+        be false in letter while still true in substance. The substance is
+        this: exactly one production module builds a boundary, and NO
+        production module invokes `cancel()`. Construction is not
+        invocation, and this slice depends on precisely that gap.
         """
-        offenders = []
+        builders, callers = [], []
         for f in sorted(pathlib.Path("core").glob("*.py")) + \
                 [pathlib.Path("main.py")]:
             if f.name == "cancel_boundary.py" or not f.exists():
                 continue
             tree = ast.parse(f.read_text())
-            if "CancelBoundary" in (_plain_names(tree) | _attr_names(tree)):
-                offenders.append(f.name)
-            if "core.cancel_boundary" in _imported_modules(tree):
-                offenders.append(f.name)
-        assert offenders == [], offenders
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == "CancelBoundary"):
+                    builders.append(f.name)
+                if (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "cancel"):
+                    callers.append((f.name, node.lineno))
+        assert builders == ["mutation_runtime.py"], builders
+        assert callers == [], callers
 
-    def test_61_only_the_boundary_imports_the_permit(self):
-        offenders = []
+    def test_61_only_sanctioned_modules_import_the_permit(self):
+        """
+        EXACT-LIST, NOT ALLOWLIST. Asserting the importer set EQUALS the
+        sanctioned keys catches an importer being REMOVED as readily as one
+        being added -- and a removal here would mean the composition root
+        stopped building the registry, which is a real regression rather
+        than tidying.
+        """
+        importers = []
         for f in sorted(pathlib.Path("core").glob("*.py")) + \
                 [pathlib.Path("main.py")]:
             if f.name == "cancel_permit.py" or not f.exists():
                 continue
-            if f.name in self.SANCTIONED_CONSUMERS:
-                continue
             if "core.cancel_permit" in _imported_modules(ast.parse(
                     f.read_text())):
-                offenders.append(f.name)
-        assert offenders == [], offenders
+                importers.append(f.name)
+        assert sorted(importers) == sorted(self.SANCTIONED_CONSUMERS), \
+            importers
 
-    def test_62_the_runtime_does_not_construct_one(self):
+    def test_62_the_runtime_constructs_exactly_one_registry(self):
         """
-        `MutationRuntime` is the composition root. When a cancellation
-        boundary lands it will be the place a registry is built -- and this
-        assertion is the tripwire that will fail then, deliberately.
+        THE TRIPWIRE FIRED, AND THIS IS WHAT REPLACES IT. The previous
+        version asserted the composition root built no registry and said in
+        its own docstring that it would fail deliberately when a boundary
+        landed. It has landed, so the assertion becomes the exact shape of
+        what was built.
+
+        EXACTLY ONE, AND NEVER SPENT HERE. One registry per runtime is what
+        makes a permit mean something process-wide; a root that also called
+        `grant` or `consume_before_cancel` could authorise a cancellation
+        with no durable PREPARED record behind it, which is the ordering
+        the boundary exists to enforce.
         """
         tree = ast.parse(pathlib.Path("core/mutation_runtime.py").read_text())
-        constructed = {n.func.id for n in ast.walk(tree)
-                       if isinstance(n, ast.Call)
-                       and isinstance(n.func, ast.Name)}
-        assert "CancelPermitRegistry" not in constructed
+        built = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "CancelPermitRegistry"]
+        assert len(built) == 1, [n.lineno for n in built]
+        spent = [n.func.attr for n in ast.walk(tree)
+                 if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute)
+                 and n.func.attr in ("grant", "consume_before_cancel")]
+        assert spent == [], spent
 
 
 # ===========================================================================

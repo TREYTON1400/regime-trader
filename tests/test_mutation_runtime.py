@@ -58,6 +58,7 @@ from core.mutation_replay_gate import (
     ReplayEligibility,
     classify_replay_eligibility,
 )
+from core.cancel_permit import CancelPermitState
 from core.mutation_runtime import MutationRuntime
 from core.order_intent import IntentKind, new_intent
 from core.submission_boundary import SubmissionBoundary
@@ -596,6 +597,7 @@ class TestSurface:
         public = sorted(n for n in dir(MutationRuntime)
                         if not n.startswith("_"))
         assert public == [
+            "cancel_boundary",
             "close",
             "mutation_authority",
             "mutation_lease_manager",
@@ -732,6 +734,8 @@ class TestStructure:
             if isinstance(node, ast.ImportFrom)
             and node.module and node.module.startswith("core")})
         assert core_imports == [
+            "core.cancel_boundary",
+            "core.cancel_permit",
             "core.mutation_authority",
             "core.mutation_journal_session",
             "core.mutation_lease",
@@ -826,3 +830,220 @@ class TestStructure:
                         and node.attr == "MutationRuntime":
                     offenders.append("%s:%d" % (path.name, node.lineno))
         assert offenders == [], offenders
+
+
+# ===========================================================================
+# The cancellation pair (Slice A)
+#
+# COMPOSED, NOT ACTIVE. This class proves the runtime OWNS one cancel
+# registry and one cancel boundary, that both are paired to the session it
+# classified, and that composing them reaches no venue and writes no record.
+# It deliberately proves nothing about a protected cancellation path: no
+# production module calls `cancel()` in this slice, and the guards that pin
+# that live in `tests/test_cancel_boundary.py` and `tests/test_cancel_permit.py`.
+# ===========================================================================
+
+class TestCancellationComposition:
+
+    def test_45_one_cancel_boundary_and_one_registry_per_runtime(self):
+        """MR1/MR2. Built once, at construction, not on demand."""
+        tree = ast.parse(_source())
+        for symbol in ("CancelPermitRegistry", "CancelBoundary"):
+            sites = [n for n in ast.walk(tree)
+                     if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Name)
+                     and n.func.id == symbol]
+            assert len(sites) == 1, (symbol, [n.lineno for n in sites])
+
+    def test_46_the_boundary_holds_the_runtime_s_own_registry(self, safe_session):
+        """
+        MR3. THE PAIRING IS THE PROPERTY. A boundary holding some other
+        registry would know nothing of the permissions this process has
+        already spent, and a one-shot permit that two boundaries disagree
+        about is not one-shot at all.
+        """
+        runtime = MutationRuntime(session=safe_session)
+        boundary = runtime.cancel_boundary
+        assert boundary._registry is runtime._cancel_permit_registry
+
+    def test_47_the_boundary_holds_the_session_the_runtime_classified(
+            self, safe_session):
+        """
+        MR4. Not an equal session, THE session. A boundary over a different
+        session would write durable bytes through a writer this runtime
+        never classified.
+        """
+        runtime = MutationRuntime(session=safe_session)
+        assert runtime.cancel_boundary._session is safe_session
+        assert runtime.cancel_boundary._session is runtime.session
+
+    def test_48_the_property_returns_the_same_object_every_time(
+            self, safe_session):
+        """
+        MR5/MR7. NO PER-ACCESS CONSTRUCTION. A property that rebuilt the
+        boundary would hand every caller a fresh registry, and a permit
+        spent through one would mean nothing to the next.
+        """
+        runtime = MutationRuntime(session=safe_session)
+        first = runtime.cancel_boundary
+        assert all(runtime.cancel_boundary is first for _ in range(5))
+
+    def test_49_the_registry_is_not_publicly_exposed(self, safe_session):
+        """
+        MR6. THE REGISTRY STAYS BEHIND THE BOUNDARY. A caller holding it
+        could grant itself a permit and consume it with no durable PREPARED
+        record behind it -- which is the exact ordering the boundary exists
+        to enforce. Slice B needs the boundary, never the registry.
+        """
+        runtime = MutationRuntime(session=safe_session)
+        assert not hasattr(runtime, "cancel_permit_registry")
+        public = {n for n in dir(MutationRuntime) if not n.startswith("_")}
+        assert "cancel_permit_registry" not in public, sorted(public)
+        assert "cancel_boundary" in public
+
+    def test_50_two_runtimes_share_no_cancellation_state(self, tmp_path):
+        """MR6. Separate runtimes, separate registries and boundaries."""
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        a = _create(tmp_path / "a")
+        b = _create(tmp_path / "b")
+        try:
+            ra, rb = MutationRuntime(session=a), MutationRuntime(session=b)
+            assert ra.cancel_boundary is not rb.cancel_boundary
+            assert (ra._cancel_permit_registry
+                    is not rb._cancel_permit_registry)
+        finally:
+            a.close()
+            b.close()
+
+    def test_51_construction_grants_consumes_and_writes_nothing(
+            self, tmp_path):
+        """
+        MR8. COMPOSING IS NOT CANCELLING. No permit is granted or spent, no
+        cancel record is appended and no broker callable exists to reach.
+        The journal must hold exactly what it held before the runtime was
+        built.
+        """
+        session = _create(tmp_path)
+        try:
+            journal = pathlib.Path(session.writer.path)
+            before = journal.read_bytes()
+            runtime = MutationRuntime(session=session)
+            assert journal.read_bytes() == before, \
+                "constructing the runtime wrote to the journal"
+            # NO PERMIT EXISTS YET. The registry answers UNKNOWN for any id
+            # until something grants one, and nothing here did.
+            registry = runtime._cancel_permit_registry
+            assert registry.state(TRADE) is CancelPermitState.UNKNOWN
+        finally:
+            session.close()
+
+    def test_52_the_runtime_never_calls_the_boundary_or_the_registry(self):
+        """
+        MR8. SOURCE-LEVEL, so it holds for paths no fixture exercises. The
+        composition root builds both and invokes neither.
+        """
+        tree = ast.parse(_source())
+        called = [n.func.attr for n in ast.walk(tree)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)]
+        for forbidden in ("cancel", "grant", "consume_before_cancel"):
+            assert forbidden not in called, forbidden
+
+    def test_53_a_paper_session_composes_and_a_live_one_is_refused(
+            self, safe_session):
+        """
+        MR9/MR10. THE PAPER GATE IS NOT REPEATED HERE, IT IS RELIED ON. The
+        runtime adds no mode branch of its own: `CancelBoundary` refuses a
+        LIVE journal in its own constructor and that refusal is allowed to
+        propagate, so a runtime cannot come into existence over a live
+        session with a half-built cancellation stack.
+
+        The production path cannot reach a live session at all --
+        `bootstrap_mutation_runtime` refuses a live client before a runtime
+        exists -- so this proves the second, structural layer only.
+        """
+        runtime = MutationRuntime(session=safe_session)
+        assert runtime.cancel_boundary is not None
+        assert safe_session.writer.mode is JournalMode.PAPER
+
+        source = _code_only()
+        assert "JournalMode.LIVE" not in source
+        assert "is_paper" not in source, \
+            "the root has no client to ask; the gate stays in the boundary"
+
+    def test_54_no_cancel_reconciliation_or_replay_is_reachable(self):
+        """
+        THE SLICE'S OWN HONESTY. Composition is not reconciliation: the
+        root names no cancel replay, no reconciler and no broker lookup.
+        """
+        source = _code_only()
+        for forbidden in ("cancel_replay", "replay_cancel", "reconcil",
+                          "lookup_order_by_broker_order_id",
+                          "cancel_order", "CancelTargetLookup",
+                          "CancelOutcome", "CancelDisposition"):
+            assert forbidden not in source, forbidden
+
+    def test_55_a_failed_cancel_composition_refuses_the_whole_runtime(
+            self, safe_session, monkeypatch):
+        """
+        FAIL CLOSED, NEVER FALL BACK. A runtime that caught a boundary
+        construction failure and stored `None` would come into existence
+        with a half-assembled cancellation stack -- and the first consumer
+        to ask for `cancel_boundary` would get nothing back at the moment
+        it needed to protect a venue mutation. The refusal must take the
+        whole runtime with it.
+
+        FOUND BY SENSITIVITY. A mutant wrapping the construction in
+        `try/except BaseException: cancel_boundary = None` survived the
+        whole anchor set, which means nothing pinned this. It does now.
+        """
+        class _Boom(RuntimeError):
+            pass
+
+        def _raise(*args, **kwargs):
+            raise _Boom("construction refused")
+
+        for symbol in ("CancelPermitRegistry", "CancelBoundary"):
+            monkeypatch.setattr(mutation_runtime, symbol, _raise)
+            with pytest.raises(_Boom):
+                MutationRuntime(session=safe_session)
+            monkeypatch.undo()
+
+    def test_56_the_cancellation_pair_is_built_outside_any_try(self):
+        """
+        THE STRUCTURAL HALF OF THE SAME RULE, so it holds on paths no
+        fixture reaches. Neither construction may sit under a handler: an
+        `except` around either one is the fallback this composition is not
+        allowed to have.
+        """
+        tree = ast.parse(_source())
+        guarded = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            for inner in ast.walk(node):
+                if (isinstance(inner, ast.Call)
+                        and isinstance(inner.func, ast.Name)
+                        and inner.func.id in ("CancelPermitRegistry",
+                                              "CancelBoundary")):
+                    guarded.append((inner.func.id, inner.lineno))
+        assert guarded == [], guarded
+
+    def test_57_no_none_is_ever_stored_as_the_cancel_boundary(self):
+        """
+        THE OTHER SHAPE THE FALLBACK COULD TAKE. `Optional` here would make
+        every future consumer's None-check a policy decision about whether
+        to cancel unprotected. The authority and lease manager are
+        deliberately Optional -- absence there means admission is
+        impossible -- but a boundary that is absent must mean the runtime
+        does not exist at all.
+        """
+        tree = ast.parse(_source())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AnnAssign) and isinstance(
+                    node.target, ast.Attribute) and node.target.attr in (
+                    "_cancel_boundary", "_cancel_permit_registry"):
+                assert "Optional" not in ast.unparse(node.annotation), \
+                    ast.unparse(node)
+        assert "Optional[CancelBoundary]" not in _source()

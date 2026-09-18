@@ -1553,7 +1553,17 @@ class TestCompositionRoot:
     #: substring rule: `"mutation_journal" in "core.mutation_journal_
     #: session"` is true, and those are two primitives with two different
     #: permissions -- holding a session type is not authority to open one.
+    #:
+    #: THE CANCELLATION PAIR JOINED IT WHEN THE ROOT BEGAN BUILDING THEM,
+    #: and they are admitted for the same reason the submission pair is:
+    #: the composition root's whole job is to own one registry and one
+    #: boundary per mutation kind. Admitting them grants nothing to any
+    #: other module -- `FORBIDDEN_PROJECT_MODULES` below still names every
+    #: broker-facing and wiring module individually, and the cancellation
+    #: boundary still has no production caller.
     ALLOWED_PROJECT_IMPORTS = frozenset({
+        "core.cancel_boundary",
+        "core.cancel_permit",
         "core.mutation_authority",
         "core.mutation_journal_session",
         "core.mutation_lease",
@@ -2081,6 +2091,8 @@ class TestCompositionRoot:
         the entries that carry the actual safety meaning.
         """
         assert self.ALLOWED_PROJECT_IMPORTS == frozenset({
+            "core.cancel_boundary",
+            "core.cancel_permit",
             "core.mutation_authority",
             "core.mutation_journal_session",
             "core.mutation_lease",

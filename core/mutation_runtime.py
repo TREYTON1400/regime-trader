@@ -52,6 +52,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from core.cancel_boundary import CancelBoundary
+from core.cancel_permit import CancelPermitRegistry
 from core.mutation_authority import MutationAuthority
 from core.mutation_journal_session import JournalSession
 from core.mutation_lease import MutationLeaseManager
@@ -96,14 +98,24 @@ class MutationRuntime:
 
         THE ORDER IS THE SAFETY PROPERTY:
 
-            exact-type check -> classify -> registry -> boundary
+            exact-type check -> classify -> submit registry -> submit
+                             boundary -> cancel registry -> cancel boundary
                              -> [authority -> lease manager] iff SAFE
 
         The type check is first so a substitute session never reaches the
         classifier, never becomes a boundary's journal authority, and never
         influences whether an authority is built. The authority is LAST so
-        it cannot come into existence over a half-assembled stack: if the
-        registry or the boundary raises, no authority was ever granted.
+        it cannot come into existence over a half-assembled stack: if any
+        registry or either boundary raises, no authority was ever granted.
+
+        BOTH BOUNDARIES ARE BUILT UNCONDITIONALLY, and the cancellation one
+        carries a PAPER gate this method does not repeat. `CancelBoundary`
+        refuses a LIVE journal in its own constructor, and the production
+        path cannot reach one anyway -- `bootstrap_mutation_runtime` refuses
+        a live client before a runtime exists. Adding a mode branch here
+        would put a second, weaker copy of that rule in a place that has no
+        client to ask, so the refusal is left where it already lives and is
+        allowed to propagate.
 
         OWNERSHIP TRANSFERS ONLY ON SUCCESS. Until this method returns, the
         session belongs to the caller and is neither closed nor altered --
@@ -137,6 +149,20 @@ class MutationRuntime:
         registry = SubmissionPermitRegistry()
         boundary = SubmissionBoundary(session, registry)
 
+        # THE CANCELLATION PAIR, BUILT THE SAME WAY AND FOR THE SAME REASON.
+        # One registry per runtime, and the boundary is handed THAT object
+        # rather than making its own: a boundary with a private registry
+        # would know nothing of the permissions this process has already
+        # spent, which is the whole property a one-shot permit exists to
+        # provide. The session is the one this runtime just classified, so
+        # both boundaries write through the same validated writer.
+        #
+        # CONSTRUCTED, NOT CALLED. Nothing here reaches a venue: no permit
+        # is granted or consumed, no record is appended and no lookup is
+        # made. `cancel()` has no production caller in this slice.
+        cancel_registry = CancelPermitRegistry()
+        cancel_boundary = CancelBoundary(session, cancel_registry)
+
         authority: Optional[MutationAuthority] = None
         lease_manager: Optional[MutationLeaseManager] = None
         if verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE:
@@ -150,6 +176,8 @@ class MutationRuntime:
         self._replay_verdict: ReplayEligibilityVerdict = verdict
         self._permit_registry: SubmissionPermitRegistry = registry
         self._submission_boundary: SubmissionBoundary = boundary
+        self._cancel_permit_registry: CancelPermitRegistry = cancel_registry
+        self._cancel_boundary: CancelBoundary = cancel_boundary
         self._mutation_authority: Optional[MutationAuthority] = authority
         self._mutation_lease_manager: Optional[MutationLeaseManager] = (
             lease_manager)
@@ -190,6 +218,24 @@ class MutationRuntime:
         already sent.
         """
         return self._submission_boundary
+
+    @property
+    def cancel_boundary(self) -> CancelBoundary:
+        """
+        The one cancellation boundary, over this runtime's session.
+
+        THE REGISTRY IS DELIBERATELY NOT EXPOSED. A caller holding the
+        registry could grant itself a permit and consume it without a
+        durable PREPARED record ever being written, which is precisely the
+        ordering the boundary exists to enforce. Handing out the boundary
+        and keeping the registry behind it is what makes that ordering a
+        property of the composition rather than of caller discipline.
+
+        CONSTRUCTED, NOT ACTIVE. Returning it grants nothing on its own: no
+        production module calls `cancel()` in this slice, so the protected
+        cancellation path is composed and not yet reachable.
+        """
+        return self._cancel_boundary
 
     @property
     def mutation_authority(self) -> Optional[MutationAuthority]:
