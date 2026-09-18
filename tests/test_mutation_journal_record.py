@@ -1539,7 +1539,7 @@ class TestSensitivityControls:
 
 class TestNotWired:
 
-    def test_107_only_the_writer_consumes_the_record_model(self):
+    def test_107_only_sanctioned_modules_consume_the_record_model(self):
         """
         THE BOUNDARY MOVED WITH F17-3b, DELIBERATELY.
 
@@ -1565,9 +1565,17 @@ class TestNotWired:
         # journal capability: `test_108` pins that the executor imports those
         # four names and nothing else from this module, and that it can build
         # no record and append nothing.
+        # THE CANCELLATION BOUNDARY IS THE FIFTH NAMED CONSUMER. It builds
+        # a cancel PREPARED record and its outcome record, which is the same
+        # relationship the submission boundary has to the submit records.
+        # The narrower rule still applies on top of this one: a separate
+        # per-symbol guard in `tests/test_cancel_journal_record.py` limits
+        # it to three of the eleven cancel-specific symbols and keeps the
+        # serializers, wire key sets and transition table closed to it.
         assert direct == {"mutation_journal", "mutation_journal_replay",
-                          "submission_boundary", "order_executor"}, (
-            "only the journal layer, the submission boundary and the "
+                          "submission_boundary", "order_executor",
+                          "cancel_boundary"}, (
+            "only the journal layer, the two mutation boundaries and the "
             "protected-submit owner may consume the record model; got %s"
             % sorted(direct))
 

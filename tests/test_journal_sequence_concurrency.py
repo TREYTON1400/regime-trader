@@ -737,7 +737,24 @@ class TestProductionCallerCensus:
                     offenders.append((f.name, node.attr, node.lineno))
         assert offenders == [], offenders
 
-    def test_the_boundary_is_the_only_atomic_caller(self):
+    #: Who may call each atomic append, keyed BY METHOD. Keying by module
+    #: instead would let either boundary call anything the other can, and
+    #: the separation is the point: a submission boundary that could write
+    #: a cancellation record has stopped meaning what its name says.
+    ATOMIC_CALLERS = {
+        "append_prepared_at_next_seq": {"submission_boundary.py"},
+        "append_transition_at_next_seq": {"submission_boundary.py"},
+        "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
+        "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+    }
+
+    def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
+        """
+        WAS "the boundary is the only atomic caller", singular, when
+        `SubmissionBoundary` was the only one. There are two now, each
+        owning a different pair of methods, and the census says so
+        per-method rather than pooling them into one allowlist.
+        """
         callers = {}
         for f in _core_modules():
             if f.name == "mutation_journal.py":
@@ -746,31 +763,59 @@ class TestProductionCallerCensus:
                 if (isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Attribute)
                         and node.func.attr.endswith("_at_next_seq")):
-                    callers.setdefault(f.name, set()).add(node.func.attr)
-        assert callers == {
-            "submission_boundary.py": {"append_prepared_at_next_seq",
-                                       "append_transition_at_next_seq"},
-        }, callers
+                    callers.setdefault(node.func.attr, set()).add(f.name)
+        assert callers == self.ATOMIC_CALLERS, callers
 
-    def test_the_cancel_atomic_api_still_has_no_production_caller(self):
-        found = []
+    def test_the_atomic_caller_map_is_pinned_by_value(self):
+        """Widening a boundary's reach must be a visible edit to this map."""
+        assert self.ATOMIC_CALLERS == {
+            "append_prepared_at_next_seq": {"submission_boundary.py"},
+            "append_transition_at_next_seq": {"submission_boundary.py"},
+            "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
+            "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+        }
+        for method, allowed in self.ATOMIC_CALLERS.items():
+            assert len(allowed) == 1, (method, allowed)
+
+    def test_the_cancel_atomic_api_has_exactly_one_caller(self):
+        """
+        WAS "still has no production caller", true while the cancel writer
+        was landed alone. Its one intended caller now exists, and the guard
+        becomes an exact-value statement about which module that is rather
+        than a claim the API is unused.
+
+        AST, NOT RAW TEXT, and that is a real change: the previous form
+        matched the symbol anywhere in the file, so a docstring naming the
+        method would have counted as a caller.
+        """
+        callers = {}
         for f in _core_modules():
             if f.name == "mutation_journal.py":
                 continue
-            text = f.read_text()
+            attrs = {n.attr for n in ast.walk(ast.parse(f.read_text()))
+                     if isinstance(n, ast.Attribute)}
             for symbol in ("append_cancel_prepared_at_next_seq",
                            "append_cancel_transition_at_next_seq"):
-                if symbol in text:
-                    found.append((f.name, symbol))
-        assert found == [], found
+                if symbol in attrs:
+                    callers.setdefault(symbol, set()).add(f.name)
+        assert callers == {
+            "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
+            "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+        }, callers
 
     def test_seq_unassigned_is_used_only_where_expected(self):
         """
         The placeholder is a caller-side marker. Only the module that DEFINES
-        it and the one boundary that hands drafts to the journal may name it;
+        it and the boundaries that hand drafts to the journal may name it;
         anywhere else would mean some other module has opinions about
         sequences again. Store context is the definition, so it is excluded
         rather than counted as a use.
+
+        THE COUNTS ARE PART OF THE GUARD. Each boundary builds exactly two
+        drafts -- a PREPARED record and an outcome record -- so the census
+        pins how many times each may name the placeholder. Without that, a
+        sanctioned module could start constructing arbitrary drafts and the
+        set would still look correct.
         """
         users = []
         for f in _core_modules():
@@ -780,9 +825,12 @@ class TestProductionCallerCensus:
                 if (isinstance(node, ast.Name) and node.id == "SEQ_UNASSIGNED"
                         and isinstance(node.ctx, ast.Load)):
                     users.append(f.name)
-        assert sorted(set(users)) == ["submission_boundary.py"], users
+        assert sorted(set(users)) == ["cancel_boundary.py",
+                                      "submission_boundary.py"], users
         assert users.count("submission_boundary.py") == 2, (
             "exactly two drafts: the PREPARED record and the transition")
+        assert users.count("cancel_boundary.py") == 2, (
+            "exactly two drafts: the cancel PREPARED and its outcome")
 
     def test_the_defining_module_only_defines_it(self):
         tree = ast.parse(pathlib.Path(

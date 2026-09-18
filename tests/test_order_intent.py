@@ -964,8 +964,15 @@ class TestNotWired:
         # honest about the leaf shape before the root is written, and
         # `tw.composition_root_exists()` is the one authority on that
         # question -- the same one `test_55` already uses.
+        # THE CANCELLATION BOUNDARY IS THE NEXT NAMED CONSUMER. It imports
+        # the session module for the same reason the submission boundary
+        # does -- it appends durable records through the writer that
+        # session carries -- and it is likewise unwired, with zero
+        # production callers of its own. It imports `core.mutation_journal`
+        # NOT AT ALL: `JournalMode` comes from the record module precisely
+        # so this addition cannot become a route into the writer module.
         expected = {"order_executor", "submission_boundary",
-                    "mutation_replay_gate"}
+                    "mutation_replay_gate", "cancel_boundary"}
         if tw.composition_root_exists():
             expected.add(pathlib.Path(tw.COMPOSITION_ROOT).stem)
         # THE PROVISIONING MODULE IS A FIFTH, DELIBERATE CONSUMER -- but

@@ -1280,7 +1280,15 @@ class TestNoWiring:
         # for its own exact-type provenance check. Admitted conditionally,
         # through the same authority `test_55` uses, so this census still
         # pins the three-consumer leaf shape while the root is absent.
-        expected = ["mutation_replay_gate.py",
+        # THE CANCELLATION BOUNDARY IS THE NEXT NAMED CONSUMER. It imports
+        # the session module for the same reason the submission boundary
+        # does -- it appends durable records through the writer that
+        # session carries -- and it is likewise unwired, with zero
+        # production callers of its own. It imports `core.mutation_journal`
+        # NOT AT ALL: `JournalMode` comes from the record module precisely
+        # so this addition cannot become a route into the writer module.
+        expected = ["cancel_boundary.py",
+                    "mutation_replay_gate.py",
                     "order_executor.py",
                     "submission_boundary.py"]
         if tw.composition_root_exists():

@@ -846,21 +846,94 @@ class TestScope:
                           "submit_order", "get_order_by_id"):
             assert forbidden not in called, forbidden
 
-    def test_no_production_module_calls_the_cancel_append_api(self):
+    #: Who may call each atomic append, keyed BY METHOD rather than by
+    #: module. A single `{submission_boundary, cancel_boundary}` allowlist
+    #: would say "either boundary may call anything", and the thing worth
+    #: protecting is the opposite: a submission boundary that could write a
+    #: cancellation record, or a cancellation boundary that could submit an
+    #: order, is a boundary that has stopped meaning what its name says.
+    ATOMIC_CALLERS = {
+        "append_prepared_at_next_seq": {"submission_boundary.py"},
+        "append_transition_at_next_seq": {"submission_boundary.py"},
+        "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
+        "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+    }
+
+    def test_only_the_cancel_boundary_calls_the_cancel_append_api(self):
         """
-        This slice is durable capability only. The first production caller
-        belongs to a CancelBoundary that does not exist yet.
+        WAS "no production module calls the cancel append API", which was
+        true while the capability was landed alone and is false by design
+        now: the cancellation boundary exists precisely to call it.
+
+        THE GUARD DID NOT WEAKEN, IT GAINED A SUBJECT. Before, any caller
+        failed. Now exactly one named module may call each method, and the
+        submission boundary is still refused the cancel API just as the
+        cancellation boundary is refused the submit API. The executor, the
+        runtime, the orchestrator and everything else remain refused
+        outright.
+
+        AST, NOT RAW TEXT. `append_cancel_prepared` is a prefix of
+        `append_cancel_prepared_at_next_seq`, and both appear in prose; an
+        attribute census distinguishes the exact-sequence primitive from
+        the atomic form and cannot be fooled by a docstring.
         """
+        import ast
         import pathlib
-        callers = []
+
+        offenders = []
         for f in sorted(pathlib.Path("core").glob("*.py")):
             if f.name == "mutation_journal.py":
                 continue
-            text = f.read_text()
-            for symbol in ("append_cancel_prepared", "append_cancel_transition"):
-                if symbol in text:
-                    callers.append((f.name, symbol))
-        assert callers == [], callers
+            tree = ast.parse(f.read_text())
+            attrs = {n.attr for n in ast.walk(tree)
+                     if isinstance(n, ast.Attribute)}
+            for method, allowed in self.ATOMIC_CALLERS.items():
+                if method in attrs and f.name not in allowed:
+                    offenders.append((f.name, method))
+            # the exact-sequence primitives stay closed to everyone
+            for raw in ("append_cancel_prepared", "append_cancel_transition"):
+                if raw in attrs:
+                    offenders.append((f.name, raw))
+        assert offenders == [], offenders
+
+    def test_the_atomic_caller_map_is_pinned_by_value(self):
+        """
+        Widening a boundary's reach has to be a visible edit to this map,
+        not a side effect of some other change.
+        """
+        assert self.ATOMIC_CALLERS == {
+            "append_prepared_at_next_seq": {"submission_boundary.py"},
+            "append_transition_at_next_seq": {"submission_boundary.py"},
+            "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
+            "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+        }
+        for method, allowed in self.ATOMIC_CALLERS.items():
+            assert len(allowed) == 1, (method, allowed)
+            assert all(m.endswith(".py") for m in allowed), method
+
+    def test_neither_boundary_reaches_the_other_atomic_api(self):
+        """
+        THE ROLE SEPARATION, STATED DIRECTLY. Spelled out rather than left
+        implicit in the map, because "submission boundary writes a cancel
+        record" is the specific confusion a shared allowlist would permit.
+        """
+        import ast
+        import pathlib
+
+        for module, forbidden in (
+                ("submission_boundary.py",
+                 ("append_cancel_prepared_at_next_seq",
+                  "append_cancel_transition_at_next_seq")),
+                ("cancel_boundary.py",
+                 ("append_prepared_at_next_seq",
+                  "append_transition_at_next_seq"))):
+            path = pathlib.Path("core") / module
+            if not path.exists():
+                continue
+            attrs = {n.attr for n in ast.walk(ast.parse(path.read_text()))
+                     if isinstance(n, ast.Attribute)}
+            for method in forbidden:
+                assert method not in attrs, (module, method)
 
     def test_the_cancel_state_graph_was_not_widened(self):
         assert R.CANCEL_LEGAL_TRANSITIONS[CS.PREPARED] == frozenset(

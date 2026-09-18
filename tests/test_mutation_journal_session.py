@@ -1047,11 +1047,18 @@ class TestNoWiring:
     #: first module authorised to USE one. `mutation_replay_gate` only
     #: CLASSIFIES one: it reads `replay` and appends nothing. All three have
     #: zero production callers of their own.
-    SESSION_IMPORTERS = ("mutation_replay_gate.py",
+    #: `cancel_boundary` is the fourth, and the newest: it appends durable
+    #: cancellation records through the writer this session carries, the
+    #: same relationship `submission_boundary` has for submissions. It too
+    #: has zero production callers, and it imports `core.mutation_journal`
+    #: not at all -- `JournalMode` comes from the record module, so this
+    #: entry cannot become a route into the writer module.
+    SESSION_IMPORTERS = ("cancel_boundary.py",
+                         "mutation_replay_gate.py",
                          "order_executor.py",
                          "submission_boundary.py")
 
-    def test_55_no_production_module_imports_the_session(self):
+    def test_55_only_sanctioned_modules_import_the_session(self):
         """
         AA. Exact-list, not allowlist: this census catches an importer being
         REMOVED as readily as one being added, and that is worth keeping.
@@ -1104,7 +1111,8 @@ class TestNoWiring:
         policy that happens to be checkable. Pinning the base by value is
         what makes `test_55` a statement about a reviewed set.
         """
-        assert self.SESSION_IMPORTERS == ("mutation_replay_gate.py",
+        assert self.SESSION_IMPORTERS == ("cancel_boundary.py",
+                                          "mutation_replay_gate.py",
                                           "order_executor.py",
                                           "submission_boundary.py"), \
             self.SESSION_IMPORTERS

@@ -517,18 +517,58 @@ class TestIsolation:
                         "CancelPreparedRecord", "CancelTransitionRecord"):
                 if sym in text:
                     users.append((f.name, sym))
-        # TWO sanctioned consumers, each narrow and for a different reason.
-        # The GATE reads only the blocker tuple, to decide eligibility, and
-        # touches no cancel type. The WRITER holds the record types it
-        # appends and the replay state it is hydrated from, and nothing else.
-        # Runtime, executor, boundary, orchestrator and everything else must
-        # still be free of all of these.
+        # THREE sanctioned consumers, each narrow and for a different
+        # reason. The GATE reads only the blocker tuple, to decide
+        # eligibility, and touches no cancel type. The WRITER holds the
+        # record types it appends and the replay state it is hydrated from.
+        # The cancellation BOUNDARY builds the two record types and nothing
+        # else -- crucially it names no REPLAY symbol at all, which is what
+        # keeps this test's headline invariant true: reconstructing history
+        # is not something a mutation boundary does.
+        # Runtime, executor, orchestrator and everything else must still be
+        # free of all of these.
         assert users == [
+            ("cancel_boundary.py", "CancelPreparedRecord"),
+            ("cancel_boundary.py", "CancelTransitionRecord"),
             ("mutation_journal.py", "cancel_states"),
             ("mutation_journal.py", "CancelPreparedRecord"),
             ("mutation_journal.py", "CancelTransitionRecord"),
             ("mutation_replay_gate.py", "cancel_reconciliation"),
         ], users
+
+    def test_r37b_the_cancel_boundary_consumes_no_replay(self):
+        """
+        THE HALF OF `test_r37` WORTH STATING ON ITS OWN. Admitting the
+        boundary to the record-symbol census above must not be mistaken for
+        admitting it to replay. It reconstructs no history, hydrates no
+        state and imports no replay module: it writes forward only, and
+        what a cancellation's outcome eventually MEANS is reconciliation's
+        question, which does not exist yet.
+        """
+        import ast
+        import pathlib
+
+        path = pathlib.Path("core/cancel_boundary.py")
+        if not path.exists():
+            return
+        tree = ast.parse(path.read_text())
+        mods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+            elif isinstance(node, ast.Import):
+                mods |= {a.name for a in node.names}
+        for forbidden in ("core.mutation_journal_replay",
+                          "core.mutation_replay_gate",
+                          "core.mutation_journal"):
+            assert forbidden not in mods, forbidden
+
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        for forbidden in ("CancelReplayState", "CANCEL_RECONCILIATION_STATES",
+                          "cancel_states", "cancel_reconciliation",
+                          "resume_journal", "classify_replay_eligibility"):
+            assert forbidden not in (names | attrs), forbidden
 
     def test_r38_there_is_exactly_one_canonical_journal_mode(self):
         """

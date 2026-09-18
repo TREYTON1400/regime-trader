@@ -1141,13 +1141,24 @@ class TestUnwired:
     SYMBOLS = ("CancelPermitRegistry", "CancelPermit", "CancelPermitError",
                "CancelPermitState")
 
-    def test_60_no_production_module_references_the_permit(self):
+    #: The one production module allowed to name the permit API. It is the
+    #: cancellation boundary, which is the layer that decides a
+    #: cancellation is happening and therefore the only one with a
+    #: cancellation to permit. Anything else naming these types would be a
+    #: second admission path.
+    SANCTIONED_CONSUMERS = {"cancel_boundary.py"}
+
+    def test_60_only_the_boundary_references_the_permit(self):
         """
-        ZERO PRODUCTION CONSUMERS. The moment one appears this stops being
-        an unwired slice, and the cancellation path stops being unprotected
-        in the way this checkpoint claims. Counting names and attributes,
-        not only calls: a bound reference is exposure one statement before
-        it is a call.
+        WAS "zero production consumers", NOW "exactly one, named". The
+        distinction the earlier wording lost is the one that matters: the
+        permit API now has a production MODULE consuming it, and still has
+        no reachable runtime caller, because nothing constructs that
+        module. Those are different facts and collapsing them would let a
+        real wiring slip past a census that reads as unchanged.
+
+        Counting names and attributes, not only calls: a bound reference is
+        exposure one statement before it is a call.
         """
         offenders = []
         for f in sorted(pathlib.Path("core").glob("*.py")):
@@ -1156,15 +1167,39 @@ class TestUnwired:
             tree = ast.parse(f.read_text())
             names = _plain_names(tree) | _attr_names(tree)
             for symbol in self.SYMBOLS:
-                if symbol in names:
+                if symbol in names and f.name not in self.SANCTIONED_CONSUMERS:
                     offenders.append((f.name, symbol))
         assert offenders == [], offenders
 
-    def test_61_no_production_module_imports_the_permit(self):
+    def test_60b_the_sanctioned_consumer_list_is_pinned_by_value(self):
+        """Adding a second consumer has to be a visible edit to this list."""
+        assert self.SANCTIONED_CONSUMERS == {"cancel_boundary.py"}
+
+    def test_60c_the_boundary_has_no_runtime_caller(self):
+        """
+        THE PROPERTY THAT ACTUALLY KEEPS THE VENUE OUT OF REACH. The
+        boundary may consume the permit API all it likes while nothing
+        constructs the boundary.
+        """
+        offenders = []
+        for f in sorted(pathlib.Path("core").glob("*.py")) + \
+                [pathlib.Path("main.py")]:
+            if f.name == "cancel_boundary.py" or not f.exists():
+                continue
+            tree = ast.parse(f.read_text())
+            if "CancelBoundary" in (_plain_names(tree) | _attr_names(tree)):
+                offenders.append(f.name)
+            if "core.cancel_boundary" in _imported_modules(tree):
+                offenders.append(f.name)
+        assert offenders == [], offenders
+
+    def test_61_only_the_boundary_imports_the_permit(self):
         offenders = []
         for f in sorted(pathlib.Path("core").glob("*.py")) + \
                 [pathlib.Path("main.py")]:
             if f.name == "cancel_permit.py" or not f.exists():
+                continue
+            if f.name in self.SANCTIONED_CONSUMERS:
                 continue
             if "core.cancel_permit" in _imported_modules(ast.parse(
                     f.read_text())):
@@ -1190,19 +1225,56 @@ class TestUnwired:
 
 class TestScopeHonesty:
 
-    def test_63_no_broker_request_exists_to_prove_the_target_reaches(self):
+    def test_63_the_consumed_target_is_what_reaches_the_mutation(self):
         """
-        RECORDED, NOT ASSERTED AWAY. This registry freezes the target and
-        refuses foreign tokens; it cannot observe what a caller does after
-        `consume_before_cancel` returns. Proving that a venue request uses
-        the returned value needs a cancellation boundary, which does not
-        exist in this slice. This test exists so that the gap is visible in
-        the suite rather than only in a report, and it will be replaced by
-        real data-flow assertions when that boundary lands.
+        WAS A PLACEHOLDER asserting no boundary existed. One does now, so
+        this is the assertion it was standing in for.
+
+        THE PERMIT SUITE OWNS EXACTLY ONE LINK of the target chain: that
+        the value `consume_before_cancel` hands back is the value the
+        mutation callable receives. Ordering, outcomes, journal records and
+        failure paths belong to `tests/test_cancel_boundary.py`; duplicating
+        them here would mean two places to update and one of them going
+        stale.
+
+        AST, BECAUSE THE DEFECT IS A CODE DEFECT. The values agree at
+        runtime whatever the source says; what must be impossible is
+        sourcing the mutation target from anywhere else tomorrow.
         """
-        assert not pathlib.Path("core/cancel_boundary.py").exists(), (
-            "a cancellation boundary now exists: replace this placeholder "
-            "with the data-flow proof that its request target is the value "
-            "returned by consume_before_cancel")
+        boundary = pathlib.Path("core/cancel_boundary.py")
+        assert boundary.exists(), "the cancellation boundary has gone"
+        tree = ast.parse(boundary.read_text())
+
+        # 1. it consumes the permit API
+        assert "CancelPermitRegistry" in _plain_names(tree)
+
+        # 2. exactly one consume call site, its result bound to one name
+        assigns = [n for n in ast.walk(tree)
+                   if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                   and isinstance(n.value.func, ast.Attribute)
+                   and n.value.func.attr == "consume_before_cancel"]
+        assert len(assigns) == 1, "exactly one consume call site"
+        targets = assigns[0].targets
+        assert len(targets) == 1 and isinstance(targets[0], ast.Name)
+        bound = targets[0].id
+
+        # 3. that name is never rebound
+        rebinds = [t.id for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                   for t in n.targets
+                   if isinstance(t, ast.Name) and t.id == bound]
+        assert rebinds == [bound], "the consumed target must not be rebound"
+
+        # 4. the one mutation invocation takes exactly that name
+        calls = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "mutate"]
+        assert len(calls) == 1, "exactly one mutation call site"
+        args = calls[0].args
+        assert len(args) == 1 and isinstance(args[0], ast.Name)
+        assert args[0].id == bound, (
+            f"the mutation target must be the consumed value {bound!r}, got "
+            f"{ast.unparse(args[0])!r}")
+
+        # 5. and the permit module still reaches no venue
         assert "cancel_order" not in _attr_names(_tree()), (
             "this module must not reach a venue")

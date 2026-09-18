@@ -539,36 +539,111 @@ class TestUnwired:
                    "serialize_cancel_transition",
                    "deserialize_cancel_transition")
 
-    #: The sanctioned consumers, one per slice and in the order safety
-    #: required. Replay came first -- it reconstructs history from bytes
-    #: already on disk and cannot write one -- and the WRITER came second,
-    #: only once every record it can emit was known to replay back. Every
-    #: other production module must still be free of these symbols.
-    SANCTIONED_CONSUMERS = {"mutation_journal_record.py",
-                            "mutation_journal_replay.py",
-                            "mutation_journal.py"}
+    #: The storage layer itself, sanctioned for EVERY guarded symbol. These
+    #: three own the record format: they serialize it, read it back and
+    #: validate its transition graph, so a blanket sanction is what their
+    #: role actually is. Replay came first -- it reconstructs history from
+    #: bytes already on disk and cannot write one -- and the WRITER came
+    #: second, only once every record it can emit was known to replay back.
+    STORAGE_CONSUMERS = {"mutation_journal_record.py",
+                         "mutation_journal_replay.py",
+                         "mutation_journal.py"}
 
-    def test_only_replay_and_the_writer_reference_the_cancel_record(self):
+    #: EVERY OTHER CONSUMER IS NAMED PER SYMBOL, and that is the whole
+    #: point of the change. A module that legitimately needs to BUILD a
+    #: cancellation record does not thereby need to serialize one, to read
+    #: the wire key sets, or to re-implement the transition graph -- and a
+    #: global allowlist would have handed it all eleven the moment it
+    #: needed three. The decision layer gets the three types it constructs
+    #: and classifies with, and nothing else.
+    #:
+    #: `cancel_boundary.py` is the first such consumer: it builds a
+    #: PREPARED record, builds the outcome record, and names the state it
+    #: classified. Serialization, durability and transition legality stay
+    #: with the writer, which is why the other eight remain closed to it.
+    SYMBOL_CONSUMERS = {
+        "CancelPreparedRecord": {"cancel_boundary.py"},
+        "CancelTransitionRecord": {"cancel_boundary.py"},
+        "CancelJournalState": {"cancel_boundary.py"},
+    }
+
+    def _sanctioned_for(self, symbol):
+        """Every module allowed to name *symbol*, storage layer included."""
+        return self.STORAGE_CONSUMERS | self.SYMBOL_CONSUMERS.get(symbol,
+                                                                  set())
+
+    def test_only_sanctioned_consumers_reference_the_cancel_record(self):
         """
-        WAS "only replay does", NOW "replay and the writer do". The addition
-        is the cancel writer slice, and the ORDERING is the safety property:
-        replay learned to read these records before anything could produce
-        one, so no build can write bytes a later startup cannot fold.
+        WAS a global module allowlist, NOW a per-symbol one, and the change
+        is a TIGHTENING rather than a widening.
 
-        The guard did not weaken. It still fails for the runtime, the
-        executor, the submission boundary, the orchestrator and everything
-        else -- the writer is durable storage, not a decision to cancel.
+        Under the old shape a module was exempt from all eleven symbols the
+        moment it was listed, so admitting the cancellation boundary -- which
+        needs exactly three -- would silently have licensed it to serialize
+        records, read the wire key sets and re-derive the transition graph.
+        It needs none of those and must never grow them: the writer owns
+        durability and legality, and a second implementation of either is
+        how two builds start disagreeing about what is on disk.
+
+        The guard did not weaken anywhere else. It still fails for the
+        runtime, the executor, the submission boundary, the permit, the
+        orchestrator and everything not named against the exact symbol.
         """
         root = pathlib.Path("core")
         users = []
         for f in sorted(root.glob("*.py")):
-            if f.name in self.SANCTIONED_CONSUMERS:
-                continue
             text = f.read_text()
             for sym in self.NEW_SYMBOLS:
-                if sym in text:
+                if sym in text and f.name not in self._sanctioned_for(sym):
                     users.append((f.name, sym))
         assert users == [], users
+
+    def test_the_boundary_is_sanctioned_for_exactly_three_symbols(self):
+        """
+        The sanction is pinned by VALUE, not merely exercised. Widening it
+        later -- to a serializer, to the key sets, to the transition table
+        -- has to be a visible edit to this list.
+        """
+        allowed = sorted(sym for sym in self.NEW_SYMBOLS
+                         if "cancel_boundary.py" in self._sanctioned_for(sym))
+        assert allowed == ["CancelJournalState", "CancelPreparedRecord",
+                           "CancelTransitionRecord"], allowed
+
+        forbidden = sorted(set(self.NEW_SYMBOLS) - set(allowed))
+        assert forbidden == [
+            "CANCEL_LEGAL_TRANSITIONS", "CANCEL_PREPARED_KEYS",
+            "CANCEL_TRANSITION_KEYS", "cancel_legal_transitions",
+            "deserialize_cancel_prepared", "deserialize_cancel_transition",
+            "serialize_cancel_prepared", "serialize_cancel_transition",
+        ], forbidden
+
+    def test_the_storage_layer_keeps_every_symbol(self):
+        """The three modules that own the format lost nothing."""
+        for sym in self.NEW_SYMBOLS:
+            assert self.STORAGE_CONSUMERS <= self._sanctioned_for(sym), sym
+
+    def test_no_module_outside_the_map_may_name_any_symbol(self):
+        """
+        A census of who is sanctioned at all, pinned by value so a new name
+        cannot be added without this assertion changing.
+        """
+        sanctioned = set(self.STORAGE_CONSUMERS)
+        for allowed in self.SYMBOL_CONSUMERS.values():
+            sanctioned |= allowed
+        assert sanctioned == {"mutation_journal_record.py",
+                              "mutation_journal_replay.py",
+                              "mutation_journal.py",
+                              "cancel_boundary.py"}, sorted(sanctioned)
+
+    def test_the_permit_module_names_no_cancel_record_symbol(self):
+        """
+        SPELLED OUT SEPARATELY, because the permit sits next to the boundary
+        and the temptation to let it "just build a record too" is exactly
+        the drift this guard exists to stop. Admission control holds no
+        durable record types.
+        """
+        text = pathlib.Path("core/cancel_permit.py").read_text()
+        assert [s for s in self.NEW_SYMBOLS if s in text] == []
 
     def test_the_journal_writer_appends_cancel_records_through_two_methods(
             self):
