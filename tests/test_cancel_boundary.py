@@ -55,12 +55,20 @@ from tests.conftest import journal_session
 MODULE = "core/cancel_boundary.py"
 
 NOW = dt.datetime(2026, 9, 17, 12, 0, 0, tzinfo=dt.timezone.utc)
-#: The order the CALLER asks about, and the canonical id the READ returns.
-#: Deliberately different so any use of the caller's value downstream is a
-#: visible failure rather than a coincidence.
-O_CALLER = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
-O_CANON = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
-O_OTHER = "11111111-2222-4333-8444-555555555555"
+#: THE ONE ORDER. The caller asks about it and the read answers about it,
+#: because those must be the same identity -- an earlier revision of this
+#: file used two different uuids here to make the caller's value visible
+#: downstream, which had the effect of pinning wrong-order substitution as
+#: correct. Provenance is now proven structurally (the AST guards below)
+#: and by object identity (`_DistinctText`), neither of which needs a
+#: second order to exist.
+O_TARGET = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+#: A DIFFERENT ORDER -- a genuinely different uuid identity, not another
+#: spelling of `O_TARGET`. Used only where a mismatch is the subject.
+O_OTHER = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+assert uuid.UUID(O_TARGET) != uuid.UUID(O_OTHER), "must differ as uuids"
+assert str(uuid.UUID(O_TARGET)) == O_TARGET, "must already be canonical"
+assert str(uuid.UUID(O_OTHER)) == O_OTHER, "must already be canonical"
 
 
 def _source(relpath=MODULE):
@@ -116,7 +124,21 @@ class _Boom(Exception):
             self.code = code
 
 
-def _active(target=O_CANON):
+def _distinct_text(value):
+    """
+    An EQUAL but DISTINCT `str` object -- exact `str`, never a subclass.
+
+    A subclass would be refused by the boundary's own type rule, and
+    rightly, so provenance cannot be tracked with one. Building the text
+    at runtime dodges interning without changing the value or the type,
+    which is all that is needed to tell two sources of one id apart.
+    """
+    built = "".join(list(value))
+    assert built == value and built is not value and type(built) is str
+    return built
+
+
+def _active(target=O_TARGET):
     return CancelTargetLookup(
         disposition=CancelTargetDisposition.ACTIVE, broker_order_id=target)
 
@@ -254,14 +276,14 @@ class TestLookupContract:
         """
         class Lookalike:
             disposition = CancelTargetDisposition.ACTIVE
-            broker_order_id = O_CANON
+            broker_order_id = O_TARGET
             observation = None
 
         with journal_session(tmp_path) as session:
             broker = _Broker()
             with pytest.raises(CancelBoundaryError, match="CancelTargetLookup"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(Lookalike()), mutate=broker)
             assert broker.count == 0
             assert _records(session.writer.path, "cancel_prepared") == []
@@ -269,11 +291,11 @@ class TestLookupContract:
     def test_12_a_foreign_disposition_is_refused(self, tmp_path):
         with journal_session(tmp_path) as session:
             bad = CancelTargetLookup(disposition="active",
-                                     broker_order_id=O_CANON)
+                                     broker_order_id=O_TARGET)
             broker = _Broker()
             with pytest.raises(CancelBoundaryError, match="disposition"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(bad), mutate=broker)
             assert broker.count == 0
 
@@ -292,7 +314,7 @@ class TestLookupContract:
             broker = _Broker()
             with pytest.raises(CancelBoundaryError, match="names no order"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(bad), mutate=broker)
             assert broker.count == 0
 
@@ -308,11 +330,11 @@ class TestLookupContract:
         """
         with journal_session(tmp_path) as session:
             bad = CancelTargetLookup(disposition=disposition,
-                                     broker_order_id=O_CANON)
+                                     broker_order_id=O_TARGET)
             broker = _Broker()
             with pytest.raises(CancelBoundaryError, match="carries a broker"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(bad), mutate=broker)
             assert broker.count == 0
 
@@ -321,7 +343,7 @@ class TestLookupContract:
         "{bbbbbbbb-cccc-4ddd-8eee-ffffffffffff}",
         "urn:uuid:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
         "bbbbbbbbcccc4ddd8eeeffffffffffff", 42, None, b"bytes",
-        uuid.UUID(O_CANON),
+        uuid.UUID(O_TARGET),
     ])
     def test_15_an_active_lookup_with_a_bad_id_is_refused(self, tmp_path,
                                                           bad_id):
@@ -332,7 +354,7 @@ class TestLookupContract:
             broker = _Broker()
             with pytest.raises(CancelBoundaryError):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(bad), mutate=broker)
             assert broker.count == 0
             assert _records(session.writer.path, "cancel_prepared") == []
@@ -341,10 +363,10 @@ class TestLookupContract:
         with journal_session(tmp_path) as session:
             bad = CancelTargetLookup(
                 disposition=CancelTargetDisposition.ACTIVE,
-                broker_order_id=O_CANON, observation="note")
+                broker_order_id=O_TARGET, observation="note")
             with pytest.raises(CancelBoundaryError, match="Observation"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(bad), mutate=_Broker())
 
 
@@ -354,7 +376,7 @@ class TestLookupContract:
 
 NO_OP = [
     (CancelTargetDisposition.TERMINAL, CancelDisposition.TARGET_TERMINAL,
-     O_CANON),
+     O_TARGET),
     (CancelTargetDisposition.ABSENT, CancelDisposition.TARGET_ABSENT, None),
     (CancelTargetDisposition.INCONCLUSIVE,
      CancelDisposition.LOOKUP_INCONCLUSIVE, None),
@@ -379,7 +401,7 @@ class TestNoOperationPaths:
             lookup = _Lookup(CancelTargetLookup(disposition=found,
                                                 broker_order_id=ident))
             out = _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=lookup, mutate=broker)
 
             assert out.disposition is expected
@@ -387,7 +409,7 @@ class TestNoOperationPaths:
             assert out.cancel_id is None
             assert out.exception is None
             assert broker.count == 0
-            assert lookup.asked == [O_CALLER], "exactly one read"
+            assert lookup.asked == [O_TARGET], "exactly one read"
             assert _records(session.writer.path, "cancel_prepared") == []
             assert _records(session.writer.path, "cancel_transition") == []
             assert registry._entries == {}
@@ -402,7 +424,7 @@ class TestNoOperationPaths:
         """
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=_Lookup(CancelTargetLookup(
                     disposition=CancelTargetDisposition.ABSENT)),
                 mutate=_Broker())
@@ -413,30 +435,30 @@ class TestNoOperationPaths:
     def test_19_a_terminal_target_reports_its_canonical_id(self, tmp_path):
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=_Lookup(CancelTargetLookup(
                     disposition=CancelTargetDisposition.TERMINAL,
-                    broker_order_id=O_CANON)),
+                    broker_order_id=O_TARGET)),
                 mutate=_Broker())
-            assert out.target_broker_order_id == O_CANON
+            assert out.target_broker_order_id == O_TARGET
 
     def test_20_an_unidentified_result_reports_what_was_asked(self, tmp_path):
         """No canonical id was established, so the requested one is all
         there honestly is to report."""
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=_Lookup(CancelTargetLookup(
                     disposition=CancelTargetDisposition.INCONCLUSIVE)),
                 mutate=_Broker())
-            assert out.target_broker_order_id == O_CALLER
+            assert out.target_broker_order_id == O_TARGET
 
     def test_21_the_lookup_observation_survives(self, tmp_path):
         obs = Observation(http_status=503, broker_code=None,
                           exception_type="Timeout", note="read failed")
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=_Lookup(CancelTargetLookup(
                     disposition=CancelTargetDisposition.INCONCLUSIVE,
                     observation=obs)),
@@ -450,9 +472,20 @@ class TestNoOperationPaths:
 
 class TestTargetMutationBinding:
     """
-    THE PRIMARY GATE. Every link is asserted against the SAME value, and
-    the caller's own argument is deliberately a different uuid so that any
-    downstream use of it is a visible failure rather than a coincidence.
+    THE PRIMARY GATE. Every link is asserted against the SAME value --
+    which is now the only correct thing to assert, because a lookup naming
+    a different order is refused outright (`TestTargetIdentity` below).
+
+    PROVENANCE IS PROVEN WITHOUT A SECOND ORDER. An earlier revision made
+    the caller's argument a different uuid from the lookup's so that any
+    downstream use of the caller's value was visible; that worked, but it
+    made a wrong-order substitution the thing these tests certified as
+    correct. The property actually wanted -- "the target came from the
+    lookup result, not from the caller's local" -- is a question about
+    PROVENANCE, not about VALUE, so it is asked as one: an equal-valued
+    but distinct `str` OBJECT, tracked with `is`. That is strictly
+    sharper, because it would also catch a defect that re-derived the
+    right value from the wrong source.
     """
 
     def test_22_the_chain_holds_end_to_end(self, tmp_path):
@@ -460,27 +493,41 @@ class TestTargetMutationBinding:
             registry = CancelPermitRegistry()
             broker = _Broker()
             out = _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=broker)
 
             prepared = _records(session.writer.path, "cancel_prepared")
             transition = _records(session.writer.path, "cancel_transition")
             assert len(prepared) == 1 and len(transition) == 1
 
             # lookup -> PREPARED -> transition -> outcome -> broker
-            assert prepared[0]["target_broker_order_id"] == O_CANON
-            assert transition[0]["target_broker_order_id"] == O_CANON
-            assert out.target_broker_order_id == O_CANON
-            assert broker.calls == [O_CANON]
+            assert prepared[0]["target_broker_order_id"] == O_TARGET
+            assert transition[0]["target_broker_order_id"] == O_TARGET
+            assert out.target_broker_order_id == O_TARGET
+            assert broker.calls == [O_TARGET]
 
     def test_23_the_caller_target_never_reaches_the_broker(self, tmp_path):
+        """
+        The value sent is the LOOKUP'S OBJECT, not the caller's.
+
+        Both are the same order and the same text -- they must be -- so
+        `==` cannot tell them apart and only `is` can. A defect that
+        passed the caller's own local through would be equal on every
+        value assertion in this class and is caught only here.
+        """
+        from_lookup = _distinct_text(O_TARGET)
+        assert from_lookup == O_TARGET and from_lookup is not O_TARGET
         with journal_session(tmp_path) as session:
             broker = _Broker()
             _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=broker)
-            assert O_CALLER not in broker.calls
-            assert broker.calls == [O_CANON]
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(from_lookup)), mutate=broker)
+            assert broker.calls == [O_TARGET], "the right value"
+            assert broker.calls[0] is from_lookup, (
+                "and it travelled from the lookup result, through PREPARED, "
+                "the permit and the consume, to the broker")
+            assert broker.calls[0] is not O_TARGET, (
+                "never the caller's own argument")
 
     def test_24_the_permit_is_bound_to_the_durable_target(self, tmp_path):
         """
@@ -501,8 +548,8 @@ class TestTargetMutationBinding:
 
             registry.grant = grant
             out = _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=_Broker())
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=_Broker())
 
             prepared = _records(session.writer.path, "cancel_prepared")[0]
             assert seen["target"] == prepared["target_broker_order_id"]
@@ -522,17 +569,17 @@ class TestTargetMutationBinding:
             registry.consume_before_cancel = consume
             broker = _Broker()
             _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=broker)
-            assert returned == [O_CANON]
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=broker)
+            assert returned == [O_TARGET]
             assert broker.calls == returned
 
     def test_26_every_identity_matches(self, tmp_path):
         with journal_session(tmp_path) as session:
             registry = CancelPermitRegistry()
             out = _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=_Broker())
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=_Broker())
             prepared = _records(session.writer.path, "cancel_prepared")[0]
             transition = _records(session.writer.path, "cancel_transition")[0]
             assert (prepared["cancel_id"] == transition["cancel_id"]
@@ -593,9 +640,9 @@ class TestOrdering:
         with journal_session(tmp_path) as session:
             registry = CancelPermitRegistry()
             events, look, mutate = self._recorded(
-                session, registry, _Broker(), _Lookup(_active(O_CANON)))
+                session, registry, _Broker(), _Lookup(_active(O_TARGET)))
             _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=look, mutate=mutate)
             assert events == ["lookup", "append_prepared", "grant",
                               "consume", "mutate", "append_transition"]
@@ -604,9 +651,9 @@ class TestOrdering:
         with journal_session(tmp_path) as session:
             registry = CancelPermitRegistry()
             events, look, mutate = self._recorded(
-                session, registry, _Broker(), _Lookup(_active(O_CANON)))
+                session, registry, _Broker(), _Lookup(_active(O_TARGET)))
             _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=look, mutate=mutate)
             assert events.index("append_prepared") < events.index("grant")
 
@@ -614,9 +661,9 @@ class TestOrdering:
         with journal_session(tmp_path) as session:
             registry = CancelPermitRegistry()
             events, look, mutate = self._recorded(
-                session, registry, _Broker(), _Lookup(_active(O_CANON)))
+                session, registry, _Broker(), _Lookup(_active(O_TARGET)))
             _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=look, mutate=mutate)
             assert events.index("consume") < events.index("mutate")
 
@@ -637,8 +684,8 @@ class TestOrdering:
                 seen["states"] = {i: registry.state(i) for i in ids}
 
             _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=mutate)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=mutate)
 
             assert len(seen["prepared_ids"]) == 1, "write-before-action"
             assert list(seen["states"].values()) == [
@@ -654,8 +701,8 @@ class TestOrdering:
                     _records(session.writer.path, "cancel_transition"))
 
             _boundary(session, registry).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=mutate)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=mutate)
             assert at_entry["transitions"] == 0
             assert len(_records(session.writer.path,
                                 "cancel_transition")) == 1
@@ -668,11 +715,11 @@ class TestOrdering:
         evidence nothing yet consumes.
         """
         with journal_session(tmp_path) as session:
-            lookup = _Lookup(_active(O_CANON))
+            lookup = _Lookup(_active(O_TARGET))
             _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
+                target_broker_order_id=O_TARGET, now=NOW,
                 lookup=lookup, mutate=_Broker())
-            assert lookup.asked == [O_CALLER]
+            assert lookup.asked == [O_TARGET]
 
 
 # ===========================================================================
@@ -684,8 +731,8 @@ class TestOutcomes:
     def test_33_a_returning_callable_acknowledges(self, tmp_path):
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=_Broker())
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=_Broker())
             assert out.disposition is CancelDisposition.MUTATED
             assert out.state is CancelJournalState.ACKNOWLEDGED
             assert out.exception is None
@@ -713,8 +760,8 @@ class TestOutcomes:
         with journal_session(tmp_path) as session:
             broker = _Broker(raises=_Boom(status=status))
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert out.state is CancelJournalState.REJECTED
             assert broker.count == 1
             assert _records(session.writer.path,
@@ -730,16 +777,16 @@ class TestOutcomes:
         with journal_session(tmp_path) as session:
             broker = _Broker(raises=_Boom(status=status))
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert out.state is CancelJournalState.AMBIGUOUS
             assert broker.count == 1
 
     def test_37_a_404_is_not_absence_or_terminality(self, tmp_path):
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)),
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)),
                 mutate=_Broker(raises=_Boom(status=404)))
             assert out.state is CancelJournalState.AMBIGUOUS
             assert out.disposition is CancelDisposition.MUTATED
@@ -753,8 +800,8 @@ class TestOutcomes:
     def test_38_a_statusless_failure_is_ambiguous(self, tmp_path, exc):
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=_Broker(raises=exc))
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=_Broker(raises=exc))
             assert out.state is CancelJournalState.AMBIGUOUS
             assert out.exception is exc
 
@@ -766,8 +813,8 @@ class TestOutcomes:
         """
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)),
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)),
                 mutate=_Broker(raises=KeyboardInterrupt()))
             assert out.state is CancelJournalState.AMBIGUOUS
             assert isinstance(out.exception, KeyboardInterrupt)
@@ -787,8 +834,8 @@ class TestOutcomes:
             root.mkdir()
             with journal_session(root) as session:
                 out = _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)),
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)),
                     mutate=_Broker(raises=raises))
                 assert out.state is not CancelJournalState.UNRESOLVED
                 rows = _records(session.writer.path, "cancel_transition")
@@ -798,8 +845,8 @@ class TestOutcomes:
     def test_41_the_observation_records_the_status(self, tmp_path):
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)),
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)),
                 mutate=_Broker(raises=_Boom(status=503, code=40310000)))
             assert out.observation.http_status == 503
             assert out.observation.broker_code == 40310000
@@ -810,8 +857,8 @@ class TestOutcomes:
         body into the journal."""
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)),
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)),
                 mutate=_Broker(raises=_Boom(status=500)))
             assert len(out.observation.note) <= 200
             assert "boom" not in out.observation.note
@@ -832,8 +879,8 @@ class TestOneAttempt:
         with journal_session(tmp_path) as session:
             broker = _Broker(raises=raises)
             _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert broker.count == 1
 
     def test_44_no_loop_encloses_the_mutation(self):
@@ -862,8 +909,8 @@ class TestOneAttempt:
             session.writer.append_cancel_prepared_at_next_seq = boom
             with pytest.raises(RuntimeError, match="durability"):
                 _boundary(session, registry).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert broker.count == 0
             assert registry._entries == {}, "no permission was created"
 
@@ -886,8 +933,8 @@ class TestOneAttempt:
             registry.grant = boom
             with pytest.raises(CancelPermitError):
                 _boundary(session, registry).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert broker.count == 0
             assert len(_records(session.writer.path, "cancel_prepared")) == 1
             assert _records(session.writer.path, "cancel_transition") == []
@@ -906,8 +953,8 @@ class TestOneAttempt:
             registry.consume_before_cancel = boom
             with pytest.raises(CancelPermitError):
                 _boundary(session, registry).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert broker.count == 0
             assert len(_records(session.writer.path, "cancel_prepared")) == 1
 
@@ -927,8 +974,8 @@ class TestOneAttempt:
             session.writer.append_cancel_transition_at_next_seq = boom
             with pytest.raises(RuntimeError, match="transition durability"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert broker.count == 1, "the mutation was entered exactly once"
 
     def test_49_a_post_send_failure_is_not_rewritten_after_an_error(
@@ -942,8 +989,8 @@ class TestOneAttempt:
             session.writer.append_cancel_transition_at_next_seq = boom
             with pytest.raises(RuntimeError, match="transition durability"):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=broker)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=broker)
             assert broker.count == 1
 
 
@@ -977,8 +1024,8 @@ class TestAttemptOwnershipContract:
             session.writer.append_cancel_transition_at_next_seq = boom
             with pytest.raises(RuntimeError):
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=mutate)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=mutate)
             assert attempted is True, (
                 "the caller must still be able to see the venue was reached")
 
@@ -1000,8 +1047,8 @@ class TestAttemptOwnershipContract:
             registry.consume_before_cancel = boom
             with pytest.raises(CancelPermitError):
                 _boundary(session, registry).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
-                    lookup=_Lookup(_active(O_CANON)), mutate=mutate)
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_TARGET)), mutate=mutate)
             assert attempted is False, (
                 "nothing was sent, so the caller must not treat it as sent")
 
@@ -1014,8 +1061,8 @@ class TestAttemptOwnershipContract:
                 events.append("broker_entry")
 
             _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=mutate)
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=mutate)
             assert events == ["attempted", "broker_entry"]
 
     def test_53_the_boundary_owns_no_attempt_flag(self):
@@ -1145,7 +1192,15 @@ class TestDataflowGuards:
         assert kw["target_broker_order_id"].attr == "target_broker_order_id"
         assert not grants[0].args, "keyword-only, so no transposition"
 
-    def test_59_the_prepared_target_is_the_lookup_canonical_id(self):
+    def test_59_the_prepared_target_is_the_validated_lookup_target(self):
+        """
+        SOURCED FROM THE VALIDATED LOOKUP RESULT, which `_require_lookup`
+        has already proven to be the requested identity. The equality
+        does not license shortcutting the chain: PREPARED must still be
+        built from `found.broker_order_id` and not from the caller's
+        local, so the durable record and the permit stay bound to what
+        the read actually returned.
+        """
         fn = _cancel_fn()
         drafts = [n for n in ast.walk(fn)
                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
@@ -1235,25 +1290,25 @@ class TestCancelId:
                           CancelTargetDisposition.ABSENT,
                           CancelTargetDisposition.INCONCLUSIVE,
                           CancelTargetDisposition.PERMANENT_FAILURE):
-                ident = (O_CANON if found is CancelTargetDisposition.TERMINAL
+                ident = (O_TARGET if found is CancelTargetDisposition.TERMINAL
                          else None)
                 _boundary(session).cancel(
-                    target_broker_order_id=O_CALLER, now=NOW,
+                    target_broker_order_id=O_TARGET, now=NOW,
                     lookup=_Lookup(CancelTargetLookup(disposition=found,
                                                       broker_order_id=ident)),
                     mutate=_Broker())
             assert minted == [], "no identity for a non-operation"
 
             _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=_Broker())
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=_Broker())
             assert len(minted) == 1, "exactly one identity per operation"
 
     def test_64_the_id_is_canonical(self, tmp_path):
         with journal_session(tmp_path) as session:
             out = _boundary(session).cancel(
-                target_broker_order_id=O_CALLER, now=NOW,
-                lookup=_Lookup(_active(O_CANON)), mutate=_Broker())
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=_Broker())
             assert str(uuid.UUID(out.cancel_id)) == out.cancel_id
 
 
@@ -1473,3 +1528,433 @@ class TestUnwired:
                 assert builds == [], (name, [n.lineno for n in builds])
                 assert sorted(set(operates)) == sorted(
                     self.PERMIT_OPERATIONS), (name, operates)
+
+
+# ===========================================================================
+# TI1-TI9  TARGET IDENTITY -- the answer must be about the order asked about
+# ===========================================================================
+
+class _RecordingRegistry(CancelPermitRegistry):
+    """
+    A real registry that counts the two operations that matter.
+
+    SUBCLASSING THE REAL THING, not standing in for it, because the
+    zero-side-effect claim is about the real machine. The boundary's
+    constructor takes `isinstance`, so a subclass is accepted.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.grants = []
+        self.consumes = []
+
+    def grant(self, *, cancel_id, target_broker_order_id):
+        self.grants.append((cancel_id, target_broker_order_id))
+        return super().grant(cancel_id=cancel_id,
+                             target_broker_order_id=target_broker_order_id)
+
+    def consume_before_cancel(self, permit):
+        value = super().consume_before_cancel(permit)
+        self.consumes.append(value)
+        return value
+
+
+def _lines(path):
+    """Durable bytes, counted as the journal's own append unit."""
+    return len(pathlib.Path(path).read_text().splitlines())
+
+
+class TestTargetIdentity:
+    """
+    AN ANSWER ABOUT ANOTHER ORDER IS NOT AN ANSWER.
+
+    THE DEFECT THESE PIN. Before the correction, a lookup reporting ACTIVE
+    for a DIFFERENT uuid was carried through the whole chain untouched: an
+    id was minted, PREPARED was written for the other order, a permit was
+    granted and spent on it, and the mutation callable was called with it.
+    The chain was internally perfect and anchored to nothing. After Slice B
+    that is a real DELETE against an order nobody asked to cancel.
+
+    WHY REFUSAL AND NOT A DISPOSITION. The five dispositions describe what
+    a READ ESTABLISHED about the target. A result about another order
+    established nothing about this one, so there is no honest disposition
+    to return -- TARGET_TERMINAL in particular would tell the caller its
+    order is dead on another order's evidence, which is the silent half of
+    the defect and the worse one. It is an adapter contradiction, so it
+    joins the other contradictions `_require_lookup` raises on.
+
+    THE REAL CLIENT CANNOT PRODUCE THIS (`lookup_order_by_broker_order_id`
+    already compares the returned id and answers INCONCLUSIVE on a
+    mismatch, pinned in `tests/test_order_read.py`). These are about the
+    adapter that will sit between it and here, which does not exist yet.
+    """
+
+    # -- TI1  the matching path is untouched -----------------------------
+
+    def test_ti1_a_matching_active_target_still_cancels(self, tmp_path):
+        with journal_session(tmp_path) as session:
+            registry = _RecordingRegistry()
+            broker = _Broker()
+            out = _boundary(session, registry).cancel(
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(_active(O_TARGET)), mutate=broker)
+
+            assert out.disposition is CancelDisposition.MUTATED
+            assert out.state is CancelJournalState.ACKNOWLEDGED
+            prepared = _records(session.writer.path, "cancel_prepared")
+            transition = _records(session.writer.path, "cancel_transition")
+            assert len(prepared) == 1 and len(transition) == 1
+            # requested == lookup == PREPARED == permit == consume
+            #           == mutate == transition == outcome
+            assert {O_TARGET} == {
+                prepared[0]["target_broker_order_id"],
+                transition[0]["target_broker_order_id"],
+                out.target_broker_order_id,
+                registry.grants[0][1],
+                registry.consumes[0],
+                broker.calls[0],
+            }
+            assert broker.count == 1, "exactly one callback"
+
+    def test_ti1b_a_matching_terminal_target_is_still_a_no_operation(
+            self, tmp_path):
+        with journal_session(tmp_path) as session:
+            registry = _RecordingRegistry()
+            broker = _Broker()
+            before = _lines(session.writer.path)
+            out = _boundary(session, registry).cancel(
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(CancelTargetLookup(
+                    disposition=CancelTargetDisposition.TERMINAL,
+                    broker_order_id=O_TARGET)),
+                mutate=broker)
+
+            assert out.disposition is CancelDisposition.TARGET_TERMINAL
+            assert out.state is None and out.cancel_id is None
+            assert out.target_broker_order_id == O_TARGET
+            assert _lines(session.writer.path) == before
+            assert registry.grants == [] and registry.consumes == []
+            assert broker.count == 0
+
+    # -- TI2  the public input contract is unchanged ---------------------
+
+    @pytest.mark.parametrize("spelling", [
+        O_TARGET.upper(),
+        "{" + O_TARGET + "}",
+        "urn:uuid:" + O_TARGET,
+        uuid.UUID(O_TARGET),
+    ], ids=["upper", "braced", "urn", "uuid-object"])
+    def test_ti2_noncanonical_caller_input_is_still_refused(
+            self, tmp_path, spelling):
+        """
+        THE IDENTITY CHECK ADDS NO NORMALIZATION PATH.
+
+        This is what makes exact string equality the right comparison
+        rather than a merely convenient one: the caller's target is
+        already forced to the one canonical spelling before the lookup is
+        even called, so two equal uuid identities are necessarily equal
+        TEXT and nothing is lost by comparing text. Were this contract
+        ever broadened, the equality below would silently weaken into a
+        spelling test.
+        """
+        with journal_session(tmp_path) as session:
+            registry = _RecordingRegistry()
+            broker = _Broker()
+            lookup = _Lookup(_active(O_TARGET))
+            before = _lines(session.writer.path)
+
+            with pytest.raises(CancelBoundaryError):
+                _boundary(session, registry).cancel(
+                    target_broker_order_id=spelling, now=NOW,
+                    lookup=lookup, mutate=broker)
+
+            assert lookup.asked == [], "refused before the read"
+            assert _lines(session.writer.path) == before
+            assert registry.grants == [] and registry.consumes == []
+            assert broker.count == 0
+
+    # -- TI3/TI4  a different identity is refused ------------------------
+
+    @pytest.mark.parametrize("disposition", [
+        CancelTargetDisposition.ACTIVE,
+        CancelTargetDisposition.TERMINAL,
+    ], ids=["active", "terminal"])
+    def test_ti3_ti4_a_different_uuid_is_refused(self, tmp_path,
+                                                 disposition):
+        assert uuid.UUID(O_OTHER) != uuid.UUID(O_TARGET), (
+            "the premise: two identities, not two spellings")
+        with journal_session(tmp_path) as session:
+            with pytest.raises(CancelBoundaryError) as excinfo:
+                _boundary(session).cancel(
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(CancelTargetLookup(
+                        disposition=disposition, broker_order_id=O_OTHER)),
+                    mutate=_Broker())
+        assert not isinstance(excinfo.value, CancelPermitError), (
+            "refused by the boundary, not by the permit machine")
+
+    def test_ti4b_a_terminal_mismatch_is_not_terminal_evidence(self,
+                                                               tmp_path):
+        """
+        THE SILENT HALF. Returning TARGET_TERMINAL here would tell the
+        caller the order it asked about is dead, on a reading of another
+        order -- so order A stays live, un-cancelled, and nothing reports
+        a problem. A raise is the only answer that cannot be mistaken for
+        evidence.
+        """
+        with journal_session(tmp_path) as session:
+            with pytest.raises(CancelBoundaryError):
+                _boundary(session).cancel(
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(CancelTargetLookup(
+                        disposition=CancelTargetDisposition.TERMINAL,
+                        broker_order_id=O_OTHER)),
+                    mutate=_Broker())
+
+    def test_ti4c_the_refusal_names_the_contradiction_not_broker_text(
+            self, tmp_path):
+        with journal_session(tmp_path) as session:
+            with pytest.raises(CancelBoundaryError) as excinfo:
+                _boundary(session).cancel(
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(_active(O_OTHER)), mutate=_Broker())
+        message = str(excinfo.value)
+        assert "different order" in message
+        assert len(message) < 500, "bounded, not an unbounded rendering"
+
+    # -- TI5/TI6/TI7  the mismatch census --------------------------------
+
+    @pytest.mark.parametrize("disposition", [
+        CancelTargetDisposition.ACTIVE,
+        CancelTargetDisposition.TERMINAL,
+    ], ids=["active", "terminal"])
+    def test_ti5_a_mismatch_writes_no_durable_bytes(self, tmp_path,
+                                                    disposition):
+        with journal_session(tmp_path) as session:
+            before = _lines(session.writer.path)
+            with pytest.raises(CancelBoundaryError):
+                _boundary(session).cancel(
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(CancelTargetLookup(
+                        disposition=disposition, broker_order_id=O_OTHER)),
+                    mutate=_Broker())
+
+            assert _lines(session.writer.path) == before, "no appends"
+            assert _records(session.writer.path, "cancel_prepared") == []
+            assert _records(session.writer.path, "cancel_transition") == []
+
+    @pytest.mark.parametrize("disposition", [
+        CancelTargetDisposition.ACTIVE,
+        CancelTargetDisposition.TERMINAL,
+    ], ids=["active", "terminal"])
+    def test_ti6_a_mismatch_grants_and_consumes_nothing(self, tmp_path,
+                                                        disposition):
+        with journal_session(tmp_path) as session:
+            registry = _RecordingRegistry()
+            with pytest.raises(CancelBoundaryError):
+                _boundary(session, registry).cancel(
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(CancelTargetLookup(
+                        disposition=disposition, broker_order_id=O_OTHER)),
+                    mutate=_Broker())
+
+            assert registry.grants == [] and registry.consumes == []
+            # No operation exists, so neither order can be known to it.
+            for ident in (O_TARGET, O_OTHER):
+                assert registry.state(ident) is CancelPermitState.UNKNOWN
+
+    @pytest.mark.parametrize("disposition", [
+        CancelTargetDisposition.ACTIVE,
+        CancelTargetDisposition.TERMINAL,
+    ], ids=["active", "terminal"])
+    def test_ti7_a_mismatch_reaches_no_broker(self, tmp_path, disposition):
+        with journal_session(tmp_path) as session:
+            broker = _Broker()
+            with pytest.raises(CancelBoundaryError):
+                _boundary(session).cancel(
+                    target_broker_order_id=O_TARGET, now=NOW,
+                    lookup=_Lookup(CancelTargetLookup(
+                        disposition=disposition, broker_order_id=O_OTHER)),
+                    mutate=broker)
+
+            assert broker.count == 0
+            assert O_OTHER not in broker.calls
+            assert O_TARGET not in broker.calls
+
+    def test_ti7b_no_cancel_id_is_minted_for_a_mismatch(self, tmp_path,
+                                                        monkeypatch):
+        import core.cancel_boundary as B
+
+        minted = []
+        real = B._uuid.uuid4
+
+        def counted():
+            value = real()
+            minted.append(value)
+            return value
+
+        monkeypatch.setattr(B._uuid, "uuid4", counted)
+        with journal_session(tmp_path) as session:
+            for disposition in (CancelTargetDisposition.ACTIVE,
+                                CancelTargetDisposition.TERMINAL):
+                with pytest.raises(CancelBoundaryError):
+                    _boundary(session).cancel(
+                        target_broker_order_id=O_TARGET, now=NOW,
+                        lookup=_Lookup(CancelTargetLookup(
+                            disposition=disposition,
+                            broker_order_id=O_OTHER)),
+                        mutate=_Broker())
+            assert minted == [], "no identity for a refused contradiction"
+
+    # -- TI8  everything else is unchanged -------------------------------
+
+    @pytest.mark.parametrize("disposition,expected", [
+        (CancelTargetDisposition.ABSENT, CancelDisposition.TARGET_ABSENT),
+        (CancelTargetDisposition.INCONCLUSIVE,
+         CancelDisposition.LOOKUP_INCONCLUSIVE),
+        (CancelTargetDisposition.PERMANENT_FAILURE,
+         CancelDisposition.LOOKUP_PERMANENT_FAILURE),
+    ], ids=["absent", "inconclusive", "permanent_failure"])
+    def test_ti8_unidentified_dispositions_are_untouched(
+            self, tmp_path, disposition, expected):
+        """
+        IDENTITY EQUALITY DOES NOT APPLY WHERE NO ORDER IS NAMED. These
+        three carry no `broker_order_id` -- the shape contract already
+        refuses one -- so there is nothing to compare, and inventing a
+        target to compare against would be the fabrication the shape rule
+        exists to prevent.
+        """
+        with journal_session(tmp_path) as session:
+            registry = _RecordingRegistry()
+            broker = _Broker()
+            before = _lines(session.writer.path)
+            out = _boundary(session, registry).cancel(
+                target_broker_order_id=O_TARGET, now=NOW,
+                lookup=_Lookup(CancelTargetLookup(disposition=disposition)),
+                mutate=broker)
+
+            assert out.disposition is expected
+            assert out.state is None and out.cancel_id is None
+            assert out.target_broker_order_id == O_TARGET
+            assert _lines(session.writer.path) == before
+            assert registry.grants == [] and registry.consumes == []
+            assert broker.count == 0
+
+    def test_ti8b_the_shape_contract_is_not_weakened_by_the_new_check(
+            self, tmp_path):
+        """The identity rule is ADDITIONAL. Every prior contradiction is
+        still refused, and an unidentified result carrying the REQUESTED
+        id is still refused -- matching the target does not license
+        naming one."""
+        cases = [
+            object(),
+            CancelTargetLookup(disposition="active",
+                               broker_order_id=O_TARGET),
+            CancelTargetLookup(disposition=CancelTargetDisposition.ACTIVE,
+                               broker_order_id=None),
+            CancelTargetLookup(disposition=CancelTargetDisposition.ABSENT,
+                               broker_order_id=O_TARGET),
+            CancelTargetLookup(disposition=CancelTargetDisposition.ACTIVE,
+                               broker_order_id=O_TARGET.upper()),
+            CancelTargetLookup(disposition=CancelTargetDisposition.ACTIVE,
+                               broker_order_id=O_TARGET,
+                               observation="note"),
+        ]
+        with journal_session(tmp_path) as session:
+            for bad in cases:
+                with pytest.raises(CancelBoundaryError):
+                    _boundary(session).cancel(
+                        target_broker_order_id=O_TARGET, now=NOW,
+                        lookup=_Lookup(bad), mutate=_Broker())
+
+    # -- TI9  the ordering is structural ---------------------------------
+
+    def test_ti9_the_identity_check_lives_in_the_lookup_gate(self):
+        """
+        The comparison exists, is in `_require_lookup`, and compares the
+        VALIDATED lookup id against the requested one -- not against the
+        outcome target, the prepared record or anything else.
+        """
+        gate = [n for n in ast.walk(_tree())
+                if isinstance(n, ast.FunctionDef)
+                and n.name == "_require_lookup"][0]
+        assert "requested" in {a.arg for a in gate.args.args}, (
+            "the gate must be given the caller's target to compare with")
+
+        compares = [
+            n for n in ast.walk(gate)
+            if isinstance(n, ast.Compare)
+            and isinstance(n.ops[0], ast.NotEq)
+            and isinstance(n.left, ast.Attribute)
+            and n.left.attr == "broker_order_id"
+            and isinstance(n.left.value, ast.Name)
+            and n.left.value.id == "result"
+            and isinstance(n.comparators[0], ast.Name)
+            and n.comparators[0].id == "requested"
+        ]
+        assert len(compares) == 1, (
+            "exactly one `result.broker_order_id != requested`")
+
+        # EXACT EQUALITY, NOT A NORMALISED ONE. Reparsing or casefolding
+        # would accept spellings the canonical validators already refuse.
+        loosened = [n.func.attr for n in ast.walk(gate)
+                    if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and n.func.attr in {"lower", "upper", "casefold",
+                                        "strip", "startswith", "endswith"}]
+        assert loosened == [], loosened
+        assert "UUID" not in ast.dump(gate), (
+            "no reparse: both sides are already canonical text")
+
+    def test_ti9b_the_gate_precedes_every_cancellation_side_effect(self):
+        """
+        STATEMENT ORDER, NOT LINE NUMBERS. `_require_lookup` must be
+        called in `cancel()` before the id mint, the durable append, the
+        grant, the consume and the mutation -- so a future edit cannot
+        move a side effect above the check.
+        """
+        fn = _cancel_fn()
+
+        def index_of(predicate):
+            for i, stmt in enumerate(fn.body):
+                for node in ast.walk(stmt):
+                    if predicate(node):
+                        return i
+            return None
+
+        def calls(name):
+            return lambda n: (
+                isinstance(n, ast.Call)
+                and ((isinstance(n.func, ast.Attribute)
+                      and n.func.attr == name)
+                     or (isinstance(n.func, ast.Name) and n.func.id == name)))
+
+        gate = index_of(calls("_require_lookup"))
+        assert gate is not None, "the gate is called at all"
+
+        for side_effect in ("uuid4",
+                            "append_cancel_prepared_at_next_seq",
+                            "grant",
+                            "consume_before_cancel",
+                            "mutate",
+                            # the transition append lives in the helper,
+                            # so the helper CALL is what is ordered here
+                            "_append_transition"):
+            where = index_of(calls(side_effect))
+            assert where is not None, f"{side_effect} still exists"
+            assert gate < where, (
+                f"{side_effect} runs at statement {where}, at or before the "
+                f"identity gate at {gate}")
+
+    def test_ti9c_the_gate_is_given_the_caller_target(self):
+        """The call site must pass the REQUESTED value -- a gate handed
+        the lookup's own id would compare it with itself."""
+        fn = _cancel_fn()
+        gate_calls = [n for n in ast.walk(fn)
+                      if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Attribute)
+                      and n.func.attr == "_require_lookup"]
+        assert len(gate_calls) == 1
+        passed = gate_calls[0].args[-1]
+        assert isinstance(passed, ast.Name) and passed.id == "requested", (
+            ast.dump(passed))

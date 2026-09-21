@@ -15,16 +15,32 @@ THE TARGET CHAIN IS THE POINT, and it is a chain rather than a check
 because no single assertion can hold it. Each link is the source of the
 next:
 
-    lookup.broker_order_id  ->  the PREPARED record's target
-                            ->  the permit's frozen target
-                            ->  the value consuming that permit returns
-                            ->  the sole argument to the mutation callable
+    the caller's target  ==  lookup.broker_order_id
+                         ->  the PREPARED record's target
+                         ->  the permit's frozen target
+                         ->  the value consuming that permit returns
+                         ->  the sole argument to the mutation callable
 
-The caller's own `target_broker_order_id` is used for exactly one thing:
-asking the lookup about it. After that it is never read again. A defect
-that reintroduced it -- a stale local, a shadowed name -- would be
-cancelling an order this process never recorded, and the journal would
-only notice when the outcome was written, which is after the venue acted.
+THE FIRST LINK IS AN EQUALITY AND THE REST ARE ASSIGNMENTS, and the
+difference is deliberate. An identified lookup result must name the very
+order that was asked about, checked before anything else happens; a
+result naming a different order is refused outright. Everything after
+that is sourced from the link before it rather than re-derived, so no
+later step can disagree with what was durably committed.
+
+Both halves are required and neither substitutes for the other. Without
+the equality the chain is internally perfect and anchored to nothing --
+an adapter that answered about order B would have this process durably
+commit to, permit and cancel B while the caller was asking about A.
+Without the assignments the equality is a claim about a moment rather
+than about what was recorded, and a defect reintroducing the caller's
+own local -- a stale name, a shadowed one -- would be cancelling an
+order this process never recorded, which the journal would only notice
+when the outcome was written, after the venue acted.
+
+So the caller's `target_broker_order_id` is read for exactly two things:
+asking the lookup about it, and proving the answer is about it. It is
+never the value that flows onward.
 
 THIS IS NOT BROKER CODE. No client, no SDK, no HTTP, no status strings.
 The lookup and the mutation arrive as callables and the lookup answers in
@@ -153,10 +169,17 @@ class CancelTargetLookup(NamedTuple):
     diagnostics -- and anything more would be a vendor model arriving
     through the back door.
 
-    `broker_order_id` IS THE LOOKUP'S SPELLING, NOT THE CALLER'S. The
-    exact read is the canonicaliser, and the record written from this
-    value is what every later comparison uses. It is validated on arrival
-    rather than trusted, because this type is constructible by anyone.
+    `broker_order_id` IS THE LOOKUP'S SPELLING OF THE ORDER THAT WAS
+    ASKED ABOUT -- never another order. The read reports the identity it
+    was issued for, and the record written from this value is what every
+    later comparison uses, so this field may differ from the caller's
+    argument in provenance but NOT in identity: an identified result
+    whose id is not the requested one is refused before any durable byte.
+    That refusal is not a formality. This type is a `NamedTuple` this
+    module defines, constructible by anyone, and the adapter that will
+    build one from a broker read does not exist yet; "the adapter would
+    never name another order" is exactly the assumption a boundary should
+    not be resting a DELETE on. It is validated on arrival, not trusted.
     """
 
     disposition: CancelTargetDisposition
@@ -384,15 +407,25 @@ class CancelBoundary:
 
     # -- helpers ---------------------------------------------------------
 
-    def _require_lookup(self, result: object) -> CancelTargetLookup:
+    def _require_lookup(self, result: object,
+                        requested: str) -> CancelTargetLookup:
         """
-        Refuse a lookup result that contradicts itself.
+        Refuse a lookup result that contradicts itself or names another order.
 
         THE CALLABLE IS INJECTED, SO THE RESULT IS AN INPUT. An adapter
         bug -- or a stand-in built by hand -- could report ACTIVE while
         naming no order, or report ABSENT while carrying one. Either would
         put a claim nothing established at the head of the target chain,
         so both are refused before a single durable byte.
+
+        AND IT COULD NAME A DIFFERENT ORDER. That is the same class of
+        defect and the only one whose cost is a cancellation sent against
+        an order nobody asked about, so *requested* is passed in and every
+        identified result must agree with it. Without this the chain below
+        is internally perfect and anchored to nothing: the caller's
+        argument would be read once, to ask the question, and then no
+        answer about any order could be refused for being about the wrong
+        one.
         """
         if type(result) is not CancelTargetLookup:
             raise CancelBoundaryError(
@@ -413,6 +446,24 @@ class CancelBoundary:
                     f"carry the canonical id it was read under."
                 )
             _require_canonical_uuid(result.broker_order_id, "broker_order_id")
+            # THE ANSWER MUST BE ABOUT THE ORDER THAT WAS ASKED ABOUT.
+            # EXACT STRING EQUALITY, AND NOTHING IS REPARSED: both sides
+            # have just been through `_require_canonical_uuid`, so each is
+            # an exact `str` in the one canonical spelling of its uuid, and
+            # two equal uuid identities are therefore necessarily equal
+            # text. Comparing parsed values instead would accept a
+            # non-canonical spelling that the validators have already
+            # refused, and casefolding or trimming would accept text no
+            # canonical id can have.
+            if result.broker_order_id != requested:
+                raise CancelBoundaryError(
+                    f"a {result.disposition.value!r} lookup answered about a "
+                    f"different order: asked about {requested!r}, told about "
+                    f"{result.broker_order_id!r}. An answer about another "
+                    f"order is not an answer about this one -- acting on it "
+                    f"would cancel an order nobody asked to cancel, or treat "
+                    f"another order's death as this one's."
+                )
         elif result.broker_order_id is not None:
             raise CancelBoundaryError(
                 f"a {result.disposition.value!r} lookup carries a broker "
@@ -508,12 +559,16 @@ class CancelBoundary:
         state.
 
         Args:
-            target_broker_order_id: The order to ask about. Used to call
-                *lookup* and for nothing else afterwards.
+            target_broker_order_id: The order to cancel, as canonical
+                lower-case uuid text. Used to call *lookup*, and to
+                require that an identified answer is about this order.
+                It is never the value that flows onward into the record,
+                the permit or the request.
             now: Aware UTC datetime for both records. Supplied, never read
                 from a clock here.
             lookup: Called exactly once, with *target_broker_order_id*.
-                Must return a `CancelTargetLookup`.
+                Must return a `CancelTargetLookup`, and an ACTIVE or
+                TERMINAL one must name that same order.
             mutate: Called at most once, with the target the consumed
                 permit returned. Whatever it raises is classified, never
                 translated.
@@ -523,7 +578,10 @@ class CancelBoundary:
             the four no-operation dispositions.
 
         Raises:
-            CancelBoundaryError: an input was unusable. Nothing durable
+            CancelBoundaryError: an input was unusable -- including an
+                ACTIVE or TERMINAL lookup result naming an order other
+                than *target_broker_order_id*, which is an adapter
+                contradiction and never a disposition. Nothing durable
                 was written unless the message says otherwise.
             MutationJournalError / JournalRecordError: a durable append
                 failed. If this is raised after *mutate* was entered, the
@@ -546,7 +604,7 @@ class CancelBoundary:
         # an argument: a result computed before this call could describe a
         # target that has since moved, and a caller could supply one that
         # no read produced.
-        found = self._require_lookup(lookup(requested))
+        found = self._require_lookup(lookup(requested), requested)
 
         # 2. ONLY A LIVE ORDER HAS A CANCELLATION TO MAKE. The other four
         # answers create no identity, no record, no permission and no
@@ -569,8 +627,11 @@ class CancelBoundary:
         # would burn an identity for every read that decided nothing.
         cancel_id = str(_uuid.uuid4())
 
-        # 4. The draft. THE TARGET IS THE LOOKUP'S CANONICAL SPELLING --
-        # the caller's argument is not read again from this point on.
+        # 4. The draft. THE TARGET IS THE LOOKUP'S OWN VALUE, already
+        # proven to be the requested identity by `_require_lookup`. The
+        # caller's argument is not read again from this point on: the
+        # equality was established above, so re-deriving the target from
+        # it here would only create a second source for one fact.
         draft = CancelPreparedRecord(
             journal_schema=JOURNAL_SCHEMA,
             cancel_id=cancel_id,
