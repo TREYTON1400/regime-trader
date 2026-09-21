@@ -1216,9 +1216,15 @@ class TestUnwired:
                 if (isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Attribute)
                         and node.func.attr == "cancel"):
-                    callers.append((f.name, node.lineno))
+                    callers.append(f.name)
+        # F17 SLICE B. Construction and invocation are STILL different
+        # facts and are still asserted separately: one module builds the
+        # boundary, a DIFFERENT one calls it, and neither does the other's
+        # job. The permit role model is untouched by this -- the consumer
+        # reaches `cancel()` and nothing else, which the two tests below
+        # continue to enforce.
         assert builders == ["mutation_runtime.py"], builders
-        assert callers == [], callers
+        assert callers == ["order_executor.py"], callers
 
     def test_61_only_sanctioned_modules_import_the_permit(self):
         """

@@ -1647,8 +1647,16 @@ class TestNotWired:
             if isinstance(node, ast.ImportFrom)
             and node.module == "core.mutation_journal_record"
             for alias in node.names)
-        assert imported == ["JournalOrderType", "JournalSide", "JournalState",
-                            "JournalTimeInForce"], imported
+        # F17 SLICE B ADDS EXACTLY TWO MORE, AND BOTH ARE READS. The
+        # executor branches on `CancelJournalState` to decide whether a
+        # cancellation was ambiguous, and builds one `Observation` of
+        # bounded broker evidence for the boundary to carry. Neither
+        # constructs, appends or reaches a record: the list below is still
+        # enums plus one value type, and the three bans beneath it are
+        # unchanged.
+        assert imported == ["CancelJournalState", "JournalOrderType",
+                            "JournalSide", "JournalState",
+                            "JournalTimeInForce", "Observation"], imported
         assert "new_prepared_record" not in src
         assert "PreparedRecord" not in src
         assert "TransitionRecord" not in src

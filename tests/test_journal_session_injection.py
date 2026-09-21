@@ -431,10 +431,13 @@ class TestUnwired:
         # submit must DESCRIBE its mutation to the boundary and branch on the
         # outcome state it is handed back; it still builds no record, reaches
         # no writer and opens nothing.
+        # F17 SLICE B adds `CancelJournalState` (branched on) and
+        # `Observation` (built, bounded, handed to the cancel boundary).
+        # Still no writer, no session factory, no record construction.
         assert names == [
             ("core.mutation_journal_record",
-             ("JournalOrderType", "JournalSide", "JournalState",
-              "JournalTimeInForce")),
+             ("CancelJournalState", "JournalOrderType", "JournalSide",
+              "JournalState", "JournalTimeInForce", "Observation")),
             ("core.mutation_journal_session", ("JournalSession",))], names
 
     def test_20_no_journal_capability_is_used(self):

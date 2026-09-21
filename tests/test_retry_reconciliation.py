@@ -54,7 +54,7 @@ from core.risk_manager import (
     TradeSignal,
 )
 from core.order_intent import IntentKind
-from tests.conftest import entry_intent, protected_capabilities, retry_intent
+from tests.conftest import entry_intent, mutation_capabilities, protected_capabilities, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +116,10 @@ class FakeTrading:
         n = len(self.submitted)
         if self.submit_raises_on == n:
             raise RuntimeError("broker rejected the order")
-        oid = f"order-{n}-{uuid.uuid4().hex[:6]}"
+        # F17 Slice B: broker order ids must be canonical uuids --
+        # the protected cancellation refuses anything else, and a
+        # real Alpaca order id has always been one.
+        oid = str(uuid.uuid4())
         if n == 1:
             self.original_id = oid
         else:
@@ -145,6 +148,14 @@ class FakeTrading:
         return FakeOrder(oid, state[0], state[1], state[2])
 
     # -- cancel --------------------------------------------------------
+    def peek_order(self, oid):
+        """Current scripted state WITHOUT advancing the read counter."""
+        # The state the LAST get_order_by_id returned -- the lookup happens
+        # immediately after the pre-read, so it observes the same state.
+        i = min(max(self.read_count - 1, 0), len(self.reads) - 1)
+        st = self.reads[i]
+        return FakeOrder(oid, st[0], st[1], st[2])
+
     def cancel_order_by_id(self, oid):
         self.cancels.append(oid)
         if self.cancel_effect is not None:
@@ -185,6 +196,47 @@ class FakeClient:
 
     def _rate_limit(self):
         pass
+    # ------------------------------------------------------------------
+    # F17 Slice B. The two client surfaces the protected cancellation uses.
+    # ------------------------------------------------------------------
+    def cancel_order(self, order_id):
+        """The PUBLIC wrapper, relaying exactly as the real client does."""
+        return self._mutate_once(self._trading.cancel_order_by_id, order_id)
+
+    def lookup_order_by_broker_order_id(self, order_id):
+        """
+        The exact by-id read, answered from the same scripted broker state
+        the rest of this fake serves. Built here rather than stubbed so the
+        adapter under test does real work: a real outcome enum, a real
+        shaped dict, and the canonical id the read was ISSUED for.
+        """
+        from core.alpaca_client import (BrokerOrderLookupResult,
+                                        OrderLookupOutcome)
+        canonical = str(order_id)
+        try:
+            # PEEK, NOT CONSUME. This is a different endpoint from the one
+            # `_read_order` uses, so it must not advance a script written
+            # for that one -- otherwise the protected path's extra read
+            # would silently shift every scripted state by one.
+            peek = getattr(self._trading, "peek_order", None)
+            order = (peek(order_id) if peek is not None
+                     else self._trading.get_order_by_id(order_id))
+        except Exception as exc:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=canonical,
+                exception_type=type(exc).__name__)
+        if order is None:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.ABSENT,
+                broker_order_id=canonical)
+        status = getattr(order, "status", None)
+        return BrokerOrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            broker_order_id=canonical,
+            order={"id": canonical,
+                   "status": getattr(status, "value", status)})
+
 
     def get_position(self, symbol):
         self.position_calls += 1
@@ -297,14 +349,15 @@ def executor(trading, *, position=None, position_raises=None,
         fetcher = QuoteFetcher()
     if risk_manager is _SENTINEL:
         risk_manager = FakeRiskManager()
-    boundary, lease_manager = protected_capabilities()
+    boundary, lease_manager, cancel_bnd = mutation_capabilities()
     ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
                        now_fn=lambda: NOW,
                        alert_manager=alerts if alerts is not None
                        else FakeAlerts(),
                        quote_fetcher=fetcher,
                        submission_boundary=boundary,
-                       mutation_lease_manager=lease_manager)
+                       mutation_lease_manager=lease_manager,
+                       cancel_boundary=cancel_bnd)
     ex._test_fetcher = fetcher
     return ex, client
 
@@ -440,7 +493,12 @@ class TestReconciliation:
         result, t, _ = run(t, alerts=alerts)
         assert retries(t) == []
         assert result.success is False
-        assert "cancel_unconfirmed_open" in result.message
+        # F17 SLICE B SHARPENED THIS REASON. A DELETE that raised with no
+        # recognisable status is AMBIGUOUS -- the venue may or may not have
+        # applied it -- which is strictly more than "still open": mutation
+        # authority is revoked too. The refusal is unchanged and the alert
+        # is unchanged; only the recorded reason is more specific.
+        assert "cancel_ambiguous" in result.message
         assert alerts.calls, "unconfirmed cancellation must alert"
         assert result.order_record.status is not OrderStatus.CANCELLED, (
             "the record must not claim a cancellation that did not happen"

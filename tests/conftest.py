@@ -227,6 +227,44 @@ def protected_capabilities(*, account_id="acct-test-0001"):
     return runtime.submission_boundary, runtime.mutation_lease_manager
 
 
+def mutation_capabilities(*, account_id="acct-test-0001"):
+    """
+    All THREE real capabilities from ONE runtime, lifecycle-managed here.
+
+    F17 Slice B gives reconciliation a protected cancellation, so a test
+    that drives a limit order to timeout now needs a cancel boundary as
+    well as a submission boundary. Both must come from the SAME runtime:
+    the lease manager -- and therefore the mutation authority the two
+    paths serialise against -- is process-wide by design, and handing a
+    test two runtimes would give it two authorities that cannot see each
+    other's revocations, which is precisely the condition the lease exists
+    to make impossible.
+
+    A SIBLING RATHER THAN A WIDER RETURN. `protected_capabilities` has
+    twelve callers and most need only the pair; changing its shape would
+    edit twelve files to serve five. Both funnel into the same registry
+    below, so the autouse fixture closes whatever either handed out.
+    """
+    import tempfile
+
+    from core.mutation_journal import JournalMode
+    from core.mutation_journal_session import open_journal_session
+    from core.mutation_runtime import MutationRuntime
+
+    tmp = tempfile.mkdtemp(prefix="rt-f17-caps-")
+    session = open_journal_session(
+        mode=JournalMode.PAPER,
+        account_id=account_id,
+        base=tmp,
+        path=os.path.join(tmp, "mj", "paper", "journal.jsonl"),
+        allow_create=True,
+    )
+    runtime = MutationRuntime(session=session)
+    _OPEN_MUTATION_RUNTIMES.append((runtime, tmp))
+    return (runtime.submission_boundary, runtime.mutation_lease_manager,
+            runtime.cancel_boundary)
+
+
 @pytest.fixture(autouse=True)
 def _release_protected_capabilities():
     """Close every runtime `protected_capabilities` handed out for this test."""

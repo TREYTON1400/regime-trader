@@ -41,8 +41,11 @@ MUTATING_METHODS = [
     "submit_limit_order", "_submit_market_retry",
     # R2-B3b: the bounded BUY retry submits a limit order.
     "_submit_bounded_retry",
-    # R2-B3a: post-timeout reconciliation requests a cancellation.
-    "_reconcile_for_retry", "modify_stop",
+    # R2-B3a: post-timeout reconciliation requests a cancellation. F17
+    # Slice B routed it through `_protected_cancel`, which is listed here
+    # too -- reconciliation still CAUSES the cancellation, the helper is
+    # where it is now named.
+    "_reconcile_for_retry", "_protected_cancel", "modify_stop",
     "cancel_order", "cancel_all_orders", "cancel_all", "cancel_order_by_id",
     "close_position", "close_all_positions", "execute_rebalance",
 ]
@@ -435,7 +438,12 @@ class TestMutationSurfaceHasNotDrifted:
         "submit_order", "cancel_order_by_id", "cancel_orders", "close_position",
         "close_all_positions", "replace_order_by_id", "exercise_options_position",
     }
-    MUTATING_CLIENT = {"cancel_all_orders", "liquidate_all"}
+    # F17 Slice B ADDS `cancel_order`, AND ITS ABSENCE WAS A REAL HOLE.
+    # `AlpacaClient.cancel_order` has always been a broker DELETE, but no
+    # executor method called it, so the detector never needed to know the
+    # name -- and would have stayed silent the first time one did. The
+    # protected cancellation is that first caller.
+    MUTATING_CLIENT = {"cancel_all_orders", "liquidate_all", "cancel_order"}
 
     @classmethod
     def _derive(cls):
@@ -489,11 +497,22 @@ class TestMutationSurfaceHasNotDrifted:
         """Positive control: an empty derivation would make the above pass."""
         derived = self._derive()
         assert len(derived) >= 12, f"detector found only {len(derived)} boundaries"
+        # F17 Slice B: the protected cancellation is a broker mutator site
+        # in its own right, and the detector must see it. Pinned by name so
+        # the count above cannot be satisfied by some other method drifting
+        # into the set while this one drifts out.
+        assert "_protected_cancel" in derived, sorted(derived)
         # F17-7 moved both retries behind `_protected_submit`, so the shared
         # core -- not the retry helper -- is what the detector now finds
         # naming a broker mutator.
         assert "_protected_submit" in derived
-        assert "_reconcile_for_retry" in derived
+        # F17 SLICE B. `_reconcile_for_retry` no longer NAMES a mutator --
+        # its cancellation moved into `_protected_cancel`, asserted above.
+        # The old form of this line read "detector missed the private
+        # reconciliation cancel -- still an UNPROTECTED direct broker
+        # mutation", and that sentence has stopped being true: it is the
+        # one cancellation in this codebase that is now protected.
+        assert "_reconcile_for_retry" not in derived
         assert "execute_rebalance" in derived
 
     def test_detector_does_not_misclassify_read_only_helpers(self):

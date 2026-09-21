@@ -61,7 +61,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
-from tests.conftest import entry_intent, protected_capabilities
+from tests.conftest import entry_intent, mutation_capabilities, protected_capabilities
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +478,10 @@ class _Trading:
     def submit_order(self, order_data=None):
         self.submitted.append(order_data)
         k = len(self.submitted)
-        oid = f"o{k}"
+        # F17 Slice B: broker order ids must be canonical uuids --
+        # the protected cancellation refuses anything else, and a
+        # real Alpaca order id has always been one.
+        oid = str(uuid.uuid4())
         if k > 1:
             q = float(getattr(order_data, "qty", 0) or 0)
             self._retry = _Order(oid, "new", q, 0.0)
@@ -528,6 +531,40 @@ class _Client:
     def _rate_limit(self):
         pass
 
+    def cancel_order(self, order_id):
+        """F17 Slice B: the PUBLIC wrapper the protected cancel uses."""
+        return self._mutate_once(self._trading.cancel_order_by_id, order_id)
+
+    def lookup_order_by_broker_order_id(self, order_id):
+        """
+        The exact by-id read, answered from the same scripted state. It
+        PEEKS where the fake supports it: this is a different endpoint from
+        `get_order_by_id`, so it must not advance a script written for that
+        one.
+        """
+        from core.alpaca_client import (BrokerOrderLookupResult,
+                                        OrderLookupOutcome)
+        canonical = str(order_id)
+        try:
+            peek = getattr(self._trading, "peek_order", None)
+            order = (peek(order_id) if peek is not None
+                     else self._trading.get_order_by_id(order_id))
+        except Exception as exc:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=canonical,
+                exception_type=type(exc).__name__)
+        if order is None:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.ABSENT,
+                broker_order_id=canonical)
+        status = getattr(order, "status", None)
+        return BrokerOrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            broker_order_id=canonical,
+            order={"id": canonical,
+                   "status": getattr(status, "value", status)})
+
     def get_position(self, symbol):
         return self._position
 
@@ -562,7 +599,7 @@ _MISS = object()
 
 def _exec(trading=None, *, resolver=_MISS, position=None, quote_obj=None):
     trading = trading or _Trading()
-    boundary, lease_manager = protected_capabilities()
+    boundary, lease_manager, cancel_bnd = mutation_capabilities()
     ex = OrderExecutor(
         _Client(trading, position), RiskManager(POLICY), config=EXEC_CFG,
         dry_run=False, now_fn=lambda: NOW, alert_manager=_Alerts(),
@@ -571,7 +608,8 @@ def _exec(trading=None, *, resolver=_MISS, position=None, quote_obj=None):
         quantity_rules_resolver=(_Resolver() if resolver is _MISS
                                  else resolver),
         submission_boundary=boundary,
-        mutation_lease_manager=lease_manager)
+        mutation_lease_manager=lease_manager,
+        cancel_boundary=cancel_bnd)
     return ex, trading
 
 
@@ -690,7 +728,7 @@ class TestBoundedRetryAdmissibility:
     def test_29_one_quote_fetch_invariant_preserved(self):
         calls = []
         t = _Trading()
-        boundary, lease_manager = protected_capabilities()
+        boundary, lease_manager, cancel_bnd = mutation_capabilities()
         ex = OrderExecutor(
             _Client(t), RiskManager(POLICY), config=EXEC_CFG, dry_run=False,
             now_fn=lambda: NOW, alert_manager=_Alerts(),
@@ -698,7 +736,8 @@ class TestBoundedRetryAdmissibility:
                                      _quote(s, 99.95, 100.05))[1],
             quantity_rules_resolver=_Resolver(),
             submission_boundary=boundary,
-            mutation_lease_manager=lease_manager)
+            mutation_lease_manager=lease_manager,
+            cancel_boundary=cancel_bnd)
         ex.submit_order(_signal("SOL/USD"), _decision(10.0),
             intent=entry_intent())
         assert len(calls) == 1
@@ -767,7 +806,7 @@ class TestSellDust:
 
     def test_35_dead_quote_feed_still_permits_the_sell_retry(self):
         t = _Trading()
-        boundary, lease_manager = protected_capabilities()
+        boundary, lease_manager, cancel_bnd = mutation_capabilities()
         ex = OrderExecutor(
             _Client(t, _Position("10")), RiskManager(POLICY),
             config=EXEC_CFG, dry_run=False, now_fn=lambda: NOW,
@@ -776,7 +815,8 @@ class TestSellDust:
                 RuntimeError("feed dead")),
             quantity_rules_resolver=_Resolver(),
             submission_boundary=boundary,
-            mutation_lease_manager=lease_manager)
+            mutation_lease_manager=lease_manager,
+            cancel_boundary=cancel_bnd)
         ex.submit_order(_signal("SOL/USD", side="sell"), _decision(10.0),
             intent=entry_intent())
         assert len(t.submitted) == 2

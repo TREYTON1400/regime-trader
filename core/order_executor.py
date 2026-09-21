@@ -23,7 +23,19 @@ from alpaca.trading.requests import (
 from alpaca.trading.enums import OrderSide as alpaca_OrderSide
 from alpaca.trading.enums import OrderClass, TimeInForce
 
-from core.alpaca_client import AlpacaClient
+from core.alpaca_client import AlpacaClient, OrderLookupOutcome
+# F17 SLICE B. THREE SYMBOLS, AND DELIBERATELY NOT A FOURTH. The adapter
+# must build a `CancelTargetLookup` carrying a `CancelTargetDisposition`,
+# and the outcome handler must branch on `CancelDisposition`; nothing else
+# from that module is named here. `CancelBoundary` itself is absent because
+# this module must never construct one, and `CancelOutcome` is absent
+# because an annotation is not worth a runtime name in a census the whole
+# architecture depends on -- the helper's return is annotated `object`.
+from core.cancel_boundary import (
+    CancelDisposition,
+    CancelTargetDisposition,
+    CancelTargetLookup,
+)
 from core.data_freshness import (
     InvalidQuoteError,
     StaleMarketDataError,
@@ -34,10 +46,12 @@ from core.data_freshness import (
     assert_regime_fresh,
 )
 from core.mutation_journal_record import (
+    CancelJournalState,
     JournalOrderType,
     JournalSide,
     JournalState,
     JournalTimeInForce,
+    Observation,
 )
 from core.mutation_journal_session import JournalSession
 from core.order_intent import (
@@ -142,6 +156,24 @@ REVOKE_REASON_POST_SEND_DURABILITY = (
 )
 REVOKE_REASON_UNRECOGNISED_OUTCOME = (
     "a broker submission returned an outcome state this integration does not "
+    "recognise"
+)
+#: F17 SLICE B. THREE MORE, AND NOT A REUSE OF THE SUBMISSION THREE. The
+#: hazards are the same shape but an operator reading the authority's
+#: revocation reason must be able to tell a cancellation apart from a
+#: submission without consulting anything else -- the recovery for "an order
+#: may exist that we did not record" and "an order may still be live that we
+#: believed cancelled" are different actions.
+REVOKE_REASON_CANCEL_AMBIGUOUS = (
+    "a broker cancellation returned an ambiguous outcome; the order may or "
+    "may not still be live at the venue"
+)
+REVOKE_REASON_CANCEL_POST_SEND_DURABILITY = (
+    "a broker cancellation was attempted and the durable outcome could not "
+    "be recorded; the journal no longer describes what this process did"
+)
+REVOKE_REASON_CANCEL_UNRECOGNISED_OUTCOME = (
+    "a broker cancellation returned an outcome this integration does not "
     "recognise"
 )
 
@@ -275,6 +307,18 @@ _CANCELLED_STATUSES = {"canceled", "cancelled", "expired", "replaced",
 _TERMINAL_DEAD_STATUSES = {"canceled", "cancelled", "expired", "rejected",
                            "done_for_day", "stopped"}
 
+#: F17 SLICE B. The four boundary dispositions that mean NO cancellation
+#: operation was created -- no identity, no durable record, no permit and
+#: no request. Enumerated rather than tested with `is not MUTATED` so a new
+#: disposition cannot silently be treated as a harmless no-op: an unnamed
+#: one raises instead.
+_CANCEL_NO_OPERATION = frozenset({
+    CancelDisposition.TARGET_TERMINAL,
+    CancelDisposition.TARGET_ABSENT,
+    CancelDisposition.LOOKUP_INCONCLUSIVE,
+    CancelDisposition.LOOKUP_PERMANENT_FAILURE,
+})
+
 
 class _RetryPlan(NamedTuple):
     """
@@ -378,6 +422,7 @@ class OrderExecutor:
         journal_session: Optional[JournalSession] = None,
         submission_boundary: Optional[object] = None,
         mutation_lease_manager: Optional[object] = None,
+        cancel_boundary: Optional[object] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -536,6 +581,22 @@ class OrderExecutor:
         # `_require_submission_capabilities` refuses before any broker call.
         self._submission_boundary = submission_boundary
         self._mutation_lease_manager = mutation_lease_manager
+
+        # F17 SLICE B: THE CANCELLATION HALF OF THE SAME ARRANGEMENT. A
+        # THIRD capability, not a widening of the two above: `CancelBoundary`
+        # protects a DELETE exactly as `SubmissionBoundary` protects a POST,
+        # and the two are separate objects because they own separate journal
+        # record types, separate permit registries and separate one-attempt
+        # disciplines. The LEASE MANAGER IS NOT DUPLICATED -- cancellation
+        # serialises against submission through the same process-wide lock
+        # and the same authority, which is the whole point of there being one.
+        #
+        # `Optional[object]` FOR THE SAME REASON AS THE PAIR ABOVE, and
+        # `None` means the same thing: not "cancel unprotected" but "cannot
+        # cancel at all". `_require_cancel_capabilities` refuses, loudly,
+        # before any lookup, any durable byte and any broker call. There is
+        # no raw-cancel fallback anywhere on this path.
+        self._cancel_boundary = cancel_boundary
 
         # Internal order log keyed by trade_id
         self._order_log: dict[str, OrderRecord] = {}
@@ -1112,6 +1173,9 @@ class OrderExecutor:
 
         status = _alpaca_status_str(order)
         cancel_error: Optional[str] = None
+        #: Set only when a cancellation was attempted and came back
+        #: ambiguous. False on every path that issued no DELETE.
+        cancel_ambiguous = False
 
         # If the order is still OPEN, abandon it FIRST. We have already given
         # up waiting, so cancelling is unconditionally the risk-reducing move
@@ -1119,25 +1183,69 @@ class OrderExecutor:
         # afterwards, against the confirming re-read, so that an order with
         # unreadable quantities is still cancelled rather than left live.
         if status not in _FILLED_STATUSES and status not in _TERMINAL_DEAD_STATUSES:
-            try:
-                self._client._trading.cancel_order_by_id(alpaca_id)
-            except Exception as exc:
-                # Not proof of anything. Alpaca 422s an already-filled order,
-                # which is precisely the signal that a late fill occurred, so
-                # the exception is recorded and then superseded by the
-                # re-read below.
-                cancel_error = f"{type(exc).__name__}: {exc}"
+            # F17 SLICE B. THE PRE-READ ABOVE NO LONGER AUTHORISES A DELETE;
+            # it decides only whether to ENTER the protected operation. It
+            # was taken with no lease held and can be stale, so the decisive
+            # read is the boundary's own, performed under the lease. A stale
+            # "looks open" here can now only produce a protected no-op.
+            #
+            # NOTHING IS WRAPPED IN `except Exception` ANY MORE, and that is
+            # deliberate. The old broad catch existed because the raw call
+            # raised on outcomes that were not failures -- Alpaca 422s an
+            # already-filled order. The boundary now CLASSIFIES those into
+            # REJECTED or AMBIGUOUS and returns them as values, so the only
+            # things that could still raise here are a missing capability, a
+            # non-PAPER client, a revoked authority or a broken invariant --
+            # every one of which must be loud. Swallowing them would turn a
+            # misconfiguration into an ordinary "cancellation unconfirmed".
+            outcome = self._protected_cancel(broker_order_id=alpaca_id,
+                                             symbol=symbol)
+            cancel_error = self._cancel_error_note(outcome)
+
+            # AMBIGUITY FORBIDS A RETRY, NOT A READ. An earlier revision
+            # returned here without re-reading, on the reasoning that
+            # nothing a read established could make continuing safe. That
+            # was wrong in a way the fill record pays for: the post-read
+            # below is also what RECORDS how much actually filled, and
+            # skipping it puts `filled_qty` back to 0.0 on exactly the path
+            # where a late fill is most likely -- the under-reported
+            # exposure R2-B3a exists to prevent. So the read still happens
+            # and the evidence is still recorded; what ambiguity removes is
+            # permission to act on it, enforced at the retry decision.
+            cancel_ambiguous = (
+                outcome.disposition is CancelDisposition.MUTATED
+                and outcome.state is CancelJournalState.AMBIGUOUS)
+            if cancel_ambiguous:
+                self._log_execution_incident(
+                    symbol,
+                    f"order {alpaca_id} cancellation was AMBIGUOUS: the "
+                    f"venue may or may not have applied it, mutation "
+                    f"authority has been revoked and no retry will be "
+                    f"submitted (cancel_id={outcome.cancel_id})",
+                    alert=True)
 
             order = self._read_order(alpaca_id)
             if order is None:
+                # AMBIGUITY IS THE STRONGER REASON, so it is the one
+                # recorded. "Could not re-read" and "the venue may hold a
+                # cancellation we cannot account for" are different
+                # operator situations, and the second subsumes the first:
+                # authority is revoked either way, but only the ambiguous
+                # form says why nothing may mutate until reconciliation
+                # clears it.
+                reason = ("cancel_ambiguous" if cancel_ambiguous
+                          else "cancel_unconfirmed_unreadable")
                 self._log_execution_incident(
                     symbol,
                     f"order {alpaca_id} could not be re-read after a "
                     f"cancellation request, so cancellation is UNCONFIRMED "
-                    f"(cancel_error={cancel_error})",
+                    f"(cancel_error={cancel_error}, reason={reason})",
                     alert=True)
-                record.error = "cancellation unconfirmed: order unreadable"
-                return _RetryPlan(reason="cancel_unconfirmed_unreadable")
+                record.error = (
+                    "cancellation ambiguous: authority revoked"
+                    if cancel_ambiguous
+                    else "cancellation unconfirmed: order unreadable")
+                return _RetryPlan(reason=reason)
             status = _alpaca_status_str(order)
 
         # From here on `order`/`status` are the broker's authoritative final
@@ -1181,6 +1289,25 @@ class OrderExecutor:
             return _RetryPlan(
                 already_filled=True, filled_qty=filled, order_qty=order_qty,
                 reason="late_fill" if cancel_error else "already_filled")
+
+        # AMBIGUITY STOPS HERE, and deliberately AFTER `record.filled_qty`
+        # was set and after the FILLED branch above. A confirmed fill is
+        # still a fill and is still finalized; what must not happen is a
+        # REPLACEMENT, because this process cannot say whether its own
+        # DELETE was applied. Authority was revoked under the lease, so a
+        # retry would raise `MutationHaltError` from the submit path --
+        # refusing here makes it a recorded reconciliation decision rather
+        # than an exception nobody expected.
+        if cancel_ambiguous:
+            self._log_execution_incident(
+                symbol,
+                f"order {alpaca_id} is {status!r} after an AMBIGUOUS "
+                f"cancellation; no retry will be submitted "
+                f"(filled_qty={filled}, qty={order_qty})",
+                alert=True)
+            record.error = "cancellation ambiguous: authority revoked"
+            return _RetryPlan(filled_qty=filled, order_qty=order_qty,
+                              reason="cancel_ambiguous")
 
         # Not filled and not dead: a successful cancel API return is NOT
         # proof the order cannot still fill. The record must not claim
@@ -2411,6 +2538,356 @@ class OrderExecutor:
                 % " or ".join(missing)
             )
         return boundary, lease_manager
+
+    @staticmethod
+    def _cancel_error_note(outcome) -> Optional[str]:
+        """
+        A bounded description of a cancellation that was not clean, or None.
+
+        THIS PRESERVES AN EXISTING SIGNAL RATHER THAN INVENTING ONE. Before
+        this slice, `cancel_error` was set exactly when the raw DELETE
+        raised, and its truthiness is what distinguishes a `late_fill` from
+        an `already_filled` below. The boundary now turns most of those
+        raises into classified outcomes, so the equivalent question is "did
+        the cancellation cleanly acknowledge?" -- `ACKNOWLEDGED` is the only
+        answer that means yes, and every other answer keeps the late-fill
+        reading alive for the post-read to confirm.
+
+        BOUNDED AND STRUCTURAL, NEVER THE EXCEPTION'S MESSAGE. The old form
+        interpolated `{exc}`, which could carry an arbitrary broker body
+        into a record. Only enum values and the boundary's own short note
+        appear here.
+        """
+        if outcome.disposition is CancelDisposition.MUTATED:
+            if outcome.state is CancelJournalState.ACKNOWLEDGED:
+                return None
+            note = getattr(outcome.observation, "note", None)
+            return "cancel %s%s" % (
+                getattr(outcome.state, "value", outcome.state),
+                ": %s" % note if note else "")
+        return "cancel not attempted: %s" % getattr(
+            outcome.disposition, "value", outcome.disposition)
+
+    def _require_cancel_capabilities(self):
+        """
+        Return this executor's (cancel boundary, lease manager), or refuse.
+
+        THE CANCELLATION TWIN OF `_require_submission_capabilities`, and
+        deliberately a separate method rather than a parameterised one: the
+        two refusals name different capabilities and a caller that confused
+        them would be told the wrong thing is missing. The reasoning for
+        checking here rather than in `__init__` is identical and is written
+        out in that method -- requiring capabilities at construction would
+        break every offline construction in the suite for no safety gain,
+        and would be strictly weaker than a check that also catches an
+        executor whose capabilities were cleared after it was built.
+
+        THERE IS NO FALLBACK, AND THAT IS THE ENTIRE POINT OF THIS SLICE.
+        The path this guards previously called the raw SDK directly. If a
+        missing boundary fell back to that call, the migration would have
+        added a branch that is unsafe exactly when protection is absent --
+        which is the only time it matters. Refusing is the only honest
+        answer, because the alternative is an unrecorded broker DELETE.
+
+        `ProtectedSubmissionError` RATHER THAN A NEW TYPE. The existing type
+        already means "a protected broker mutation was refused before
+        anything was written or sent", which is precisely this. A second
+        class would give callers two names for one condition and force every
+        existing handler to learn the new one.
+
+        Returns:
+            tuple: the injected cancel boundary and `MutationLeaseManager`,
+            exactly as given.
+
+        Raises:
+            ProtectedSubmissionError: either capability is missing. No
+                lookup is performed, nothing durable is written and no
+                broker is contacted.
+        """
+        boundary = self._cancel_boundary
+        lease_manager = self._mutation_lease_manager
+        if boundary is None or lease_manager is None:
+            missing = [
+                name for name, value in (
+                    ("cancel_boundary", boundary),
+                    ("mutation_lease_manager", lease_manager),
+                ) if value is None
+            ]
+            raise ProtectedSubmissionError(
+                "refusing the broker cancellation: this OrderExecutor was "
+                "constructed without %s, so the cancellation could not be "
+                "made durable before it was sent nor serialised against any "
+                "other mutation. Nothing was read, written or sent, and "
+                "there is deliberately no unprotected path to fall back to."
+                % " or ".join(missing)
+            )
+        return boundary, lease_manager
+
+    def _cancel_target_lookup(self, target_broker_order_id: str):
+        """
+        Read one order by EXACT broker id and answer in boundary terms.
+
+        THE ADAPTER, AND IT LIVES HERE RATHER THAN IN THE BOUNDARY. The
+        boundary must not import the vendor SDK or the client, so it takes
+        the read as a callable and receives a `CancelTargetLookup` it
+        defines. Deciding what a venue status MEANS is this layer's job,
+        next to the status tables that already exist -- duplicating them
+        under the boundary would create a second terminality policy free to
+        drift from the one reconciliation already uses.
+
+        THE STATUS SETS ARE THE EXISTING ONES, AND THE NARROW ONES.
+        `_FILLED_STATUSES` and `_TERMINAL_DEAD_STATUSES` are exactly the two
+        sets the current cancel decision already consults, so this mapping
+        preserves "which orders get a DELETE" precisely.
+        `_CANCELLED_STATUSES` IS DELIBERATELY NOT USED: it exists to tell
+        `_poll_for_fill` when to stop waiting and therefore includes
+        `pending_cancel`, `pending_replace`, `replaced` and `suspended` --
+        none of which is dead. An order in `pending_cancel` can still fill,
+        and `replaced` hands its remainder to a successor. Treating any of
+        them as TERMINAL would skip a cancellation that is still needed,
+        which is how a retry double-fills.
+
+        `result.order` IS A DICT, NOT AN SDK OBJECT. The client shapes it
+        through `_order_to_dict` before returning it, so `_alpaca_status_str`
+        -- which reads `order.status` -- cannot be used here and the field is
+        read by key instead.
+
+        AN UNREADABLE STATUS IS INCONCLUSIVE, NEVER ACTIVE. ACTIVE is a
+        positive claim that the order can still fill, and it is the only
+        disposition that leads to a DELETE. A missing or unusable status
+        establishes nothing, so it must not be the one answer that authorises
+        a mutation.
+
+        Args:
+            target_broker_order_id: canonical broker order uuid text. Passed
+                through unchanged; this method never re-spells it.
+
+        Returns:
+            CancelTargetLookup: the neutral verdict, carrying the exact id
+            the read was issued for when -- and only when -- an order was
+            identified.
+        """
+        result = self._client.lookup_order_by_broker_order_id(
+            target_broker_order_id)
+        observation = self._cancel_observation(result)
+        outcome = result.outcome
+
+        if outcome is OrderLookupOutcome.FOUND:
+            order = result.order or {}
+            raw = order.get("status")
+            status = (str(getattr(raw, "value", raw)).lower()
+                      if raw is not None else "")
+            if not status:
+                return CancelTargetLookup(
+                    disposition=CancelTargetDisposition.INCONCLUSIVE,
+                    broker_order_id=None,
+                    observation=observation)
+            if (status in _FILLED_STATUSES
+                    or status in _TERMINAL_DEAD_STATUSES):
+                disposition = CancelTargetDisposition.TERMINAL
+            else:
+                disposition = CancelTargetDisposition.ACTIVE
+            # THE ID IS THE LOOKUP'S OWN REPORTED TARGET, which the client
+            # guarantees is the canonical form of the id that was REQUESTED
+            # -- never an id read off the returned object. The boundary
+            # independently requires it to equal the requested target, so a
+            # defect here fails closed rather than cancelling another order.
+            return CancelTargetLookup(
+                disposition=disposition,
+                broker_order_id=result.broker_order_id,
+                observation=observation)
+
+        if outcome is OrderLookupOutcome.ABSENT:
+            disposition = CancelTargetDisposition.ABSENT
+        elif outcome is OrderLookupOutcome.PERMANENT_FAILURE:
+            disposition = CancelTargetDisposition.PERMANENT_FAILURE
+        else:
+            disposition = CancelTargetDisposition.INCONCLUSIVE
+        # NO ID ON THE UNIDENTIFIED PATHS. Nothing was established about a
+        # specific order, so naming one would be evidence this read does not
+        # have -- and the boundary refuses a result that does.
+        return CancelTargetLookup(disposition=disposition,
+                                  broker_order_id=None,
+                                  observation=observation)
+
+    @staticmethod
+    def _cancel_observation(result: object):
+        """
+        Bounded diagnostics from a lookup result, or None.
+
+        STRUCTURED FIELDS ONLY. `http_status` and `broker_code` are integers
+        the client already parsed, `exception_type` is a class NAME, and the
+        note is the client's own short fixed token. A raw body, an exception
+        message or a rendering of the order dict could all carry broker text
+        of unbounded length into a durable record, which is the one thing
+        `Observation` exists to prevent.
+        """
+        http_status = getattr(result, "http_status", None)
+        broker_code = getattr(result, "broker_code", None)
+        exception_type = getattr(result, "exception_type", None)
+        detail = getattr(result, "detail", None)
+        if (http_status is None and broker_code is None
+                and exception_type is None and detail is None):
+            return None
+        return Observation(
+            http_status=http_status,
+            broker_code=broker_code,
+            exception_type=exception_type,
+            note=detail,
+        )
+
+    def _protected_cancel(self, *, broker_order_id: str, symbol: str):
+        """
+        Cancel ONE broker order under full F17 protection (F17 Slice B).
+
+        THE FIRST PROTECTED CANCELLATION CONSUMER. Before this, the one
+        production cancellation that mattered -- reconciliation's -- reached
+        `_trading.cancel_order_by_id` directly: no rate limit, no lease, no
+        authority, no durable record, no permit, and no bound on how many
+        times it could be attempted. This method is the whole of the
+        difference, and it is deliberately built from the pieces
+        `_protected_submit` already uses so the two paths cannot drift.
+
+        THE ORDER OF THE THREE REFUSALS IS THE SAFETY PROPERTY, and it is
+        the same order as the submission path: capabilities first, because
+        without them nothing below is possible; PAPER next, because a live
+        client must be turned away before a journal is touched; and only then
+        the lease, which is where admission happens. All three precede the
+        first durable byte.
+
+        THE LOOKUP HAPPENS INSIDE THE LEASE, AND THAT IS THE POINT OF
+        MOVING IT. The caller's pre-read is taken with no lease held and can
+        be arbitrarily stale by the time this runs; a read that decides a
+        DELETE is safe must be one that nothing can invalidate before the
+        request goes out. The boundary calls this method's adapter itself,
+        from inside the block below, so the decisive read and the mutation
+        are separated by nothing.
+
+        WHAT THIS DOES NOT OWN, and must not be read as owning: the
+        post-cancel read, the FILLED-versus-dead distinction, remaining
+        quantity, the SELL clamp and the retry submission all stay with
+        `_reconcile_for_retry` and its caller, OUTSIDE this lease. They
+        issue broker READS that block, and holding a process-wide mutation
+        lock across them would stall the other asset class for no safety
+        gain. `ACKNOWLEDGED` from here is not permission to replace
+        anything; only the post-read's positive terminal evidence is.
+
+        Args:
+            broker_order_id: canonical broker order uuid text -- the venue's
+                id for the order, never a client order id, a symbol or a
+                position handle.
+            symbol: for the dry-run gate's diagnostics only.
+
+        Returns:
+            CancelOutcome: whatever the boundary recorded. `MUTATED` carries
+            the durable state; the other four dispositions mean no
+            cancellation operation was created at all.
+
+        Raises:
+            ProtectedSubmissionError: a capability is missing, the client is
+                not PAPER, or the outcome could not be classified.
+            DryRunViolation: this executor is in dry-run.
+            MutationHaltError: authority was already revoked. Raised at
+                admission, before any durable write and any broker call.
+            MutationLeaseError: this thread already holds the lease.
+            BaseException: propagated unchanged from the boundary. If the
+                broker callable had been entered, authority is revoked first.
+        """
+        # THE GATE STAYS HERE TOO. `_reconcile_for_retry` carries its own,
+        # so this is deliberately the second of two -- exactly as the
+        # protected submit helpers keep theirs. A helper that delegated its
+        # only dry-run check would be independently unsafe the moment some
+        # future caller reached it directly.
+        self._refuse_if_dry_run("_protected_cancel", symbol)
+
+        boundary, lease_manager = self._require_cancel_capabilities()
+        self._require_paper_for_protected_mutation()
+
+        # THE SENTINEL IS THE ONLY HONEST WAY TO KNOW, for the reason the
+        # submission path documents: the boundary raises both before the
+        # send and after it, the two demand opposite responses, and neither
+        # the journal nor the exception type can tell them apart. Only the
+        # callable knows, so it says so on entry.
+        cancel_attempted = False
+
+        def _cancel_exactly_once(target):
+            nonlocal cancel_attempted
+            cancel_attempted = True
+            # THE PUBLIC WRAPPER, NEVER `_trading.cancel_order_by_id`. It
+            # applies the rate limit and routes through `_mutate_once`,
+            # which is what bounds this to a single DELETE with no blind
+            # retry. Reaching past it is exactly the defect being migrated.
+            self._client.cancel_order(target)
+
+        with lease_manager.acquire():
+            try:
+                outcome = boundary.cancel(
+                    target_broker_order_id=broker_order_id,
+                    now=self._now_fn(),
+                    lookup=self._cancel_target_lookup,
+                    mutate=_cancel_exactly_once,
+                )
+            except BaseException as exc:
+                # `BaseException`, NOT `Exception`, and for the reason the
+                # submission path gives: a KeyboardInterrupt or SystemExit
+                # landing after the broker callable was entered leaves the
+                # outcome exactly as unknown as a timeout does. The original
+                # is re-raised untouched -- revocation is a side effect,
+                # never a substitute for the reason the cancellation failed.
+                if cancel_attempted:
+                    lease_manager.authority.revoke(
+                        reason=REVOKE_REASON_CANCEL_POST_SEND_DURABILITY,
+                        client_order_id=None,
+                        exception_type=type(exc).__name__,
+                    )
+                raise
+
+            if outcome.disposition is CancelDisposition.MUTATED:
+                if outcome.state is CancelJournalState.AMBIGUOUS:
+                    # The venue may or may not have cancelled it. Nothing is
+                    # resent, nothing is looked up again, and no retry may
+                    # follow -- the durable AMBIGUOUS record is the evidence
+                    # a later slice will resolve from.
+                    lease_manager.authority.revoke(
+                        reason=REVOKE_REASON_CANCEL_AMBIGUOUS,
+                        client_order_id=None,
+                        exception_type=(type(outcome.exception).__name__
+                                        if outcome.exception is not None
+                                        else None),
+                    )
+                elif outcome.state not in (CancelJournalState.ACKNOWLEDGED,
+                                           CancelJournalState.REJECTED):
+                    # UNREACHABLE TODAY, AND CHEAP. A broker attempt was
+                    # made, so the safe reading of an unrecognised state is
+                    # never "treat it as acknowledged" or "as rejected":
+                    # both are claims about the venue nothing established.
+                    lease_manager.authority.revoke(
+                        reason=REVOKE_REASON_CANCEL_UNRECOGNISED_OUTCOME,
+                        client_order_id=None,
+                    )
+                    raise ProtectedSubmissionError(
+                        f"the cancellation boundary returned outcome state "
+                        f"{outcome.state!r}, which this integration does not "
+                        f"recognise. A broker attempt was made, so mutation "
+                        f"authority has been revoked rather than guessing "
+                        f"what the state means."
+                    )
+            elif outcome.disposition not in _CANCEL_NO_OPERATION:
+                # A disposition that is neither MUTATED nor one of the four
+                # no-operation answers. NO broker attempt was made on any
+                # such path, so authority is left alone; the refusal is
+                # still absolute, because acting on an answer this
+                # integration cannot name would be guessing.
+                raise ProtectedSubmissionError(
+                    f"the cancellation boundary returned disposition "
+                    f"{outcome.disposition!r}, which this integration does "
+                    f"not recognise. No broker attempt was made."
+                )
+
+        # ACKNOWLEDGED and REJECTED both leave authority intact, and NEITHER
+        # is evidence about the order. The caller's post-read, outside this
+        # lease, remains the only thing that may authorise a replacement.
+        return outcome
 
     def _require_paper_for_protected_mutation(self) -> None:
         """

@@ -119,7 +119,7 @@ from core.risk_manager import (
     RiskManager,
     TradeSignal,
 )
-from tests.conftest import entry_intent, protected_capabilities
+from tests.conftest import entry_intent, mutation_capabilities, protected_capabilities
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +216,10 @@ class FakeTrading:
     def submit_order(self, order_data=None):
         self.submitted.append(order_data)
         k = len(self.submitted)
-        oid = f"o{k}-{uuid.uuid4().hex[:4]}"
+        # F17 Slice B: broker order ids must be canonical uuids --
+        # the protected cancellation refuses anything else, and a
+        # real Alpaca order id has always been one.
+        oid = str(uuid.uuid4())
         if k > 1:
             self._retry = FakeOrder(
                 oid, "new", float(getattr(order_data, "qty", 0) or 0), 0.0)
@@ -265,6 +268,40 @@ class FakeClient:
 
     def _rate_limit(self):
         pass
+
+    def cancel_order(self, order_id):
+        """F17 Slice B: the PUBLIC wrapper the protected cancel uses."""
+        return self._mutate_once(self._trading.cancel_order_by_id, order_id)
+
+    def lookup_order_by_broker_order_id(self, order_id):
+        """
+        The exact by-id read, answered from the same scripted state. It
+        PEEKS where the fake supports it: this is a different endpoint from
+        `get_order_by_id`, so it must not advance a script written for that
+        one.
+        """
+        from core.alpaca_client import (BrokerOrderLookupResult,
+                                        OrderLookupOutcome)
+        canonical = str(order_id)
+        try:
+            peek = getattr(self._trading, "peek_order", None)
+            order = (peek(order_id) if peek is not None
+                     else self._trading.get_order_by_id(order_id))
+        except Exception as exc:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=canonical,
+                exception_type=type(exc).__name__)
+        if order is None:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.ABSENT,
+                broker_order_id=canonical)
+        status = getattr(order, "status", None)
+        return BrokerOrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            broker_order_id=canonical,
+            order={"id": canonical,
+                   "status": getattr(status, "value", status)})
 
     def get_position(self, symbol):
         return self._position
@@ -321,7 +358,7 @@ def build(*, reads=None, fetcher=_UNSET, position=None, alerts=None,
     trading = FakeTrading(reads) if reads else FakeTrading()
     client = FakeClient(trading, position=position)
     f = Fetcher() if fetcher is _UNSET else fetcher
-    boundary, lease_manager = protected_capabilities()
+    boundary, lease_manager, cancel_bnd = mutation_capabilities()
     ex = OrderExecutor(
         client, RiskManager(POLICY_CONFIG), config=EXEC_CONFIG,
         dry_run=False, now_fn=lambda: NOW,
@@ -329,6 +366,7 @@ def build(*, reads=None, fetcher=_UNSET, position=None, alerts=None,
         quantity_rules_resolver=resolver,
         submission_boundary=boundary,
         mutation_lease_manager=lease_manager,
+        cancel_boundary=cancel_bnd,
     )
     return ex, trading, f
 

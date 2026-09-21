@@ -26,12 +26,24 @@ arrive on separate threads, so the pre-lease number can be arbitrarily stale by
 the time the send actually happens. `TestMarketRetryRevalidation` and
 `TestLeaseWaitTOCTOU` are the tests that matter most in this file.
 
-WHAT IS STILL NOT PROTECTED. The RECONCILIATION CANCEL inside
-`_reconcile_for_retry` remains a direct, unjournaled, unleased broker mutation.
-One public `submit_order` can therefore still perform an unprotected cancel
-alongside its two protected submits. `TestReconciliationCancelScope` pins that
-as explicit debt, and `test_protected_submit.py::test_ps22c` pins it
-structurally. **F17 remains OPEN.**
+THE RECONCILIATION CANCEL IS NOW PROTECTED TOO (F17 Slice B), and the
+sections from `TestProtectedCancelAdmission` onward are about that.
+`_reconcile_for_retry` no longer reaches the SDK: it delegates to
+`_protected_cancel`, which takes the mutation lease, has `CancelBoundary`
+perform the exact broker-order lookup from inside it, and lets the boundary
+own the durable PREPARED record, the one-shot permit, the single attempt and
+the transition. The DELETE itself goes through `AlpacaClient.cancel_order`.
+An AMBIGUOUS outcome revokes mutation authority before the lease is
+released; the post-read stays OUTSIDE that lease and remains the only
+authority on broker state, on the recorded fill, and on whether a
+replacement may follow.
+
+WHAT IS STILL NOT PROTECTED. Every OTHER cancellation surface --
+the bracket timeout, `cancel_order`, `cancel_order_by_id`,
+`cancel_all_orders`, the position closes and the shutdown sweep -- is
+still a direct, unjournaled, unleased broker mutation, and cancellation
+reconciliation does not exist. This slice migrated the FIRST consumer,
+not the surface. **F17 remains OPEN.**
 """
 from __future__ import annotations
 
@@ -52,7 +64,10 @@ from alpaca.trading.enums import OrderSide as AlpacaSide
 from core.market_data import Quote
 from core.mutation_authority import MutationAuthorityState, MutationHaltError
 from core.mutation_journal import JournalMode
-from core.mutation_journal_record import JournalState
+from core.cancel_boundary import (CancelDisposition,
+                                  CancelTargetDisposition)
+from core.mutation_journal_record import (CancelJournalState,
+                                          JournalState)
 from core.mutation_journal_session import open_journal_session
 from core.mutation_runtime import MutationRuntime
 from core.order_executor import (
@@ -1338,29 +1353,43 @@ class TestZeroQuantityRetryIsRefused:
 
 class TestReconciliationCancelScope:
     """
-    EXPLICIT DEBT. See `test_protected_submit.py::test_ps22c` for the
-    structural half; this is the behavioural one.
+    THE DEBT THIS CLASS PINNED HAS BEEN PAID, and the pins were inverted
+    rather than deleted so that a regression to a raw cancel fails here.
+    See `test_protected_submit.py::test_ps22c` for the structural half;
+    this is the behavioural one. The class NAME is left alone
+    deliberately: renaming it would change node ids in a change whose
+    whole point is that only prose moved.
     """
 
     def test_the_reconciliation_cancel_is_still_an_unprotected_mutation(
             self, runtime):
         """
-        A cancel during reconciliation reaches the broker directly: no
-        journal record, no lease, no authority check. F17-7 protected the two
-        retry SUBMITS and deliberately left this alone, so the honest claim
-        is "retry submits protected", never "retry sequence protected".
+        WAS "reaches the broker directly: no journal record, no lease, no
+        authority check". F17 Slice B made that false for reconciliation,
+        so what is asserted now is the property that remains true and
+        matters: an executor built WITHOUT the cancellation capability
+        refuses, and there is no unprotected path for it to fall back to.
         """
         rt, path = runtime
         client = _Client()
         ex = _executor(rt, client=client)
 
+        # THE OLD FORM OF THIS TEST REACHED PAST THE EXECUTOR and called
+        # `ex._client._trading.cancel_order_by_id(...)` itself, so it
+        # asserted a property of the FAKE rather than of the code. It would
+        # have passed unchanged no matter what `_reconcile_for_retry` did.
+        # What it meant to pin -- that SOME cancellation surfaces are still
+        # unprotected -- is true and is pinned here by naming them.
+        assert ex._cancel_boundary is None, (
+            "this executor was built without the capability, so every "
+            "cancellation path on it must refuse rather than fall back")
         before = _states(path)
-        ex._client._trading.cancel_order_by_id("o-original")
-
-        assert client._trading.cancels == ["o-original"]
-        assert _states(path) == before == [], (
-            "the cancel wrote a journal record; if it is now protected this "
-            "scope pin must be updated deliberately")
+        with pytest.raises(ProtectedSubmissionError):
+            ex._protected_cancel(
+                broker_order_id="a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                symbol="SPY")
+        assert client._trading.cancels == [], "no raw fallback exists"
+        assert _states(path) == before == []
 
     def test_reconcile_for_retry_names_the_cancel_and_no_boundary(self):
         source = pathlib.Path("core/order_executor.py").read_text()
@@ -1369,10 +1398,15 @@ class TestReconciliationCancelScope:
                      and n.name == "OrderExecutor")
         fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
                   and f.name == "_reconcile_for_retry")
-        dumped = ast.dump(fn)
-        assert "cancel_order_by_id" in dumped
-        assert "_protected_submit" not in dumped
-        assert "submission_boundary" not in dumped
+        called = [n.func.attr for n in ast.walk(fn)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)]
+        # Same inversion as `test_protected_submit.py::test_ps22c`, and for
+        # the same reason: the substring form matched the docstring.
+        assert called.count("cancel_order_by_id") == 0
+        assert called.count("_protected_cancel") == 1
+        assert "_protected_submit" not in ast.dump(fn)
+        assert "submission_boundary" not in ast.dump(fn)
 
 
 class TestRefusalTypeIsNotABrokerFailure:
@@ -1501,3 +1535,1125 @@ class TestDelegatingBoundariesKeepTheirOwnGate:
             "renamed, give it its own dry-run gate and update EXPECTED "
             "deliberately; if this went EMPTY, the census stopped matching "
             "and is no longer pinning anything.")
+
+
+# ===========================================================================
+# F17 SLICE B -- THE FIRST PROTECTED CANCELLATION CONSUMER
+# ===========================================================================
+#
+# WHAT CHANGED. `_reconcile_for_retry` used to reach
+# `_trading.cancel_order_by_id` directly: no rate limit, no lease, no
+# authority, no durable record, no permit, and no bound on attempts. It now
+# calls `_protected_cancel`, which is to a DELETE what `_protected_submit`
+# is to a POST. The sections below pin the behaviour (B1-B40) and the
+# structure (S1-S26) of that path.
+#
+# THE ONE THING WORTH READING TWICE is the AMBIGUOUS accounting group
+# (B37-B40). An ambiguous cancellation forbids a REPLACEMENT; it does not
+# forbid a READ. The post-read is also what records how much actually
+# filled, and an earlier revision of this slice skipped it -- which put
+# `filled_qty` back to 0.0 on exactly the path where a late fill is most
+# likely, reintroducing the under-reported exposure R2-B3a exists to stop.
+
+CANCEL_UUID = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+OTHER_UUID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+_TRUSTED_TERMINAL = ("filled", "canceled", "cancelled", "expired",
+                     "rejected", "done_for_day", "stopped")
+#: In `_CANCELLED_STATUSES` but NOT dead. An order in `pending_cancel` can
+#: still fill and `replaced` hands its remainder to a successor, so the
+#: cancel adapter must never read them as terminal.
+_NOT_TRUSTED_TERMINAL = ("pending_cancel", "pending_replace", "replaced",
+                         "suspended", "new", "accepted", "partially_filled")
+
+
+def _lookup_result(outcome_name, *, status=None, order_id=CANCEL_UUID,
+                   include_status=True):
+    """One real `BrokerOrderLookupResult`, shaped as the client shapes it."""
+    from core.alpaca_client import BrokerOrderLookupResult, OrderLookupOutcome
+    outcome = getattr(OrderLookupOutcome, outcome_name)
+    if outcome is OrderLookupOutcome.FOUND:
+        order = {"id": order_id}
+        if include_status:
+            order["status"] = status
+        return BrokerOrderLookupResult(
+            outcome=outcome, broker_order_id=order_id, order=order)
+    return BrokerOrderLookupResult(outcome=outcome, broker_order_id=order_id)
+
+
+class _CancelClient:
+    """
+    A client double for the protected cancellation path ONLY.
+
+    It records what it was asked and answers what the test scripted. The
+    two surfaces the helper uses -- `lookup_order_by_broker_order_id` and
+    `cancel_order` -- are real methods here rather than mocks, so the
+    adapter under test does real work on a real result type.
+    """
+
+    def __init__(self, *, lookup=None, is_paper=True, cancel_raises=None):
+        self.is_paper = is_paper
+        self._trading = _Trading()
+        self._lookup = lookup or _lookup_result("FOUND", status="new")
+        self._cancel_raises = cancel_raises
+        self.looked_up = []
+        self.cancelled = []
+        self.mutate_calls = 0
+        self.events = []
+
+    # -- the two surfaces the protected cancel uses --------------------
+    def lookup_order_by_broker_order_id(self, order_id):
+        self.looked_up.append(order_id)
+        self.events.append("lookup")
+        result = self._lookup
+        return result(order_id) if callable(result) else result
+
+    def cancel_order(self, order_id):
+        self.events.append("cancel_order")
+        self.cancelled.append(order_id)
+        return self._mutate_once(self._trading.cancel_order_by_id, order_id)
+
+    # -- the seams the executor relies on ------------------------------
+    def _mutate_once(self, fn, *a, **k):
+        self.mutate_calls += 1
+        return fn(*a, **k)
+
+    def _with_retry(self, fn, *a, **k):
+        return fn(*a, **k)
+
+    def _rate_limit(self):
+        pass
+
+    def get_position(self, symbol):
+        return None
+
+
+def _cancel_executor(runtime_obj, *, client=None, capabilities=True,
+                     dry_run=False):
+    """An executor wired for cancellation exactly as production wires one."""
+    return OrderExecutor(
+        client if client is not None else _CancelClient(),
+        _Risk(),
+        config={"broker": {"paper_trading": True,
+                           "order_timeout_seconds": 0,
+                           "retry_as_market": True}},
+        dry_run=dry_run,
+        now_fn=lambda: NOW,
+        submission_boundary=(runtime_obj.submission_boundary
+                             if capabilities else None),
+        mutation_lease_manager=(runtime_obj.mutation_lease_manager
+                                if capabilities else None),
+        cancel_boundary=(runtime_obj.cancel_boundary
+                         if capabilities else None),
+    )
+
+
+# ---------------------------------------------------------------------------
+# B1-B5  Wiring, capability, PAPER, lease, target
+# ---------------------------------------------------------------------------
+
+class TestProtectedCancelAdmission:
+
+    def test_b1_the_executor_holds_the_runtime_s_own_cancel_boundary(
+            self, runtime):
+        """
+        BY IDENTITY, NOT BY VALUE. A copy would carry a second permit
+        registry, and two registries cannot stop one another re-permitting
+        the same operation.
+        """
+        rt, _ = runtime
+        ex = _cancel_executor(rt)
+        assert ex._cancel_boundary is rt.cancel_boundary
+        assert ex._mutation_lease_manager is rt.mutation_lease_manager
+
+    def test_b1b_the_orchestrator_passes_it_by_identity(self):
+        """
+        THE PRODUCTION WIRING, READ FROM SOURCE. `tests/test_orchestrator.py`
+        is regression-only for this slice, so the positive wiring guard
+        lives here with the rest of the cancellation architecture.
+        """
+        tree = ast.parse(pathlib.Path("core/orchestrator.py").read_text())
+        builds = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Name)
+                  and n.func.id == "OrderExecutor"]
+        assert len(builds) == 1
+        kw = {k.arg: k.value for k in builds[0].keywords}
+        assert "cancel_boundary" in kw, "the executor is built without it"
+        # A bare Name, assigned from `runtime.cancel_boundary` above -- not
+        # a call, not an attribute chain re-derived at the call site.
+        assert isinstance(kw["cancel_boundary"], ast.Name)
+        src = pathlib.Path("core/orchestrator.py").read_text()
+        assert "runtime.cancel_boundary" in src
+        assert "CancelBoundary(" not in src, "the orchestrator must not build one"
+
+    def test_b1c_all_three_capabilities_come_from_one_runtime(self):
+        """
+        ONE RUNTIME, ONE AUTHORITY DOMAIN. If the shared fixture ever
+        handed out a cancel boundary from a SECOND runtime, every
+        cancellation revocation would land on an authority the submission
+        path cannot see -- process-wide revocation would silently stop
+        being process-wide, and every behavioural test in this file would
+        still pass, because each one only ever exercises one path.
+
+        THE JOURNAL SESSION IS THE TELL. `MutationRuntime` pairs both
+        boundaries with the session it was built over, so two boundaries
+        sharing a session came from one runtime. Nothing is exposed by
+        production for this; the test reads the boundaries it was handed.
+        """
+        from tests.conftest import mutation_capabilities
+        submission, leases, cancel = mutation_capabilities()
+        assert submission._session is cancel._session, (
+            "the submission and cancellation boundaries came from "
+            "different runtimes, so they do not share an authority")
+        assert leases.authority is not None
+        # and the executor must be wired from that same set
+        ex = OrderExecutor(
+            _CancelClient(), _Risk(),
+            config={"broker": {"paper_trading": True}},
+            submission_boundary=submission,
+            mutation_lease_manager=leases,
+            cancel_boundary=cancel)
+        assert ex._submission_boundary._session is (
+            ex._cancel_boundary._session)
+
+    def test_b2_a_missing_capability_refuses_loudly(self, runtime):
+        """
+        AND THERE IS NO FALLBACK. The path this guards used to call the raw
+        SDK; if a missing boundary fell back to that, the migration would
+        have added a branch that is unsafe exactly when protection is
+        absent.
+        """
+        rt, path = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client, capabilities=False)
+        with pytest.raises(ProtectedSubmissionError, match="cancel"):
+            ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert client.looked_up == [], "refused before the read"
+        assert client.cancelled == []
+        assert _states(path) == []
+
+    def test_b3_a_non_paper_client_refuses_before_lookup_or_mutation(
+            self, runtime):
+        rt, path = runtime
+        client = _CancelClient(is_paper=False)
+        ex = _cancel_executor(rt, client=client)
+        with pytest.raises(ProtectedSubmissionError):
+            ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert client.looked_up == [] and client.cancelled == []
+        assert _states(path) == []
+
+    def test_b4_the_lease_is_held_before_the_exact_lookup(self, runtime):
+        """
+        THE WHOLE REASON THE READ MOVED. A read taken with no lease held
+        can be stale by the time the DELETE goes out; this one cannot,
+        because nothing else may mutate between it and the send.
+        """
+        rt, _ = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client)
+        events = []
+        real = rt.mutation_lease_manager.acquire
+
+        def traced(*a, **k):
+            events.append("lease_acquired")
+            return real(*a, **k)
+
+        rt.mutation_lease_manager.acquire = traced
+        ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert events + client.events == [
+            "lease_acquired", "lookup", "cancel_order"]
+
+    def test_b5_the_lookup_is_issued_for_the_exact_broker_uuid(self, runtime):
+        rt, _ = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client)
+        ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert client.looked_up == [CANCEL_UUID]
+        assert client.cancelled == [CANCEL_UUID]
+
+
+# ---------------------------------------------------------------------------
+# B6-B11  The adapter
+# ---------------------------------------------------------------------------
+
+class TestCancelLookupAdapter:
+    """
+    THE STATUS TABLE IS THE EXISTING ONE, AND THE NARROW ONE. The adapter
+    uses `_FILLED_STATUSES` and `_TERMINAL_DEAD_STATUSES` -- exactly the
+    two sets the old cancel decision consulted -- and never the broader
+    `_CANCELLED_STATUSES`, which exists to tell fill polling when to stop
+    waiting and includes states an order can still fill from.
+    """
+
+    @staticmethod
+    def _disposition(runtime_obj, result):
+        ex = _cancel_executor(runtime_obj,
+                              client=_CancelClient(lookup=result))
+        return ex._cancel_target_lookup(CANCEL_UUID)
+
+    @pytest.mark.parametrize("status", _NOT_TRUSTED_TERMINAL)
+    def test_b6_found_and_not_trusted_terminal_is_active(self, runtime,
+                                                         status):
+        rt, _ = runtime
+        out = self._disposition(rt, _lookup_result("FOUND", status=status))
+        assert out.disposition is CancelTargetDisposition.ACTIVE
+        assert out.broker_order_id == CANCEL_UUID
+
+    @pytest.mark.parametrize("status", _TRUSTED_TERMINAL)
+    def test_b7_found_and_trusted_terminal_is_terminal(self, runtime, status):
+        rt, _ = runtime
+        out = self._disposition(rt, _lookup_result("FOUND", status=status))
+        assert out.disposition is CancelTargetDisposition.TERMINAL
+        assert out.broker_order_id == CANCEL_UUID
+
+    @pytest.mark.parametrize("kwargs", [
+        {"status": None}, {"status": ""}, {"include_status": False}],
+        ids=["none", "empty", "absent"])
+    def test_b7b_an_unreadable_status_is_inconclusive_not_active(
+            self, runtime, kwargs):
+        """
+        ACTIVE IS A POSITIVE CLAIM and the only disposition that leads to a
+        DELETE, so an unusable status must not be the answer that
+        authorises a mutation.
+        """
+        rt, _ = runtime
+        out = self._disposition(rt, _lookup_result("FOUND", **kwargs))
+        assert out.disposition is CancelTargetDisposition.INCONCLUSIVE
+        assert out.broker_order_id is None
+
+    @pytest.mark.parametrize("outcome,expected", [
+        ("ABSENT", CancelTargetDisposition.ABSENT),
+        ("INCONCLUSIVE", CancelTargetDisposition.INCONCLUSIVE),
+        ("PERMANENT_FAILURE", CancelTargetDisposition.PERMANENT_FAILURE),
+    ])
+    def test_b8_b10_unidentified_outcomes_map_across_and_name_no_order(
+            self, runtime, outcome, expected):
+        rt, _ = runtime
+        out = self._disposition(rt, _lookup_result(outcome))
+        assert out.disposition is expected
+        assert out.broker_order_id is None, (
+            "nothing was established about a specific order, so naming one "
+            "would be evidence this read does not have")
+
+    def test_b11_the_identified_target_is_the_requested_identity(
+            self, runtime):
+        """
+        THE ADAPTER COPIES THE LOOKUP'S REPORTED TARGET, which the client
+        guarantees is the canonical form of the id REQUESTED -- never one
+        read off the returned object. The boundary then refuses any
+        identified result that is not the requested target, so a defect
+        here fails closed rather than cancelling another order.
+        """
+        rt, _ = runtime
+        out = self._disposition(rt, _lookup_result("FOUND", status="new"))
+        assert out.broker_order_id == CANCEL_UUID
+
+        # And the boundary's own invariant still bites if an adapter ever
+        # did name another order.
+        client = _CancelClient(lookup=_lookup_result(
+            "FOUND", status="new", order_id=OTHER_UUID))
+        ex = _cancel_executor(rt, client=client)
+        with pytest.raises(Exception) as exc:
+            ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert "different order" in str(exc.value)
+        assert client.cancelled == [], "no DELETE for another order"
+
+
+# ---------------------------------------------------------------------------
+# B12-B20  The mutation, the sentinel, authority
+# ---------------------------------------------------------------------------
+
+class TestProtectedCancelMutation:
+
+    def test_b12_b13_the_callback_enters_once_and_uses_the_public_wrapper(
+            self, runtime):
+        rt, _ = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client)
+        ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert client.cancelled == [CANCEL_UUID], "exactly one DELETE"
+        assert client.mutate_calls == 1, (
+            "through `_mutate_once`, which is what bounds it to one attempt")
+        assert client._trading.cancels == [CANCEL_UUID]
+
+    def test_b14_an_ambiguous_outcome_revokes_authority(self, runtime):
+        rt, _ = runtime
+        client = _CancelClient()
+        client._trading.cancel_order_by_id = lambda oid: (_ for _ in ()).throw(
+            _Boom("connection reset"))
+        ex = _cancel_executor(rt, client=client)
+        outcome = ex._protected_cancel(broker_order_id=CANCEL_UUID,
+                                       symbol="SPY")
+        assert outcome.state is CancelJournalState.AMBIGUOUS
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    def test_b15_a_post_send_base_exception_revokes_and_rethrows_original(
+            self, runtime):
+        """
+        `BaseException`, NOT `Exception`: a KeyboardInterrupt landing after
+        the broker callable was entered leaves the outcome exactly as
+        unknown as a timeout does.
+        """
+        rt, _ = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client)
+        boom = KeyboardInterrupt()
+        real = rt.cancel_boundary.cancel
+
+        def cancel_then_die(**kw):
+            kw["mutate"](CANCEL_UUID)      # the callback IS entered
+            raise boom
+
+        rt.cancel_boundary.cancel = cancel_then_die
+        with pytest.raises(KeyboardInterrupt) as exc:
+            ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert exc.value is boom, "the original, not a wrapper"
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    def test_b16_a_pre_send_failure_does_not_revoke_on_ambiguity_alone(
+            self, runtime):
+        rt, _ = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client)
+
+        def raise_before_send(**kw):
+            raise RuntimeError("durability failed before the send")
+
+        rt.cancel_boundary.cancel = raise_before_send
+        with pytest.raises(RuntimeError):
+            ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.ALLOWED), (
+            "nothing was sent, so nothing is ambiguous")
+        assert client.cancelled == []
+
+    def test_b17_acknowledged_leaves_authority_allowed(self, runtime):
+        rt, _ = runtime
+        ex = _cancel_executor(rt)
+        outcome = ex._protected_cancel(broker_order_id=CANCEL_UUID,
+                                       symbol="SPY")
+        assert outcome.state is CancelJournalState.ACKNOWLEDGED
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.ALLOWED)
+
+    def test_b18_a_definitive_rejection_leaves_authority_allowed(
+            self, runtime):
+        """422 means the venue refused the request outright -- a recorded
+        non-event, not an ambiguity."""
+        rt, _ = runtime
+        client = _CancelClient()
+        client._trading.cancel_order_by_id = lambda oid: (_ for _ in ()).throw(
+            _Status(422))
+        ex = _cancel_executor(rt, client=client)
+        outcome = ex._protected_cancel(broker_order_id=CANCEL_UUID,
+                                       symbol="SPY")
+        assert outcome.state is CancelJournalState.REJECTED
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.ALLOWED)
+
+    def test_b19_revocation_happens_before_the_lease_is_released(
+            self, runtime):
+        """
+        A SECOND THREAD MAY ALREADY BE WAITING. If this one released the
+        lease while authority still said ALLOWED, that waiter would wake,
+        re-check authority, read ALLOWED and send.
+        """
+        rt, _ = runtime
+        client = _CancelClient()
+        client._trading.cancel_order_by_id = lambda oid: (_ for _ in ()).throw(
+            _Boom("reset"))
+        ex = _cancel_executor(rt, client=client)
+        order = []
+        authority = rt.mutation_lease_manager.authority
+        real_revoke = authority.revoke
+
+        def traced_revoke(**kw):
+            order.append("revoke")
+            return real_revoke(**kw)
+
+        authority.revoke = traced_revoke
+        real_acquire = rt.mutation_lease_manager.acquire
+
+        class _Traced:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                return self._inner.__enter__()
+
+            def __exit__(self, *a):
+                order.append("lease_released")
+                return self._inner.__exit__(*a)
+
+        rt.mutation_lease_manager.acquire = lambda *a, **k: _Traced(
+            real_acquire(*a, **k))
+        ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert order == ["revoke", "lease_released"]
+
+    def test_b20_the_post_read_happens_after_the_lease_is_released(
+            self, runtime):
+        """
+        The post-read blocks on the broker. Holding a process-wide mutation
+        lock across it would stall the other asset class for no safety gain.
+        """
+        rt, _ = runtime
+        events = []
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client)
+        real_acquire = rt.mutation_lease_manager.acquire
+
+        class _Traced:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                events.append("lease_in")
+                return self._inner.__enter__()
+
+            def __exit__(self, *a):
+                events.append("lease_out")
+                return self._inner.__exit__(*a)
+
+        rt.mutation_lease_manager.acquire = lambda *a, **k: _Traced(
+            real_acquire(*a, **k))
+        real_read = ex._read_order
+        ex._read_order = lambda oid: (events.append("read"),
+                                      real_read(oid))[1]
+        ex._reconcile_for_retry(CANCEL_UUID, _record(), 10.0)
+        # THE THREE-READ MODEL, IN ORDER. The pre-read decides only whether
+        # to ENTER the protected operation; the exact lookup happens inside
+        # the lease (on the client, recorded separately); the post-read --
+        # the one that authorises or refuses a retry -- happens after the
+        # lease is released.
+        assert events == ["read", "lease_in", "lease_out", "read"], events
+        assert client.looked_up == [CANCEL_UUID], (
+            "the middle read is the under-lease exact lookup")
+
+
+# ---------------------------------------------------------------------------
+# B21-B29  Only the post-read may authorise a retry
+# ---------------------------------------------------------------------------
+
+class _ReconTrading:
+    """
+    Scripts the POST-READ only. The pre-read and the exact lookup both see
+    a live order, so the protected cancellation is always entered; what
+    each test varies is what the broker says afterwards.
+    """
+
+    def __init__(self, after, *, qty="10", filled="0"):
+        self.after = after
+        self.qty, self.filled = qty, filled
+        self.reads = 0
+        self.cancels = []
+
+    def get_order_by_id(self, oid):
+        self.reads += 1
+        if self.reads == 1:                       # the pre-read
+            return _Order(oid=oid, qty=self.qty)
+        if self.after is None:                    # unreadable afterwards
+            raise _Boom("broker unreachable")
+        o = _Order(oid=oid, qty=self.qty)
+        o.status = self.after
+        o.filled_qty = self.filled
+        return o
+
+    def cancel_order_by_id(self, oid):
+        self.cancels.append(oid)
+
+
+class _ReconClient(_CancelClient):
+    """A cancel client whose reads come from a `_ReconTrading` script."""
+
+    def __init__(self, trading, **kw):
+        super().__init__(**kw)
+        self._trading = trading
+        # The exact lookup is a DIFFERENT endpoint and must not consume the
+        # `get_order_by_id` script written for the other two reads.
+        self._lookup = _lookup_result("FOUND", status="new")
+
+
+def _reconcile(runtime_obj, trading, *, requested=10.0, filled="0",
+               lookup=None):
+    client = _ReconClient(trading)
+    if lookup is not None:
+        client._lookup = lookup
+    ex = _cancel_executor(runtime_obj, client=client)
+    rec = _record()
+    plan = ex._reconcile_for_retry(CANCEL_UUID, rec, requested)
+    return plan, rec, client
+
+
+class TestPostReadIsTheOnlyRetryAuthority:
+
+    def test_b21_acknowledged_alone_does_not_authorise_a_replacement(
+            self, runtime):
+        """
+        ACK MEANS ONE DELETE RETURNED NORMALLY. An order can sit in
+        `pending_cancel` and still fill, so the acknowledgement says
+        nothing about whether a replacement is safe.
+        """
+        rt, _ = runtime
+        plan, rec, client = _reconcile(rt, _ReconTrading("pending_cancel"))
+        assert client.cancelled == [CANCEL_UUID], "the DELETE was made"
+        assert plan.allowed is False
+        assert plan.reason == "cancel_unconfirmed_open"
+
+    def test_b22_target_terminal_still_post_reads_and_separates_filled(
+            self, runtime):
+        """
+        The boundary's TERMINAL collapses FILLED and dead into one answer.
+        That is safe ONLY because the post-read separates them again before
+        anything is retried.
+        """
+        rt, _ = runtime
+        term = _lookup_result("FOUND", status="canceled")
+        filled_plan, rec_f, client_f = _reconcile(
+            rt, _ReconTrading("filled", filled="10"), lookup=term)
+        assert client_f.cancelled == [], "TERMINAL issues no DELETE"
+        assert filled_plan.already_filled is True
+        assert rec_f.filled_qty == 10.0
+
+        dead_plan, _, client_d = _reconcile(
+            rt, _ReconTrading("canceled"), lookup=term)
+        assert client_d.cancelled == []
+        assert dead_plan.allowed is True and dead_plan.qty == 10.0
+
+    @pytest.mark.parametrize("outcome", ["ABSENT", "INCONCLUSIVE",
+                                         "PERMANENT_FAILURE"])
+    def test_b23_b25_no_delete_and_no_retry_without_positive_evidence(
+            self, runtime, outcome):
+        """
+        None of these three names an order, so none issues a DELETE, and an
+        unreadable post-read then refuses. Absence in particular is never
+        resend permission -- the PAPER known-missing probe that would be
+        needed to read it that way is still outstanding.
+        """
+        rt, _ = runtime
+        plan, _, client = _reconcile(rt, _ReconTrading(None),
+                                     lookup=_lookup_result(outcome))
+        assert client.cancelled == [], "no order was named, so none was cancelled"
+        assert plan.allowed is False
+        assert plan.reason == "cancel_unconfirmed_unreadable"
+
+    def test_b26_a_post_read_fill_finalizes_and_never_replaces(self, runtime):
+        rt, _ = runtime
+        plan, rec, _ = _reconcile(rt, _ReconTrading("filled", filled="10"))
+        assert plan.already_filled is True and plan.allowed is False
+        assert rec.filled_qty == 10.0
+
+    @pytest.mark.parametrize("status", ["canceled", "cancelled", "expired",
+                                        "rejected", "done_for_day",
+                                        "stopped"])
+    def test_b27_a_trusted_dead_terminal_post_read_permits_the_retry(
+            self, runtime, status):
+        rt, _ = runtime
+        plan, _, _ = _reconcile(rt, _ReconTrading(status))
+        assert plan.allowed is True and plan.qty == 10.0
+
+    @pytest.mark.parametrize("status", ["pending_cancel", "pending_replace",
+                                        "replaced", "suspended", "new",
+                                        "accepted", "partially_filled"])
+    def test_b28_a_still_live_post_read_refuses(self, runtime, status):
+        rt, _ = runtime
+        plan, _, _ = _reconcile(rt, _ReconTrading(status))
+        assert plan.allowed is False
+        assert plan.reason == "cancel_unconfirmed_open"
+
+    def test_b29_an_unreadable_post_read_refuses(self, runtime):
+        rt, _ = runtime
+        plan, _, _ = _reconcile(rt, _ReconTrading(None))
+        assert plan.allowed is False
+        assert plan.reason == "cancel_unconfirmed_unreadable"
+
+
+# ---------------------------------------------------------------------------
+# B30-B33  What the migration must not have changed
+# ---------------------------------------------------------------------------
+
+class TestReconciliationSemanticsPreserved:
+
+    def test_b30_the_remainder_comes_from_broker_truth(self, runtime):
+        """
+        `requested_qty` is a SANITY REFERENCE ONLY. The remainder is
+        `order_qty - filled`, both read off the broker, which is what stops
+        a partial fill being retried in full.
+        """
+        rt, _ = runtime
+        plan, rec, _ = _reconcile(rt, _ReconTrading("canceled", qty="10",
+                                                    filled="4"),
+                                  requested=10.0)
+        assert plan.allowed is True
+        assert plan.qty == 6.0, "10 filled 4 leaves 6, not 10"
+        assert rec.filled_qty == 4.0
+
+    def test_b31_the_sell_clamp_is_still_outside_the_cancel_lease(self):
+        """
+        The clamp reads the position, which blocks on the broker. It stays
+        where it was -- after reconciliation, before the retry's own lease.
+        """
+        tree = ast.parse(pathlib.Path("core/order_executor.py").read_text())
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        recon = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                     and f.name == "_reconcile_for_retry")
+        assert "_clamp_sell_retry_qty" not in ast.dump(recon), (
+            "the clamp must not have migrated into the cancel path")
+        callers = sorted(f.name for f in klass.body
+                         if isinstance(f, ast.FunctionDef)
+                         and any(isinstance(n, ast.Call)
+                                 and isinstance(n.func, ast.Attribute)
+                                 and n.func.attr == "_clamp_sell_retry_qty"
+                                 for n in ast.walk(f)))
+        assert callers == ["_submit_market_retry", "submit_order"], callers
+
+    def test_b32_b33_the_retry_submit_is_separate_and_still_protected(self):
+        """
+        TWO OPERATIONS, TWO LEASES. `MutationLeaseManager.acquire` refuses a
+        thread that already holds the lease, so nesting them would not
+        merely be untidy -- it would raise.
+        """
+        tree = ast.parse(pathlib.Path("core/order_executor.py").read_text())
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        holders = sorted(f.name for f in klass.body
+                         if isinstance(f, ast.FunctionDef)
+                         and any(isinstance(n, ast.With)
+                                 and "acquire" in ast.dump(n)
+                                 for n in ast.walk(f)))
+        assert holders == ["_protected_cancel", "_protected_submit"], holders
+        cancel_fn = next(f for f in klass.body
+                         if isinstance(f, ast.FunctionDef)
+                         and f.name == "_protected_cancel")
+        # CALLS, NOT TEXT. `_protected_cancel`'s docstring names its
+        # submission twin in prose, so a substring test here would answer a
+        # question about wording -- the exact defect that let three older
+        # guards in this repository stay green through this migration.
+        called = [n.func.attr for n in ast.walk(cancel_fn)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)]
+        assert "_protected_submit" not in called
+        assert "submit_order" not in called
+
+
+# ---------------------------------------------------------------------------
+# B34-B36  Fail-closed
+# ---------------------------------------------------------------------------
+
+class TestProtectedCancelFailsClosed:
+
+    def test_b34_dry_run_reaches_no_lookup_and_no_mutation(self, runtime):
+        rt, path = runtime
+        client = _CancelClient()
+        ex = _cancel_executor(rt, client=client, dry_run=True)
+        with pytest.raises(DryRunMutationError):
+            ex._protected_cancel(broker_order_id=CANCEL_UUID, symbol="SPY")
+        assert client.looked_up == [] and client.cancelled == []
+        assert _states(path) == []
+
+    def test_b35_a_directly_built_non_paper_executor_fails_closed(
+            self, runtime):
+        """
+        The bootstrap refuses to build a LIVE runtime, which protects the
+        ORCHESTRATOR-built executor and nothing else. A test or a future
+        caller can construct this class directly.
+        """
+        rt, path = runtime
+        client = _CancelClient(is_paper=False)
+        ex = _cancel_executor(rt, client=client)
+        with pytest.raises(ProtectedSubmissionError):
+            ex._reconcile_for_retry(CANCEL_UUID, _record(), 10.0)
+        assert client.cancelled == []
+        assert _states(path) == []
+
+    def test_b36_a_missing_capability_is_not_swallowed_by_reconciliation(
+            self, runtime):
+        """
+        THE OLD SHAPE WOULD HAVE HIDDEN THIS. The raw cancel sat inside
+        `except Exception: cancel_error = ...`, so a missing capability
+        would have been recorded as an ordinary "cancellation unconfirmed"
+        and the session would have carried on misconfigured.
+        """
+        rt, path = runtime
+        client = _ReconClient(_ReconTrading("canceled"))
+        ex = _cancel_executor(rt, client=client, capabilities=False)
+        with pytest.raises(ProtectedSubmissionError):
+            ex._reconcile_for_retry(CANCEL_UUID, _record(), 10.0)
+        assert client.cancelled == []
+        assert _states(path) == []
+
+
+# ---------------------------------------------------------------------------
+# B37-B40  AMBIGUOUS accounting
+# ---------------------------------------------------------------------------
+
+class TestAmbiguousCancellationAccounting:
+    """
+    AMBIGUITY FORBIDS A REPLACEMENT, NOT A READ.
+
+    An earlier revision of this slice returned immediately on AMBIGUOUS,
+    before the post-read, reasoning that nothing a read established could
+    make continuing safe. That is true of the RETRY decision and false of
+    everything else the post-read does: it is also what sets
+    `record.filled_qty`, and skipping it put the record back to 0.0 on
+    exactly the path where a late fill is most likely -- the under-reported
+    exposure R2-B3a exists to prevent.
+    """
+
+    @staticmethod
+    def _ambiguous(runtime_obj, after, *, qty="10", filled="0"):
+        trading = _ReconTrading(after, qty=qty, filled=filled)
+        trading.cancel_order_by_id = lambda oid: (_ for _ in ()).throw(
+            _Boom("connection reset"))
+        client = _ReconClient(trading)
+        ex = _cancel_executor(runtime_obj, client=client)
+        rec = _record()
+        plan = ex._reconcile_for_retry(CANCEL_UUID, rec, 10.0)
+        return plan, rec, client
+
+    def test_b37_ambiguous_then_filled_records_the_fill_and_finalizes(
+            self, runtime):
+        rt, _ = runtime
+        plan, rec, _ = self._ambiguous(rt, "filled", filled="10")
+        assert rec.filled_qty == 10.0, (
+            "positive evidence that the order filled must not be thrown "
+            "away because the cancel outcome was ambiguous")
+        assert plan.already_filled is True
+        assert plan.allowed is False, "no replacement"
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    def test_b38_ambiguous_then_dead_terminal_records_but_never_retries(
+            self, runtime):
+        """
+        THE ORDER IS DEAD AND A RETRY IS STILL FORBIDDEN. Positive evidence
+        settles what became of THIS order; it says nothing about whether
+        this process's own DELETE was applied, and authority is revoked.
+        """
+        rt, _ = runtime
+        plan, rec, _ = self._ambiguous(rt, "canceled", filled="4")
+        assert rec.filled_qty == 4.0
+        assert plan.allowed is False
+        assert plan.reason == "cancel_ambiguous"
+        assert plan.filled_qty == 4.0 and plan.order_qty == 10.0
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    def test_b39_ambiguous_then_still_live_refuses(self, runtime):
+        rt, _ = runtime
+        plan, rec, _ = self._ambiguous(rt, "pending_cancel", filled="2")
+        assert rec.filled_qty == 2.0
+        assert plan.allowed is False
+        assert plan.reason == "cancel_ambiguous", (
+            "ambiguity is the stronger reason and is the one recorded")
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    def test_b40_ambiguous_then_unreadable_refuses_as_ambiguous(
+            self, runtime):
+        rt, _ = runtime
+        plan, rec, _ = self._ambiguous(rt, None)
+        assert plan.allowed is False
+        assert plan.reason == "cancel_ambiguous", (
+            "'could not re-read' and 'the venue may hold a cancellation we "
+            "cannot account for' are different operator situations")
+        assert rec.error == "cancellation ambiguous: authority revoked"
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+
+# ===========================================================================
+# S1-S26  STRUCTURAL GUARDS FOR THE PROTECTED CANCELLATION
+# ===========================================================================
+
+def _exec_tree():
+    return ast.parse(pathlib.Path("core/order_executor.py").read_text())
+
+
+def _exec_class():
+    return next(n for n in _exec_tree().body
+                if isinstance(n, ast.ClassDef) and n.name == "OrderExecutor")
+
+
+def _method(name):
+    return next(f for f in _exec_class().body
+                if isinstance(f, ast.FunctionDef) and f.name == name)
+
+
+def _attr_calls(node):
+    return [n.func.attr for n in ast.walk(node)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+
+
+def _callers_of(attr):
+    return sorted(f.name for f in _exec_class().body
+                  if isinstance(f, ast.FunctionDef)
+                  and attr in _attr_calls(f))
+
+
+class TestCancelArchitectureIsPinned:
+    """
+    EVERY ASSERTION HERE IS BY VALUE. Not `>= 1`, not a subset, not an
+    allowlist a future module can add itself to. A guard that can be
+    satisfied by growing is not a guard.
+    """
+
+    # -- S1-S2  one caller, one place ----------------------------------
+    def test_s1_s2_exactly_one_production_cancel_caller(self):
+        callers = []
+        for f in sorted(pathlib.Path("core").glob("*.py")) + [
+                pathlib.Path("main.py")]:
+            if f.name == "cancel_boundary.py" or not f.exists():
+                continue
+            tree = ast.parse(f.read_text())
+            enclosing = {}
+            for fn in ast.walk(tree):
+                if isinstance(fn, ast.FunctionDef):
+                    for n in ast.walk(fn):
+                        enclosing[id(n)] = fn.name
+            for n in ast.walk(tree):
+                if (isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Attribute)
+                        and n.func.attr == "cancel"):
+                    callers.append((f.name, enclosing.get(id(n))))
+        assert callers == [("order_executor.py", "_protected_cancel")]
+
+    # -- S3-S5, S19  the executor holds no permit machinery ------------
+    def test_s3_s4_s5_s19_the_executor_owns_no_cancel_primitive(self):
+        src = pathlib.Path("core/order_executor.py").read_text()
+        tree = ast.parse(src)
+        built = [n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name)]
+        assert "CancelBoundary" not in built
+        assert "CancelPermitRegistry" not in built
+        called = [n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)]
+        assert "grant" not in called
+        assert "consume_before_cancel" not in called
+        assert "CancelPermit" not in src, (
+            "no permit symbol may appear, even in prose -- admission "
+            "control belongs to the boundary")
+
+    # -- S6, S15  orchestrator -----------------------------------------
+    def test_s6_s15_the_orchestrator_passes_it_and_imports_nothing_new(self):
+        src = pathlib.Path("core/orchestrator.py").read_text()
+        tree = ast.parse(src)
+        mods = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ImportFrom) and n.module:
+                mods.add(n.module)
+            elif isinstance(n, ast.Import):
+                mods |= {a.name for a in n.names}
+        for banned in ("core.cancel_boundary", "core.cancel_permit",
+                       "core.mutation_lease", "core.mutation_authority",
+                       "core.submission_boundary", "core.submission_permit"):
+            assert banned not in mods, banned
+        assert "runtime.cancel_boundary" in src
+        built = [n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name)]
+        assert "CancelBoundary" not in built
+        assert "CancelPermitRegistry" not in built
+
+    # -- S7, S21-S22  reconciliation and the exact lookup --------------
+    def test_s7_no_raw_cancel_call_remains_in_reconciliation(self):
+        called = _attr_calls(_method("_reconcile_for_retry"))
+        assert called.count("cancel_order_by_id") == 0
+        assert called.count("_protected_cancel") == 1
+        assert called.count("lookup_order_by_broker_order_id") == 0
+
+    def test_s21_s22_the_exact_lookup_has_one_caller_and_it_is_the_adapter(
+            self):
+        users = []
+        for f in sorted(pathlib.Path("core").glob("*.py")):
+            if f.name == "alpaca_client.py":
+                continue
+            if "lookup_order_by_broker_order_id" in f.read_text():
+                users.append(f.name)
+        assert users == ["order_executor.py"]
+        assert _callers_of("lookup_order_by_broker_order_id") == [
+            "_cancel_target_lookup"]
+
+    # -- S8-S9  the callback -------------------------------------------
+    def test_s8_s9_the_callback_sets_the_sentinel_then_calls_the_wrapper(
+            self):
+        pc = _method("_protected_cancel")
+        cb = next(n for n in ast.walk(pc)
+                  if isinstance(n, ast.FunctionDef) and n is not pc)
+        assert cb.name == "_cancel_exactly_once"
+        # THE SENTINEL IS SET IMMEDIATELY BEFORE THE CALL, and nothing
+        # executable separates them. `nonlocal` is a declaration, not a
+        # statement that runs, so the assignment is the first thing the
+        # callback does and the broker call is the second.
+        body = [st for st in cb.body
+                if not isinstance(st, (ast.Nonlocal, ast.Global))
+                and not (isinstance(st, ast.Expr)
+                         and isinstance(st.value, ast.Constant)
+                         and isinstance(st.value.value, str))]
+        assert isinstance(body[0], ast.Assign)
+        assert [t.id for t in body[0].targets] == ["cancel_attempted"]
+        assert body[0].value.value is True
+        assert isinstance(body[1], ast.Expr) and isinstance(
+            body[1].value, ast.Call), "the send is the very next statement"
+        assert len(body) == 2, [ast.dump(n)[:40] for n in body]
+        calls = _attr_calls(cb)
+        assert calls == ["cancel_order"], (
+            "the PUBLIC wrapper only -- `_trading.cancel_order_by_id` "
+            "bypasses the rate limit and the single-attempt path")
+        # and the wrapper is reached on the client, not the SDK handle
+        attrs = [n.attr for n in ast.walk(cb) if isinstance(n, ast.Attribute)]
+        assert "_trading" not in attrs
+
+    # -- S10-S13  lease ordering ---------------------------------------
+    def test_s10_s11_s12_every_revoke_is_inside_the_lease(self):
+        pc = _method("_protected_cancel")
+        withs = [n for n in ast.walk(pc) if isinstance(n, ast.With)]
+        assert len(withs) == 1, "one lease, one block"
+        total = _attr_calls(pc).count("revoke")
+        inside = sum(1 for n in ast.walk(withs[0])
+                     if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Attribute)
+                     and n.func.attr == "revoke")
+        assert total == inside == 3, (total, inside)
+        # the post-send handler is a BaseException handler, not Exception
+        handlers = [h for n in ast.walk(withs[0]) if isinstance(n, ast.Try)
+                    for h in n.handlers]
+        assert any(isinstance(h.type, ast.Name)
+                   and h.type.id == "BaseException" for h in handlers)
+
+    def test_s13_the_post_read_is_not_inside_the_cancel_lease(self):
+        recon = _method("_reconcile_for_retry")
+        assert not [n for n in ast.walk(recon) if isinstance(n, ast.With)], (
+            "reconciliation holds no lease of its own; the only one on this "
+            "path is inside `_protected_cancel`")
+        assert _attr_calls(recon).count("_read_order") == 2
+
+    # -- S14, S20  capability gates ------------------------------------
+    def test_s14_s20_each_capability_gate_has_exactly_one_caller(self):
+        assert _callers_of("_require_submission_capabilities") == [
+            "_protected_submit"]
+        assert _callers_of("_require_cancel_capabilities") == [
+            "_protected_cancel"]
+        assert _callers_of("_require_paper_for_protected_mutation") == [
+            "_protected_cancel", "_protected_submit"]
+
+    # -- S16-S18  the closed primitives --------------------------------
+    @pytest.mark.parametrize("rel,digest", [
+        ("core/cancel_boundary.py",
+         "3886fcfbeb4cb565ba29d3205882d693de63d1a13124b451b7154a905ebce3b6"),
+        ("core/cancel_permit.py",
+         "1f01a590bbbb610494ee84e989b4c3de38af6ca1f331321d38528a5ecc5e694c"),
+        ("core/mutation_runtime.py",
+         "b459bac7d24b136a2386ac0637b50020c4c85010e5857ee3ab922def6ba6326b"),
+    ])
+    def test_s16_s17_s18_the_closed_primitives_are_byte_identical(
+            self, rel, digest):
+        """
+        PINNED BY DIGEST, NOT BY BEHAVIOUR. These three were reviewed,
+        committed and pushed as closed units; this slice consumes them and
+        may not edit them, and a digest is the only assertion that cannot
+        be satisfied by an edit that happens to keep the tests passing.
+        """
+        import hashlib
+        assert hashlib.sha256(
+            pathlib.Path(rel).read_bytes()).hexdigest() == digest, rel
+
+    # -- the lookup callable itself (closes the M3 hole) ---------------
+    def test_the_boundary_receives_the_adapter_itself_not_a_cached_answer(
+            self):
+        """
+        THE CALLABLE, NOT A VALUE. `boundary.cancel` must be handed the
+        bound adapter so the read happens INSIDE the lease, where nothing
+        can invalidate it before the DELETE. Passing a precomputed result
+        -- or a lambda closing over one -- would restore exactly the stale
+        outside-the-lease read this slice exists to remove, while leaving
+        every behavioural assertion about dispositions still passing.
+        """
+        pc = _method("_protected_cancel")
+        calls = [n for n in ast.walk(pc) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == "cancel"]
+        assert len(calls) == 1
+        kw = {k.arg: k.value for k in calls[0].keywords}
+        lookup = kw["lookup"]
+        assert isinstance(lookup, ast.Attribute), ast.dump(lookup)
+        assert lookup.attr == "_cancel_target_lookup"
+        assert isinstance(lookup.value, ast.Name) and lookup.value.id == "self"
+        # and nothing calls the adapter before the lease is taken
+        withs = [n for n in ast.walk(pc) if isinstance(n, ast.With)]
+        outside = [n for n in ast.walk(pc)
+                   if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "_cancel_target_lookup"
+                   and not any(n in ast.walk(w) for w in withs)]
+        assert outside == [], "the adapter must not be invoked eagerly"
+
+    # -- S23  the status table -----------------------------------------
+    def test_s23_the_cancel_adapter_never_uses_the_broad_status_set(self):
+        """
+        `_CANCELLED_STATUSES` exists to tell fill polling when to stop
+        waiting and includes `pending_cancel`, `pending_replace`,
+        `replaced` and `suspended` -- none of which is dead. Using it for
+        the cancel decision would skip a cancellation that is still needed.
+        """
+        adapter = _method("_cancel_target_lookup")
+        names = {n.id for n in ast.walk(adapter) if isinstance(n, ast.Name)}
+        assert "_CANCELLED_STATUSES" not in names
+        assert {"_FILLED_STATUSES", "_TERMINAL_DEAD_STATUSES"} <= names
+
+    # -- S24  the three reads ------------------------------------------
+    def test_s24_the_three_reads_are_distinct_surfaces(self):
+        recon = _method("_reconcile_for_retry")
+        adapter = _method("_cancel_target_lookup")
+        assert _attr_calls(recon).count("_read_order") == 2
+        assert _attr_calls(adapter).count(
+            "lookup_order_by_broker_order_id") == 1
+        assert "get_order_by_id" not in _attr_calls(adapter), (
+            "the adapter uses the exact by-id lookup, not the loose reader")
+
+    # -- S25-S26  the duplicate-target premise --------------------------
+    def test_s25_s26_reconciliation_still_has_exactly_one_call_site(self):
+        """
+        THE PREMISE THE DEFERRAL RESTS ON. Slice B adds no
+        outstanding-cancel-by-target registry, and may not, because this
+        consumer cannot re-enter for one broker id: one call site, one
+        invocation per initial order, a retry that creates a different
+        order, and a one-retry cap.
+        """
+        sites = []
+        for f in sorted(pathlib.Path("core").glob("*.py")):
+            for n in ast.walk(ast.parse(f.read_text())):
+                if (isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Attribute)
+                        and n.func.attr == "_reconcile_for_retry"):
+                    sites.append(f.name)
+        assert sites == ["order_executor.py"], sites
+        src = pathlib.Path("core/order_executor.py").read_text()
+        assert 'order_type in ("market", "limit_retry")' in src, (
+            "the one-retry cap is what stops a retry being retried, and it "
+            "is half the reason this consumer cannot re-enter for one id")
+
+    # -- the new defect, pinned structurally ---------------------------
+    def test_ambiguity_can_never_reach_the_retry_planner(self):
+        """
+        `_plan_from_remaining` is the ONLY producer of `allowed=True`. The
+        ambiguity refusal must dominate it on every path, which is a
+        statement about order, not about values.
+        """
+        recon = _method("_reconcile_for_retry")
+        def _index(pred):
+            for i, st in enumerate(recon.body):
+                if any(pred(n) for n in ast.walk(st)):
+                    return i
+            return None
+        guard = _index(lambda n: isinstance(n, ast.Name)
+                       and n.id == "cancel_ambiguous")
+        planner = _index(lambda n: isinstance(n, ast.Call)
+                         and isinstance(n.func, ast.Attribute)
+                         and n.func.attr == "_plan_from_remaining")
+        assert guard is not None and planner is not None
+        assert guard < planner, (
+            "the ambiguity refusal must precede the retry planner")
+        # and it is checked again, on the unreadable branch, before that
+        assert _attr_calls(recon).count("_plan_from_remaining") == 1

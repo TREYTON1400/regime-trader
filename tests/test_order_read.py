@@ -638,7 +638,14 @@ class TestUnwired:
     that lands, a production caller would be scope creep.
     """
 
-    def test_no_production_module_calls_the_new_primitive(self):
+    def test_exactly_one_production_module_calls_the_new_primitive(self):
+        """
+        WAS "zero callers", NOW "exactly one, named". F17 Slice B gives the
+        primitive its first consumer: the adapter that turns a broker read
+        into the neutral verdict the cancellation boundary acts on. The
+        value is pinned rather than allowlisted, so a SECOND consumer fails
+        here instead of being absorbed.
+        """
         root = pathlib.Path("core")
         callers = []
         for f in sorted(root.glob("*.py")):
@@ -646,22 +653,52 @@ class TestUnwired:
                 continue
             if "lookup_order_by_broker_order_id" in f.read_text():
                 callers.append(f.name)
-        assert callers == [], callers
+        assert callers == ["order_executor.py"], callers
 
-    def test_the_order_executor_still_reads_orders_the_old_way(self):
+    def test_the_exact_lookup_is_used_only_by_the_cancel_adapter(self):
+        """
+        The exact read serves the protected cancellation and nothing else.
+        The OLD reader must still exist and still be what reconciliation's
+        pre-read and post-read use: this slice added an authority for the
+        cancel decision, it did not replace the reads that decide whether a
+        retry is owed.
+        """
         src = pathlib.Path("core/order_executor.py").read_text()
-        assert "lookup_order_by_broker_order_id" not in src
+        tree = ast.parse(src)
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        users = sorted(
+            f.name for f in klass.body if isinstance(f, ast.FunctionDef)
+            and any(isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and n.func.attr == "lookup_order_by_broker_order_id"
+                    for n in ast.walk(f)))
+        assert users == ["_cancel_target_lookup"], users
         assert "_read_order" in src, (
-            "the existing reader must be untouched in this slice")
+            "the existing reader still serves the pre- and post-reads")
 
-    def test_reconciliation_cancel_is_still_unprotected(self):
+    def test_reconciliation_cancel_is_protected(self):
+        """
+        WAS `test_reconciliation_cancel_is_still_unprotected`, AND IT WAS
+        BROKEN. The old form asserted `"cancel_order_by_id" in ast.dump(fn)`
+        -- and `ast.dump` includes the DOCSTRING, which mentions that name
+        in prose. It therefore stayed green after the raw call was removed:
+        the one guard whose job was to notice this migration could not have
+        noticed it. Calls are inspected here, never text.
+        """
         src = pathlib.Path("core/order_executor.py").read_text()
         tree = ast.parse(src)
         klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                      and n.name == "OrderExecutor")
         fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
                   and f.name == "_reconcile_for_retry")
-        dumped = ast.dump(fn)
-        assert "cancel_order_by_id" in dumped
-        assert "lookup_order_by_broker_order_id" not in dumped
-        assert "submission_boundary" not in dumped
+        called = [n.func.attr for n in ast.walk(fn)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)]
+        assert called.count("cancel_order_by_id") == 0, (
+            "the raw SDK cancellation must be gone from reconciliation")
+        assert called.count("_protected_cancel") == 1, (
+            "reconciliation must delegate to the one protected helper, once")
+        # The helper owns the exact lookup; reconciliation must not also
+        # reach for it, or there would be two reads deciding one thing.
+        assert called.count("lookup_order_by_broker_order_id") == 0

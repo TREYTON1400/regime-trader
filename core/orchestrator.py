@@ -478,16 +478,24 @@ class Orchestrator:
                 "is an internal invariant failure, not a configuration one.")
         submission_boundary = runtime.submission_boundary
         mutation_lease_manager = runtime.mutation_lease_manager
-        if submission_boundary is None or mutation_lease_manager is None:
+        # F17 SLICE B. The cancellation boundary joins the pre-check for the
+        # same reason the other two are in it: an executor missing it would
+        # build without complaint and then refuse the first reconciliation
+        # cancellation at signal time, which is the worst moment to discover
+        # a composition fault. Checked here, it is a startup failure.
+        cancel_boundary = runtime.cancel_boundary
+        if (submission_boundary is None or mutation_lease_manager is None
+                or cancel_boundary is None):
             raise RuntimeError(
                 "refusing to build the order executor: the mutation runtime "
                 "reported SAFE_TO_MUTATE but exposes no %s. A runtime without "
-                "both cannot protect a broker submission, and an executor "
+                "all three cannot protect a broker mutation, and an executor "
                 "built from it would refuse every mutation at signal time."
                 % (" or ".join(
                     name for name, value in (
                         ("submission boundary", submission_boundary),
                         ("mutation lease manager", mutation_lease_manager),
+                        ("cancellation boundary", cancel_boundary),
                     ) if value is None)))
 
         self.order_executor = OrderExecutor(
@@ -524,6 +532,11 @@ class Orchestrator:
             # boundary exists to keep out of broker-facing code.
             submission_boundary=submission_boundary,
             mutation_lease_manager=mutation_lease_manager,
+            # F17 SLICE B. The THIRD narrow capability, passed by identity
+            # like the other two. Reconciliation's cancellation is the first
+            # production consumer of it; every other cancellation surface in
+            # this codebase remains unprotected and is deferred.
+            cancel_boundary=cancel_boundary,
         )
 
         self.dashboard = TerminalDashboard(self.config)

@@ -1345,7 +1345,10 @@ class TestUnwired:
     #: than a widened allowlist: the composition root now BUILDS the
     #: boundary. Pinned by value, so a second referrer cannot arrive without
     #: this literal changing.
-    SANCTIONED_REFERRERS = {"mutation_runtime.py"}
+    #: TWO modules now, in DIFFERENT ROLES, with DIFFERENT symbol sets.
+    #: A single shared allowlist would let the composition root start
+    #: interpreting outcomes and the consumer start constructing boundaries.
+    SANCTIONED_REFERRERS = {"mutation_runtime.py", "order_executor.py"}
 
     #: What the composition root is allowed to name, and nothing more. It
     #: constructs; it does not interpret outcomes. Admitting the module
@@ -1353,6 +1356,14 @@ class TestUnwired:
     #: what a cancellation meant, which is the consumer role Slice B has yet
     #: to design.
     ROOT_MAY_NAME = {"CancelBoundary"}
+
+    #: What the ONE sanctioned consumer may name. It builds a lookup result
+    #: and branches on the disposition it is handed back -- and that is all.
+    #: `CancelBoundary` is deliberately ABSENT: the consumer must never be
+    #: able to construct one, which `test_69b` asserts separately.
+    CONSUMER = "order_executor.py"
+    CONSUMER_MAY_NAME = {"CancelTargetLookup", "CancelTargetDisposition",
+                         "CancelDisposition"}
 
     def test_68_only_the_composition_root_references_the_boundary(self):
         """
@@ -1366,8 +1377,13 @@ class TestUnwired:
         Names and attributes, not only calls: a bound reference is exposure
         one statement before it is a call.
         """
-        assert self.SANCTIONED_REFERRERS == {"mutation_runtime.py"}, \
+        assert self.SANCTIONED_REFERRERS == {"mutation_runtime.py",
+                                             "order_executor.py"}, \
             sorted(self.SANCTIONED_REFERRERS)
+        assert self.CONSUMER in self.SANCTIONED_REFERRERS
+        assert "CancelBoundary" not in self.CONSUMER_MAY_NAME, (
+            "the consumer must never be able to name the class it would "
+            "construct")
         offenders = []
         for f in sorted(pathlib.Path("core").glob("*.py")) + [
                 pathlib.Path("main.py")]:
@@ -1384,8 +1400,12 @@ class TestUnwired:
                 elif isinstance(node, ast.Import):
                     mods |= {a.name for a in node.names}
             named = {s for s in self.SYMBOLS if s in (names | attrs)}
-            allowed = (self.ROOT_MAY_NAME
-                       if f.name in self.SANCTIONED_REFERRERS else set())
+            if f.name == self.CONSUMER:
+                allowed = self.CONSUMER_MAY_NAME
+            elif f.name in self.SANCTIONED_REFERRERS:
+                allowed = self.ROOT_MAY_NAME
+            else:
+                allowed = set()
             offenders += [(f.name, s) for s in sorted(named - allowed)]
             if ("core.cancel_boundary" in mods
                     and f.name not in self.SANCTIONED_REFERRERS):
@@ -1406,12 +1426,22 @@ class TestUnwired:
                 pathlib.Path("main.py")]:
             if f.name == "cancel_boundary.py" or not f.exists():
                 continue
-            for node in ast.walk(ast.parse(f.read_text())):
+            tree = ast.parse(f.read_text())
+            enclosing = {}
+            for fn in ast.walk(tree):
+                if isinstance(fn, ast.FunctionDef):
+                    for n in ast.walk(fn):
+                        enclosing[id(n)] = fn.name
+            for node in ast.walk(tree):
                 if (isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Attribute)
                         and node.func.attr == "cancel"):
-                    callers.append((f.name, node.lineno))
-        assert callers == [], callers
+                    callers.append((f.name, enclosing.get(id(node))))
+        # EXACTLY ONE, NAMED, IN ONE METHOD. Not ">= 1", not a module-level
+        # allowlist: the value below is the whole sanctioned surface, so a
+        # second consumer -- or the same consumer growing a second call --
+        # fails here rather than being absorbed.
+        assert callers == [("order_executor.py", "_protected_cancel")], callers
 
     def test_69_the_runtime_constructs_exactly_one_boundary(self):
         """

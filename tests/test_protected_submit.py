@@ -942,16 +942,25 @@ class TestStructuralFirewalls:
                      and n.name == "OrderExecutor")
         fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
                   and f.name == "_reconcile_for_retry")
-        dumped = ast.dump(fn)
-        assert "cancel_order_by_id" in dumped, (
-            "the reconciliation cancel moved; this scope pin must be updated "
-            "deliberately, not silently")
-        assert "_protected_submit" not in dumped, (
+        called = [n.func.attr for n in ast.walk(fn)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)]
+        # THE DEBT IS PAID, AND THE PIN IS INVERTED RATHER THAN DELETED.
+        # This assertion used `"cancel_order_by_id" in ast.dump(fn)`, which
+        # matches the DOCSTRING -- so it would have stayed green through
+        # the very migration it existed to notice. Calls only.
+        assert called.count("cancel_order_by_id") == 0, (
+            "the raw reconciliation cancel is back; it must stay behind "
+            "the protected helper")
+        assert called.count("_protected_cancel") == 1
+        # STILL NOT A SUBMISSION. A cancel has its own boundary, its own
+        # record type and its own permit; routing it through the submission
+        # path would be a lie about what happened, and that half of the
+        # original pin is unchanged.
+        assert "_protected_submit" not in ast.dump(fn), (
             "the reconciliation cancel was routed through the submission "
-            "path -- a cancel is not a submission and must not be recorded "
-            "as one")
-        assert "submission_boundary" not in dumped, dumped[:0]
-        assert "mutation_lease_manager" not in dumped, dumped[:0]
+            "path -- a cancel is not a submission")
+        assert called.count("_require_submission_capabilities") == 0
 
     def test_ps22b_exactly_one_method_holds_the_protected_capabilities(self):
         """
@@ -967,11 +976,36 @@ class TestStructuralFirewalls:
         tree = ast.parse(self._src())
         klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                      and n.name == "OrderExecutor")
-        users = sorted(f.name for f in klass.body
-                       if isinstance(f, ast.FunctionDef)
-                       and f.name != "_require_submission_capabilities"
-                       and "_require_submission_capabilities" in ast.dump(f))
-        assert users == ["_protected_submit"], users
+        def _callers_of(gate):
+            """
+            Methods that CALL *gate*. Deliberately not a substring test on
+            `ast.dump`: that form matches prose, and one method's docstring
+            now names the other's gate, which would make this assertion
+            answer a question about wording rather than about wiring.
+            """
+            out = []
+            for f in klass.body:
+                if not isinstance(f, ast.FunctionDef) or f.name == gate:
+                    continue
+                for n in ast.walk(f):
+                    if (isinstance(n, ast.Call)
+                            and isinstance(n.func, ast.Attribute)
+                            and n.func.attr == gate):
+                        out.append(f.name)
+                        break
+            return sorted(out)
+
+        assert _callers_of("_require_submission_capabilities") == [
+            "_protected_submit"]
+
+        # F17 SLICE B. A SECOND CAPABILITY, PINNED THE SAME WAY -- not a
+        # widening of the first. Cancellation has its own boundary, its own
+        # gate and its own single consumer, and the two are asserted
+        # separately on purpose: folding them into one "mutation
+        # capabilities" bag would mean an executor missing either could not
+        # do the other, and would hide which one a future path reached for.
+        assert _callers_of("_require_cancel_capabilities") == [
+            "_protected_cancel"]
 
 
 # ===========================================================================

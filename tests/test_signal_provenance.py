@@ -34,7 +34,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from tests.conftest import canonical_trade_id, protected_capabilities
+from tests.conftest import canonical_trade_id, mutation_capabilities, protected_capabilities
 
 from core.data_freshness import StaleMarketDataError, StaleRegimeError
 from core.order_executor import (
@@ -78,7 +78,7 @@ def _broker_client():
     client._secret_key = "TESTSECRETNOTREAL000"
     trading = MagicMock(name="TradingClient")
     order = MagicMock()
-    order.id = "order-id-1"
+    order.id = "33333333-4444-4555-8666-777777777777"
     order.status = "filled"
     order.filled_qty = "10"
     order.filled_avg_price = "100"
@@ -160,7 +160,7 @@ def _b3c_quantity_rules(symbol):
 def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
               quote_fetcher=None, risk_manager=None,
               quantity_rules_resolver=None):
-    boundary, lease_manager = protected_capabilities()
+    boundary, lease_manager, cancel_bnd = mutation_capabilities()
     return OrderExecutor(
         client if client is not None else _broker_client(),
         risk_manager if risk_manager is not None else _b3b_risk_manager(),
@@ -175,6 +175,7 @@ def _executor(client=None, *, now=NOW, dry_run=False, logger=None,
                                  else _b3c_quantity_rules),
         submission_boundary=boundary,
         mutation_lease_manager=lease_manager,
+        cancel_boundary=cancel_bnd,
     )
 
 
@@ -215,7 +216,7 @@ def _record(symbol="SPY", status=OrderStatus.SUBMITTED):
         trade_id="t1", symbol=symbol, side="buy", order_type="limit", qty=10.0,
         limit_price=100.0, stop_loss=95.0, take_profit=None,
         submitted_at=_dt(2026, 9, 8, 12, 0), filled_at=None, filled_qty=0.0,
-        filled_avg_price=0.0, status=status, alpaca_order_id="order-id-1",
+        filled_avg_price=0.0, status=status, alpaca_order_id="33333333-4444-4555-8666-777777777777",
         regime_at_entry="NEUTRAL", confidence_at_entry=0.8,
         risk_decision_id="rd1", modifications=[],
     )
@@ -787,7 +788,7 @@ class TestDelayedSignalAndRetry:
         client = _broker_client()
         # Unfilled, so submit_order falls through to the market retry.
         pending = MagicMock()
-        pending.id = "order-id-1"
+        pending.id = "33333333-4444-4555-8666-777777777777"
         pending.status = "new"
         pending.filled_qty = "0"
         pending.filled_avg_price = "0"
@@ -985,7 +986,7 @@ class TestRiskReductionUnblocked:
     def test_34_cancel_order_by_id_available(self):
         client = _broker_client()
         ex = _executor(client)
-        ex.cancel_order_by_id("order-id-1")
+        ex.cancel_order_by_id("33333333-4444-4555-8666-777777777777")
         assert client._trading.cancel_order_by_id.called
 
     def test_35_cancel_all_orders_available(self):
@@ -1190,8 +1191,13 @@ class TestDryRunInteraction:
         # route through. Every one of the four keeps its OWN gate: the ring
         # must not thin out just because the sends converged, or a future
         # caller of the core would inherit only one check instead of two.
-        assert len(gated) == 16, sorted(gated)
+        # F17 Slice B adds a 17th, `_protected_cancel`. It keeps its OWN
+        # gate even though `_reconcile_for_retry` already carries one, for
+        # the reason the four below do: a future caller reaching the helper
+        # directly must inherit two checks, not one.
+        assert len(gated) == 17, sorted(gated)
         for name in ("_protected_initial_submit", "_protected_submit",
+                     "_protected_cancel",
                      "_submit_bounded_retry", "_submit_market_retry"):
             assert name in gated, (
                 "%s reaches or causes a broker mutation and must be gated"

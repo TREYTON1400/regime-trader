@@ -8,7 +8,8 @@ from datetime import datetime, date
 from unittest.mock import MagicMock, patch, call, AsyncMock
 import pytest
 
-from tests.conftest import protected_capabilities
+from tests.conftest import (mutation_capabilities,
+                            protected_capabilities)
 import requests
 
 from core.order_executor import (
@@ -241,16 +242,59 @@ def mock_client(mock_trading, mock_data_client):
     client.get_position.return_value = None
     client.cancel_all_orders.return_value = 0
     client.liquidate_all.return_value = []
+
+    # F17 SLICE B. The protected cancellation needs two real client
+    # surfaces. `cancel_order` relays through `_mutate_once` exactly as the
+    # real wrapper does, so the scripted `_trading.cancel_order_by_id`
+    # assertions in this file keep observing the same seam. The exact
+    # lookup answers from the SAME scripted order state, PEEKING at the
+    # next queued read rather than consuming one -- a MagicMock left to
+    # itself would return a mock `outcome`, the adapter would read that as
+    # INCONCLUSIVE, and the cancellation under test would silently never
+    # be attempted.
+    client.cancel_order.side_effect = (
+        lambda oid: client._mutate_once(
+            mock_trading.cancel_order_by_id, oid))
+
+    def _lookup(order_id):
+        from core.alpaca_client import (BrokerOrderLookupResult,
+                                        OrderLookupOutcome)
+        # CONSUMES ONE SCRIPTED READ, and the scripts in this file account
+        # for it. The protected path issues THREE broker reads where the
+        # raw one issued two -- pre-read, the under-lease exact lookup that
+        # decides whether a DELETE may go out, and the post-read -- and a
+        # fixture that hid the middle one would be testing a flow the
+        # production code does not have.
+        try:
+            order = mock_trading.get_order_by_id(order_id)
+        except Exception as exc:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=str(order_id),
+                exception_type=type(exc).__name__)
+        if order is None:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.ABSENT,
+                broker_order_id=str(order_id))
+        status = getattr(order, "status", None)
+        return BrokerOrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            broker_order_id=str(order_id),
+            order={"id": str(order_id),
+                   "status": getattr(status, "value", status)})
+
+    client.lookup_order_by_broker_order_id.side_effect = _lookup
     return client
 
 
 @pytest.fixture
 def executor(mock_client):
     rm = MagicMock()
-    boundary, lease_manager = protected_capabilities()
+    boundary, lease_manager, cancel_bnd = mutation_capabilities()
     return OrderExecutor(mock_client, rm, config=BASE_BROKER_CONFIG,
                          submission_boundary=boundary,
-                         mutation_lease_manager=lease_manager)
+                         mutation_lease_manager=lease_manager,
+                         cancel_boundary=cancel_bnd)
 
 
 # ---------------------------------------------------------------------------
@@ -473,7 +517,7 @@ class TestSubmitOrder:
         sig = _make_signal()
         dec = _approved(sig)
         submitted_order = MagicMock()
-        submitted_order.id = "alpaca-pending"
+        submitted_order.id = "33333333-4444-4555-8666-777777777777"
         submitted_order.qty = "25"; submitted_order.filled_qty = "0"; submitted_order.filled_avg_price = "0"
         s = MagicMock(); s.value = "pending_new"; submitted_order.status = s
         mock_client._trading.submit_order.return_value = submitted_order
@@ -490,8 +534,12 @@ class TestSubmitOrder:
         cs = MagicMock(); cs.value = "canceled"; cancelled.status = cs
         cancelled.qty = "25"; cancelled.filled_qty = "0"
         cancelled.filled_avg_price = "0"
+        # THREE READS SINCE F17 SLICE B: the pre-read that decides whether
+        # to enter the protected operation, the under-lease exact lookup
+        # that authorises the DELETE, and the post-read that confirms what
+        # became of the order. The first two must both see it live.
         mock_client._trading.get_order_by_id.side_effect = (
-            [pending, cancelled] + [cancelled] * 20)
+            [pending, pending, cancelled] + [cancelled] * 20)
         # Make timeout instant by patching sleep and poll
         executor._timeout = 0   # instant timeout
         # market retry also returns filled
@@ -512,7 +560,7 @@ class TestSubmitOrder:
 
         mock_client._trading.submit_order.side_effect = _scripted_submit
         executor.submit_order(sig, dec, intent=entry_intent())
-        mock_client._trading.cancel_order_by_id.assert_called_once_with("alpaca-pending")
+        mock_client._trading.cancel_order_by_id.assert_called_once_with("33333333-4444-4555-8666-777777777777")
 
     def test_no_retry_when_disabled(self, executor, mock_client):
         """retry_as_market=False → FillResult(success=False) returned after timeout."""
@@ -521,7 +569,7 @@ class TestSubmitOrder:
         sig = _make_signal()
         dec = _approved(sig)
         submitted = MagicMock()
-        submitted.id = "id-1"; submitted.qty = "25"; submitted.filled_qty = "0"; submitted.filled_avg_price = "0"
+        submitted.id = "33333333-4444-4555-8666-777777777777"; submitted.qty = "25"; submitted.filled_qty = "0"; submitted.filled_avg_price = "0"
         s = MagicMock(); s.value = "pending_new"; submitted.status = s
         mock_client._trading.submit_order.return_value = submitted
         # Open at timeout, then CONFIRMED cancelled by the re-read, so the

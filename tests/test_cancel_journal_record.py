@@ -561,10 +561,15 @@ class TestUnwired:
     #: PREPARED record, builds the outcome record, and names the state it
     #: classified. Serialization, durability and transition legality stay
     #: with the writer, which is why the other eight remain closed to it.
+    #: F17 SLICE B adds the first consumer OUTSIDE the boundary, and it
+    #: gets exactly ONE symbol. `order_executor.py` branches on the state a
+    #: cancellation resolved to; it builds no record, serializes nothing and
+    #: cannot name the two record types. That the other ten stay closed to
+    #: it is the whole value of the per-symbol form.
     SYMBOL_CONSUMERS = {
         "CancelPreparedRecord": {"cancel_boundary.py"},
         "CancelTransitionRecord": {"cancel_boundary.py"},
-        "CancelJournalState": {"cancel_boundary.py"},
+        "CancelJournalState": {"cancel_boundary.py", "order_executor.py"},
     }
 
     def _sanctioned_for(self, symbol):
@@ -633,7 +638,8 @@ class TestUnwired:
         assert sanctioned == {"mutation_journal_record.py",
                               "mutation_journal_replay.py",
                               "mutation_journal.py",
-                              "cancel_boundary.py"}, sorted(sanctioned)
+                              "cancel_boundary.py",
+                              "order_executor.py"}, sorted(sanctioned)
 
     def test_the_permit_module_names_no_cancel_record_symbol(self):
         """

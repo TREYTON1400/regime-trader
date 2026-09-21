@@ -62,7 +62,7 @@ from core.risk_manager import (
     TradeSignal,
 )
 from core.order_intent import IntentKind
-from tests.conftest import entry_intent, protected_capabilities, retry_intent
+from tests.conftest import entry_intent, mutation_capabilities, protected_capabilities, retry_intent
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +179,10 @@ class FakeTrading:
         k = len(self.submitted)
         if self.submit_raises_on == k:
             raise RuntimeError("broker rejected the order")
-        oid = f"o{k}-{uuid.uuid4().hex[:4]}"
+        # F17 Slice B: broker order ids must be canonical uuids --
+        # the protected cancellation refuses anything else, and a
+        # real Alpaca order id has always been one.
+        oid = str(uuid.uuid4())
         if k > 1:
             q = float(getattr(order_data, "qty", 0) or 0)
             self._retry = FakeOrder(
@@ -231,6 +234,47 @@ class FakeClient:
 
     def _rate_limit(self):
         pass
+    # ------------------------------------------------------------------
+    # F17 Slice B. The two client surfaces the protected cancellation uses.
+    # ------------------------------------------------------------------
+    def cancel_order(self, order_id):
+        """The PUBLIC wrapper, relaying exactly as the real client does."""
+        return self._mutate_once(self._trading.cancel_order_by_id, order_id)
+
+    def lookup_order_by_broker_order_id(self, order_id):
+        """
+        The exact by-id read, answered from the same scripted broker state
+        the rest of this fake serves. Built here rather than stubbed so the
+        adapter under test does real work: a real outcome enum, a real
+        shaped dict, and the canonical id the read was ISSUED for.
+        """
+        from core.alpaca_client import (BrokerOrderLookupResult,
+                                        OrderLookupOutcome)
+        canonical = str(order_id)
+        try:
+            # PEEK, NOT CONSUME. This is a different endpoint from the one
+            # `_read_order` uses, so it must not advance a script written
+            # for that one -- otherwise the protected path's extra read
+            # would silently shift every scripted state by one.
+            peek = getattr(self._trading, "peek_order", None)
+            order = (peek(order_id) if peek is not None
+                     else self._trading.get_order_by_id(order_id))
+        except Exception as exc:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                broker_order_id=canonical,
+                exception_type=type(exc).__name__)
+        if order is None:
+            return BrokerOrderLookupResult(
+                outcome=OrderLookupOutcome.ABSENT,
+                broker_order_id=canonical)
+        status = getattr(order, "status", None)
+        return BrokerOrderLookupResult(
+            outcome=OrderLookupOutcome.FOUND,
+            broker_order_id=canonical,
+            order={"id": canonical,
+                   "status": getattr(status, "value", status)})
+
 
     def get_position(self, symbol):
         self.position_calls += 1
@@ -297,7 +341,7 @@ def executor(trading=None, *, fetcher=_MISSING, risk_manager=_MISSING,
         rules = RulesResolver()
     cfg = {"broker": dict(EXEC_CONFIG["broker"],
                           retry_as_market=retry_as_market)}
-    boundary, lease_manager = protected_capabilities()
+    boundary, lease_manager, cancel_bnd = mutation_capabilities()
     ex = OrderExecutor(client, risk_manager, config=cfg, dry_run=dry_run,
                        now_fn=lambda: now,
                        alert_manager=alerts if alerts is not None
@@ -305,7 +349,8 @@ def executor(trading=None, *, fetcher=_MISSING, risk_manager=_MISSING,
                        quote_fetcher=fetcher,
                        quantity_rules_resolver=rules,
                        submission_boundary=boundary,
-                       mutation_lease_manager=lease_manager)
+                       mutation_lease_manager=lease_manager,
+                       cancel_boundary=cancel_bnd)
     ex._test_rules = rules
     return ex, trading, client, fetcher
 
@@ -369,7 +414,7 @@ def _record(order_type="limit"):
         qty=10.0, limit_price=100.1, stop_loss=90.0, take_profit=None,
         submitted_at=NOW, filled_at=None, filled_qty=0.0,
         filled_avg_price=0.0, status=OrderStatus.SUBMITTED,
-        alpaca_order_id="o1", regime_at_entry="low_vol",
+        alpaca_order_id="11111111-2222-4333-8444-555555555555", regime_at_entry="low_vol",
         confidence_at_entry=0.9, risk_decision_id="rd1")
 
 

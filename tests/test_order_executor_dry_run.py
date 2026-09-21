@@ -75,8 +75,14 @@ MUTATION_BOUNDARIES = (
     # R2-B3b: the bounded BUY retry submits a limit order.
     "_submit_bounded_retry",
     # R2-B3a: requests a cancellation during post-timeout reconciliation, so
-    # it is a mutation boundary and carries the gate.
+    # it is a mutation boundary and carries the gate. F17 Slice B moved the
+    # mutator NAME out of it and into `_protected_cancel`, exactly as F17-6
+    # moved `submit_order`'s; it stays declared because it still CAUSES the
+    # cancellation and still carries its own gate.
     "_reconcile_for_retry",
+    # F17 Slice B: the one protected cancellation path. This is where the
+    # public client DELETE is named, under the mutation lease.
+    "_protected_cancel",
     "modify_stop",
     "cancel_order",
     "cancel_order_by_id",
@@ -114,7 +120,7 @@ def _broker_client():
     # Reported as already filled so live-mode positive controls do not spend
     # order_timeout_seconds inside _poll_for_fill.
     order = MagicMock()
-    order.id = "order-id-1"
+    order.id = "33333333-4444-4555-8666-777777777777"
     order.status = "filled"
     order.filled_qty = "10"
     order.filled_avg_price = "100"
@@ -241,7 +247,7 @@ def _record(symbol="SPY", status=OrderStatus.SUBMITTED):
         filled_qty=0.0,
         filled_avg_price=0.0,
         status=status,
-        alpaca_order_id="order-id-1",
+        alpaca_order_id="33333333-4444-4555-8666-777777777777",
         regime_at_entry="NEUTRAL",
         confidence_at_entry=0.8,
         risk_decision_id="rd1",
@@ -286,6 +292,15 @@ def _invoke(executor, name):
                                       side=_AlpacaSide.BUY,
                                       time_in_force=_AlpacaTIF.DAY,
                                       limit_price=100.0))
+    if name == "_protected_cancel":
+        # F17 Slice B. Keyword-only, and called with a canonical broker
+        # uuid so the refusal that fails is the dry-run gate rather than a
+        # missing argument. Under dry-run nothing past that first statement
+        # runs: the capabilities are never consulted, the exact lookup is
+        # never issued and no DELETE is ever built -- which is the whole
+        # claim this sweep exists to make.
+        return fn(broker_order_id="a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                  symbol="SPY")
     if name == "_protected_submit":
         # F17-7. The shared core behind all three protected sends. Its
         # request is built by a factory INSIDE the lease, so under dry-run
@@ -302,7 +317,7 @@ def _invoke(executor, name):
         return fn(_signal(), _record(), 10.0, _AlpacaSide.BUY, "t1",
                   intent=retry_intent("t1", IntentKind.MARKET_RETRY))
     if name == "_reconcile_for_retry":
-        return fn("order-id-1", _record(), 10.0)
+        return fn("33333333-4444-4555-8666-777777777777", _record(), 10.0)
     if name == "_submit_bounded_retry":
         return fn(_signal(), _record(), 10.0, "t1",
                   intent=retry_intent("t1", IntentKind.BOUNDED_BUY_RETRY))
@@ -315,7 +330,7 @@ def _invoke(executor, name):
     if name == "cancel_order":
         return fn("t1")
     if name == "cancel_order_by_id":
-        return fn("order-id-1")
+        return fn("33333333-4444-4555-8666-777777777777")
     if name == "close_position":
         return fn("SPY", reason="test")
     if name == "close_all_positions":
@@ -630,7 +645,7 @@ class TestReadOnlyMethodsPreserved:
     def test_get_order_status_usable_in_dry_run(self):
         client = _broker_client()
         ex = _executor(dry_run=True, client=client)
-        ex.get_order_status("order-id-1")
+        ex.get_order_status("33333333-4444-4555-8666-777777777777")
         assert client._trading.get_order_by_id.called
         assert _mutation_calls(client) == []
 
@@ -886,7 +901,12 @@ class TestSurfaceIsComplete:
         "submit_order", "cancel_order_by_id", "cancel_orders", "close_position",
         "close_all_positions", "replace_order_by_id", "exercise_options_position",
     }
-    MUTATING_CLIENT = {"cancel_all_orders", "liquidate_all"}
+    # F17 Slice B ADDS `cancel_order`, AND ITS ABSENCE WAS A REAL HOLE.
+    # `AlpacaClient.cancel_order` has always been a broker DELETE, but no
+    # executor method called it, so the detector never needed to know the
+    # name -- and would have stayed silent the first time one did. The
+    # protected cancellation is that first caller.
+    MUTATING_CLIENT = {"cancel_all_orders", "liquidate_all", "cancel_order"}
 
     @classmethod
     def _boundaries_from_source(cls):
@@ -956,8 +976,13 @@ class TestSurfaceIsComplete:
         # names a mutator any more, which is the whole point of having one
         # send path. The names are pinned rather than inferred so that moving
         # a send somewhere else fails here instead of passing silently.
+        # FIVE SINCE F17 SLICE B. `_reconcile_for_retry` joins them for
+        # the same reason the other four are here: its broker mutation now
+        # happens inside `_protected_cancel`, so it no longer NAMES a
+        # mutator while still causing one and still carrying its own gate.
         delegating = sorted(set(MUTATION_BOUNDARIES) - derived)
         assert delegating == ["_protected_initial_submit",
+                              "_reconcile_for_retry",
                               "_submit_bounded_retry",
                               "_submit_market_retry",
                               "submit_order"], (
@@ -1013,15 +1038,28 @@ class TestSurfaceIsComplete:
         # DERIVED set shrinks by two while the DECLARED inventory above keeps
         # all of them -- the declared list names what causes a mutation, this
         # set names what performs it.
+        # STILL TWELVE. F17 Slice B swapped one name for another rather
+        # than adding one: `_reconcile_for_retry` stopped naming a mutator
+        # and `_protected_cancel` started. An exact equality is kept so the
+        # swap had to be acknowledged here.
         assert len(derived) == 12, f"detector found {len(derived)} boundaries"
         assert "_protected_submit" in derived, (
             "detector missed the shared protected send — the one place every "
             "submit, initial and retry, now reaches the broker"
         )
-        assert "_reconcile_for_retry" in derived, (
-            "detector missed the private reconciliation cancel — still an "
-            "UNPROTECTED direct broker mutation, and exactly the gap a "
-            "name-based rule would leave"
+        assert "_protected_cancel" in derived, (
+            "detector missed the protected cancellation — the one place "
+            "reconciliation now reaches the broker to abandon an order"
+        )
+        # AND `_reconcile_for_retry` MUST NO LONGER BE HERE. The old form
+        # of this assertion described it as "still an UNPROTECTED direct
+        # broker mutation"; F17 Slice B is precisely the change that made
+        # that sentence false, so the assertion is inverted rather than
+        # deleted -- a regression back to a raw cancel would reintroduce
+        # the name and fail here.
+        assert "_reconcile_for_retry" not in derived, (
+            "reconciliation must delegate its cancellation, not name a "
+            "broker mutator itself"
         )
         assert "execute_rebalance" in derived
 
