@@ -1665,31 +1665,76 @@ class CancelJournalState(Enum):
     #: Reconciliation was attempted and established nothing.
     UNRESOLVED = "unresolved"
 
+    #: RECONCILIATION OBTAINED POSITIVE EVIDENCE THAT THE TARGET CAN NO
+    #: LONGER CREATE UNKNOWN EXPOSURE. An exact read of the target order
+    #: returned a status this repository already trusts as final -- filled,
+    #: or one of the dead-terminal statuses -- so the obligation this
+    #: cancellation opened is discharged.
+    #:
+    #: IT SAYS NOTHING ABOUT THE DELETE, and that is the whole point of
+    #: having it. The attempt may have been AMBIGUOUS and stays AMBIGUOUS
+    #: in the `prev_state` of the transition that reaches here: this
+    #: process still does not know whether its own request was applied.
+    #: What it now knows is that the answer no longer matters for safety,
+    #: because the order cannot fill again either way. Reading this member
+    #: as "the cancellation succeeded" would be exactly the conflation the
+    #: two-reading design exists to prevent.
+    #:
+    #: NOT REACHED FROM `ACKNOWLEDGED` OR `REJECTED` IN THIS BUILD. Those
+    #: two settle the MUTATION, so replay does not hold them open, and
+    #: whether a crash between an acknowledged DELETE and its confirming
+    #: read leaves an obligation nothing is watching is a question with its
+    #: own crash-window analysis and its own slice. Adding the edge here
+    #: would answer it by accident.
+    TARGET_RESOLVED = "target_resolved"
 
-#: The legal cancel transition graph, deliberately INCOMPLETE.
+
+#: The legal cancel transition graph, STILL INCOMPLETE, and now carrying
+#: the resolution edges the reconciliation slice earns.
 #:
-#: READ THE ABSENCES CORRECTLY. Only `PREPARED` has outgoing edges. That is
-#: NOT a claim that `AMBIGUOUS` or `UNRESOLVED` are terminal -- they are the
-#: opposite, an outstanding obligation. It is that cancel RECONCILIATION
-#: does not exist yet, so this build knows of no evidence that could justify
-#: leaving them, and inventing edges for transitions nothing can currently
-#: produce would be guessing. The reconciliation slice adds them with the
-#: evidence rules that earn them.
+#: WHAT CHANGED AND WHAT DID NOT. The three states replay holds open --
+#: `PREPARED`, `AMBIGUOUS`, `UNRESOLVED` -- may now reach
+#: `TARGET_RESOLVED`, because there is finally an evidence rule that
+#: justifies leaving them: an exact read of the target returning a status
+#: this repository already trusts as final. THE SCHEMA SUPPORTS THAT
+#: RECONCILER; IT IS NOT ONE. Nothing in this build writes the new state,
+#: and a census test pins that.
+#:
+#: `ACKNOWLEDGED` AND `REJECTED` STILL HAVE NO OUTGOING EDGES, and their
+#: emptiness still means what the previous revision said: not that they are
+#: finished, but that this build knows of no evidence that could justify
+#: leaving them. They settle the MUTATION, so replay never held them open;
+#: whether a crash between an acknowledged DELETE and its confirming read
+#: leaves an unwatched obligation is a separate question with its own
+#: crash-window analysis, and inventing the edge here would answer it by
+#: accident.
 #:
 #: FOR THE SAME REASON THIS MODULE EXPORTS NO CANCEL "TERMINAL" SET. The
 #: submit side derives terminality from "has no outgoing edges", which would
 #: be actively wrong here and would read `AMBIGUOUS` as finished.
+#:
+#: `TARGET_RESOLVED` HAS NO OUTGOING EDGES EITHER, and for the opposite
+#: reason -- it is the one member for which emptiness IS finality. Positive
+#: evidence that an order can no longer fill is not something a later read
+#: can withdraw.
 CANCEL_LEGAL_TRANSITIONS: "Mapping[CancelJournalState, frozenset]" = {
     CancelJournalState.PREPARED: frozenset({
         CancelJournalState.ACKNOWLEDGED,
         CancelJournalState.REJECTED,
         CancelJournalState.AMBIGUOUS,
         CancelJournalState.UNRESOLVED,
+        CancelJournalState.TARGET_RESOLVED,
     }),
     CancelJournalState.ACKNOWLEDGED: frozenset(),
     CancelJournalState.REJECTED: frozenset(),
-    CancelJournalState.AMBIGUOUS: frozenset(),
-    CancelJournalState.UNRESOLVED: frozenset(),
+    CancelJournalState.AMBIGUOUS: frozenset({
+        CancelJournalState.UNRESOLVED,
+        CancelJournalState.TARGET_RESOLVED,
+    }),
+    CancelJournalState.UNRESOLVED: frozenset({
+        CancelJournalState.TARGET_RESOLVED,
+    }),
+    CancelJournalState.TARGET_RESOLVED: frozenset(),
 }
 
 
@@ -1962,8 +2007,8 @@ def _validate_cancel_transition(record: "CancelTransitionRecord") -> None:
             f"{record.prev_state.value} -> {record.state.value} is not a "
             f"legal cancellation transition. An edge absent from "
             f"CANCEL_LEGAL_TRANSITIONS fails loudly rather than being "
-            f"assumed: cancel reconciliation does not exist yet, so no "
-            f"evidence can currently justify leaving a non-PREPARED state."
+            f"assumed: the graph carries only the edges some evidence rule "
+            f"has earned, and nothing has earned this one."
         )
 
 

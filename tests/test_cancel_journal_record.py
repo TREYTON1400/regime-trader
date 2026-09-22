@@ -276,8 +276,19 @@ class TestCancelTransition:
 
     def test_ct11_an_illegal_transition_pair_is_refused(self):
         """
-        Only PREPARED has outgoing edges in this slice. An outcome leaving
-        AMBIGUOUS would require cancel reconciliation, which does not exist.
+        WAS "only PREPARED has outgoing edges". `AMBIGUOUS` now has two
+        reviewed outgoing edges -- `UNRESOLVED` and `TARGET_RESOLVED` -- so
+        the refusal below is no longer about a state having no successors
+        at all. It is about THIS PAIR: `ACKNOWLEDGED` is not among them,
+        and the record layer refuses every pair absent from
+        `CANCEL_LEGAL_TRANSITIONS` for the exact current state rather than
+        reasoning about which one looks plausible.
+
+        THOSE EDGES ARE SCHEMA, NOT BEHAVIOUR. They exist so that a future
+        reconciler can discharge an outstanding target obligation on
+        evidence. That reconciler is not implemented, nothing in this build
+        writes `TARGET_RESOLVED`, and neither `ACKNOWLEDGED` nor `REJECTED`
+        may resolve.
         """
         with pytest.raises(JournalRecordError, match="legal cancellation"):
             serialize_cancel_transition(transition(
@@ -360,26 +371,57 @@ class TestCancelStateModel:
         for member in CancelJournalState:
             assert not isinstance(member, JournalState)
 
-    def test_the_five_states_are_exactly_these(self):
+    def test_the_six_states_are_exactly_these(self):
+        """
+        WAS FIVE. The reconciliation schema slice adds exactly one member,
+        and pinning the set by value is what makes a sixth arrive as a
+        reviewed decision rather than as a diff nobody read.
+        """
         assert {s.value for s in CancelJournalState} == {
-            "prepared", "acknowledged", "rejected", "ambiguous", "unresolved"}
+            "prepared", "acknowledged", "rejected", "ambiguous",
+            "unresolved", "target_resolved"}
 
-    def test_only_prepared_has_outgoing_edges(self):
+    def test_the_transition_graph_is_exactly_this(self):
         """
-        DELIBERATELY INCOMPLETE, NOT TERMINAL. The empty sets record that
-        cancel reconciliation does not exist yet, never that AMBIGUOUS is
-        finished.
+        WAS "only PREPARED has outgoing edges". The three states replay
+        holds open may now reach `TARGET_RESOLVED`, because there is
+        finally an evidence rule that earns the edge.
+
+        EVERY STATE IS PINNED BY VALUE, including the two that stay empty.
+        A graph asserted only where it changed is a graph that can be
+        widened anywhere else without anyone noticing, and this table is
+        the whole of the durable legality contract.
+
+        THE TWO EMPTINESSES MEAN OPPOSITE THINGS, which is why they are
+        asserted with separate reasons below rather than in one loop.
         """
-        assert cancel_legal_transitions(CancelJournalState.PREPARED) == (
-            frozenset({CancelJournalState.ACKNOWLEDGED,
-                       CancelJournalState.REJECTED,
-                       CancelJournalState.AMBIGUOUS,
-                       CancelJournalState.UNRESOLVED}))
-        for state in (CancelJournalState.ACKNOWLEDGED,
-                      CancelJournalState.REJECTED,
-                      CancelJournalState.AMBIGUOUS,
-                      CancelJournalState.UNRESOLVED):
-            assert cancel_legal_transitions(state) == frozenset()
+        T = cancel_legal_transitions
+        assert T(CancelJournalState.PREPARED) == frozenset({
+            CancelJournalState.ACKNOWLEDGED,
+            CancelJournalState.REJECTED,
+            CancelJournalState.AMBIGUOUS,
+            CancelJournalState.UNRESOLVED,
+            CancelJournalState.TARGET_RESOLVED,
+        })
+        assert T(CancelJournalState.AMBIGUOUS) == frozenset({
+            CancelJournalState.UNRESOLVED,
+            CancelJournalState.TARGET_RESOLVED,
+        })
+        assert T(CancelJournalState.UNRESOLVED) == frozenset({
+            CancelJournalState.TARGET_RESOLVED,
+        })
+
+        # EMPTY BECAUSE NOTHING HAS EARNED AN EDGE YET. These two settle
+        # the MUTATION, so replay never holds them open; whether a crash
+        # between an acknowledged DELETE and its confirming read leaves an
+        # unwatched obligation is a separate question with its own slice.
+        for unearned in (CancelJournalState.ACKNOWLEDGED,
+                         CancelJournalState.REJECTED):
+            assert T(unearned) == frozenset(), unearned
+
+        # EMPTY BECAUSE IT IS ACTUALLY FINAL. Positive evidence that an
+        # order can no longer fill is not something a later read withdraws.
+        assert T(CancelJournalState.TARGET_RESOLVED) == frozenset()
 
     def test_no_cancel_terminal_set_is_exported(self):
         """

@@ -311,9 +311,17 @@ class TestCancelStateMachine:
         src = inspect.getsource(
             J.MutationJournalWriter._require_cancel_transition_locked)
         assert "CANCEL_LEGAL_TRANSITIONS[current.state]" in src
-        # And the current graph really does settle after one hop.
-        for settled in (CS.ACKNOWLEDGED, CS.REJECTED, CS.AMBIGUOUS,
-                        CS.UNRESOLVED):
+        # WAS "the graph settles after one hop", which the reconciliation
+        # schema slice made false: an AMBIGUOUS attempt may later be
+        # resolved by broker evidence, so the chain can be three long.
+        # What this test is actually for is unchanged and is the line
+        # above -- the writer must not restate the rule. The rest is
+        # re-pinned to the graph as it now stands.
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.AMBIGUOUS] == frozenset(
+            {CS.UNRESOLVED, CS.TARGET_RESOLVED})
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.UNRESOLVED] == frozenset(
+            {CS.TARGET_RESOLVED})
+        for settled in (CS.ACKNOWLEDGED, CS.REJECTED, CS.TARGET_RESOLVED):
             assert R.CANCEL_LEGAL_TRANSITIONS[settled] == frozenset()
 
 
@@ -935,9 +943,29 @@ class TestScope:
             for method in forbidden:
                 assert method not in attrs, (module, method)
 
-    def test_the_cancel_state_graph_was_not_widened(self):
+    def test_the_cancel_state_graph_widened_by_exactly_the_reviewed_edges(
+            self):
+        """
+        WAS "was not widened". It has been, deliberately and by exactly
+        four edges, so the claim is restated rather than deleted: a widening
+        beyond the reviewed set still fails here.
+
+        `JOURNAL_SCHEMA` STAYING 1 IS THE HALF THAT DID NOT CHANGE, and it
+        is the reason this slice needs no writer, replay or gate edit: no
+        record type, no serialized key and no key set moved.
+        """
         assert R.CANCEL_LEGAL_TRANSITIONS[CS.PREPARED] == frozenset(
-            {CS.ACKNOWLEDGED, CS.REJECTED, CS.AMBIGUOUS, CS.UNRESOLVED})
+            {CS.ACKNOWLEDGED, CS.REJECTED, CS.AMBIGUOUS, CS.UNRESOLVED,
+             CS.TARGET_RESOLVED})
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.AMBIGUOUS] == frozenset(
+            {CS.UNRESOLVED, CS.TARGET_RESOLVED})
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.UNRESOLVED] == frozenset(
+            {CS.TARGET_RESOLVED})
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.TARGET_RESOLVED] == frozenset()
+        # The two that did NOT widen, asserted so a later slice has to say
+        # so on purpose.
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.ACKNOWLEDGED] == frozenset()
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.REJECTED] == frozenset()
         assert J.JOURNAL_SCHEMA == 1
 
     def test_cancel_records_use_the_one_framing_path(self):
@@ -1017,3 +1045,198 @@ class TestRunbookCompatibilityGuidance:
         for overclaim in ("CancelBoundary", "automatically resolves",
                           "will reconcile"):
             assert overclaim not in section, overclaim
+
+
+# ---------------------------------------------------------------------------
+# The reconciliation resolution edges, exercised through the REAL writer,
+# the REAL replay and the REAL gate.
+# ---------------------------------------------------------------------------
+
+class TestTargetResolvedThroughTheRealStack:
+    """
+    THE SCHEMA SLICE'S WHOLE CLAIM, checked end to end: adding one state
+    and four edges lets a durably ambiguous cancellation be discharged by
+    later evidence, and it does so WITHOUT a writer, replay or gate edit.
+
+    Every test here drives the production writer and the production replay
+    over a real temporary journal. If any of the three needed a change to
+    accommodate the new state, these would fail rather than pass quietly.
+    """
+
+    @staticmethod
+    def _chain(writer, states, *, cancel_id=CID_A, target=TARGET_A):
+        """Append PREPARED then each state in turn, threading prev_state."""
+        writer.append_cancel_prepared(prepared(writer, cancel_id=cancel_id,
+                                               target=target))
+        prev = CS.PREPARED
+        for state in states:
+            writer.append_cancel_transition(transition(
+                writer, state, cancel_id=cancel_id, target=target, prev=prev))
+            prev = state
+        return prev
+
+    @staticmethod
+    def _replay_of(writer):
+        """Close and re-read through the production resume path."""
+        path, mode = writer.path, writer.mode
+        writer.close()
+        resumed = RP.resume_journal(mode=mode, account_id=ACCOUNT, path=path)
+        try:
+            return resumed.result
+        finally:
+            resumed.writer.close()
+
+    # -- the three edges the reconciler will use ------------------------
+
+    def test_prepared_may_resolve_directly(self, paper):
+        """
+        A crash before any outcome leaves PREPARED. Whether the DELETE was
+        sent is unknowable -- but if the target is later read as final,
+        the obligation is discharged regardless of that unknown.
+        """
+        self._chain(paper, [CS.TARGET_RESOLVED])
+        r = self._replay_of(paper)
+        assert r.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert CID_A not in r.cancel_reconciliation
+
+    def test_ambiguous_may_resolve_without_claiming_the_delete_landed(
+            self, paper):
+        """
+        THE CENTRAL CASE. The attempt stays AMBIGUOUS in `prev_state`
+        forever; only the obligation moves.
+        """
+        self._chain(paper, [CS.AMBIGUOUS, CS.TARGET_RESOLVED])
+        rows = [p for p in payloads(paper.path)
+                if p.get("record_type") == "cancel_transition"]
+        assert [p["state"] for p in rows] == ["ambiguous", "target_resolved"]
+        assert rows[-1]["prev_state"] == "ambiguous", (
+            "the history must still say the DELETE response was ambiguous")
+        r = self._replay_of(paper)
+        assert r.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert CID_A not in r.cancel_reconciliation
+
+    def test_unresolved_may_resolve_on_a_later_pass(self, paper):
+        """
+        Restart reconciliation: the first pass established nothing, a
+        later one obtained positive evidence.
+        """
+        self._chain(paper, [CS.AMBIGUOUS, CS.UNRESOLVED, CS.TARGET_RESOLVED])
+        r = self._replay_of(paper)
+        assert r.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert r.cancel_states[CID_A].transition_count == 3
+        assert CID_A not in r.cancel_reconciliation
+
+    # -- what must stay blocked -----------------------------------------
+
+    def test_unresolved_alone_still_owes_a_reconciliation(self, paper):
+        self._chain(paper, [CS.AMBIGUOUS, CS.UNRESOLVED])
+        r = self._replay_of(paper)
+        assert r.cancel_states[CID_A].state is CS.UNRESOLVED
+        assert CID_A in r.cancel_reconciliation, (
+            "reconciliation ran and established nothing; the obligation "
+            "is still outstanding")
+
+    def test_ambiguous_alone_still_owes_a_reconciliation(self, paper):
+        self._chain(paper, [CS.AMBIGUOUS])
+        assert CID_A in self._replay_of(paper).cancel_reconciliation
+
+    # -- the writer refuses the edges nothing has earned -----------------
+
+    @pytest.mark.parametrize("settled", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_a_settled_mutation_may_not_be_resolved_in_this_slice(
+            self, paper, settled):
+        """
+        DEFERRED ON PURPOSE, NOT OVERLOOKED. These two settle the MUTATION,
+        so replay never holds them open; whether a crash between an
+        acknowledged DELETE and its confirming read leaves an unwatched
+        obligation has its own crash-window analysis and its own slice.
+        """
+        self._chain(paper, [settled])
+        before = untouched(paper)
+        with pytest.raises(R.JournalRecordError):
+            paper.append_cancel_transition(transition(
+                paper, CS.TARGET_RESOLVED, prev=settled))
+        assert untouched(paper) == before
+
+    @pytest.mark.parametrize("after", [CS.UNRESOLVED, CS.AMBIGUOUS,
+                                       CS.TARGET_RESOLVED, CS.ACKNOWLEDGED],
+                             ids=["unresolved", "ambiguous", "again", "ack"])
+    def test_resolution_is_final(self, paper, after):
+        """
+        Positive evidence that an order can no longer fill is not something
+        a later read withdraws -- including a duplicate resolution.
+        """
+        self._chain(paper, [CS.AMBIGUOUS, CS.TARGET_RESOLVED])
+        before = untouched(paper)
+        with pytest.raises(R.JournalRecordError):
+            paper.append_cancel_transition(transition(
+                paper, after, prev=CS.TARGET_RESOLVED))
+        assert untouched(paper) == before
+
+    def test_a_resolution_naming_another_target_is_refused(self, paper):
+        """
+        The identity binding is unchanged by this slice, and proving it
+        still holds for the NEW state is the point: a resolution that
+        re-points at another order is the one corruption that could
+        discharge an obligation nothing actually read.
+        """
+        self._chain(paper, [CS.AMBIGUOUS])
+        before = untouched(paper)
+        with pytest.raises(J.MutationJournalError, match="different order"):
+            paper.append_cancel_transition(transition(
+                paper, CS.TARGET_RESOLVED, target=TARGET_B,
+                prev=CS.AMBIGUOUS))
+        assert untouched(paper) == before
+
+    # -- the gate ---------------------------------------------------------
+
+    def test_the_gate_clears_only_once_the_obligation_is_discharged(
+            self, tmp_path):
+        """
+        THE DEADLOCK THIS SLICE EXISTS TO MAKE ESCAPABLE, driven through
+        the real gate with no gate edit: an ambiguous cancellation refuses
+        startup forever today, and a resolution transition is what lets a
+        future reconciler clear it.
+        """
+        from core.mutation_journal_session import open_journal_session
+        from core.mutation_replay_gate import (ReplayEligibility,
+                                               classify_replay_eligibility)
+
+        def verdict_after(states):
+            d = _journal_dir(tmp_path, "g%d" % len(states))
+            path = os.path.join(d, "journal.jsonl")
+            s = open_journal_session(mode=J.JournalMode.PAPER,
+                                     account_id=ACCOUNT, base=d, path=path,
+                                     allow_create=True)
+            self._chain(s.writer, states)
+            s.close()
+            s2 = open_journal_session(mode=J.JournalMode.PAPER,
+                                      account_id=ACCOUNT, base=d, path=path,
+                                      allow_create=False)
+            try:
+                return classify_replay_eligibility(s2)
+            finally:
+                s2.close()
+
+        blocked = verdict_after([CS.AMBIGUOUS])
+        assert blocked.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert blocked.blocking_cancel_ids == (CID_A,)
+
+        cleared = verdict_after([CS.AMBIGUOUS, CS.TARGET_RESOLVED])
+        assert cleared.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+        assert cleared.blocking_cancel_ids == ()
+
+    def test_a_resolved_cancel_does_not_mask_an_unresolved_submission(
+            self, paper):
+        """
+        The new state clears ONE obligation, never the journal. A resolved
+        cancellation sitting beside an unresolved submission must leave
+        startup exactly as unsafe as it was.
+        """
+        submit_prepared(paper)
+        self._chain(paper, [CS.AMBIGUOUS, CS.TARGET_RESOLVED])
+        r = self._replay_of(paper)
+        assert r.cancel_reconciliation == ()
+        assert r.reconciliation, "the submission still owes one"
+        assert r.mutation_reconciliation_required
