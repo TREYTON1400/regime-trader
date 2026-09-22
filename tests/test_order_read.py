@@ -640,11 +640,20 @@ class TestUnwired:
 
     def test_exactly_one_production_module_calls_the_new_primitive(self):
         """
-        WAS "zero callers", NOW "exactly one, named". F17 Slice B gives the
-        primitive its first consumer: the adapter that turns a broker read
-        into the neutral verdict the cancellation boundary acts on. The
-        value is pinned rather than allowlisted, so a SECOND consumer fails
-        here instead of being absorbed.
+        WAS "zero callers", then "exactly one, named". NOW EXACTLY TWO,
+        and they are the primitive's two reasons to exist. The adapter in
+        `order_executor.py` turns a read into the verdict the cancellation
+        boundary acts on BEFORE a DELETE. `cancel_reconciler.py` uses the
+        same read AFTER the fact, at startup, to decide whether a
+        cancellation obligation the journal still owes can be discharged
+        -- which is the consumer this primitive's own docstring said it
+        was landed for.
+
+        STILL PINNED BY VALUE, NEVER ALLOWLISTED, so a THIRD consumer
+        fails here instead of being absorbed. Both named modules are
+        read-only users: neither reaches a mutation API through it, which
+        `test_the_exact_lookup_is_used_only_by_the_cancel_adapter` and the
+        reconciler's own firewall tests pin separately.
         """
         root = pathlib.Path("core")
         callers = []
@@ -653,7 +662,8 @@ class TestUnwired:
                 continue
             if "lookup_order_by_broker_order_id" in f.read_text():
                 callers.append(f.name)
-        assert callers == ["order_executor.py"], callers
+        assert callers == ["cancel_reconciler.py", "order_executor.py"], (
+            callers)
 
     def test_the_exact_lookup_is_used_only_by_the_cancel_adapter(self):
         """

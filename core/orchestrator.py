@@ -33,6 +33,7 @@ from core.data_freshness import (
     latest_bar_timestamp,
     regime_asof_from_state,
 )
+from core.cancel_reconciler import reconcile_cancellation_debt
 from core.mutation_bootstrap import bootstrap_mutation_runtime
 from core.mutation_replay_gate import ReplayEligibility
 from core.order_intent import IntentKind, new_intent
@@ -364,8 +365,6 @@ class Orchestrator:
         # that raises has still asked the question, and asking twice is how
         # a refused journal gets reclassified by a retry loop.
         self._mutation_bootstrap_attempted = True
-        runtime = bootstrap_mutation_runtime(client=self.client)
-        self._mutation_runtime = runtime
 
         # 5. THE VERDICT IS STARTUP POLICY, AND IT LIVES HERE. The helper
         # deliberately returns a runtime for either eligibility; deciding
@@ -375,10 +374,53 @@ class Orchestrator:
         # `is not SAFE_TO_MUTATE` rather than `is RECONCILIATION_REQUIRED`:
         # a future third state must fail closed, not fall through the gap
         # between two named ones.
-        verdict = runtime.replay_verdict
-        if verdict.eligibility is not ReplayEligibility.SAFE_TO_MUTATE:
+        #
+        # THE LOOP RUNS AT MOST TWICE, AND `reconciled` IS WHAT BOUNDS IT.
+        # A journal owing CANCELLATION debt gets exactly one read-only
+        # recovery pass, after which the session is released and the
+        # journal is replayed FROM DISK. The second verdict is computed
+        # from bytes, not from an edited in-memory result, and it is the
+        # ONLY thing that may let startup continue -- the reconciler's
+        # return value is never consulted here, deliberately, because a
+        # boolean from the component that just wrote the journal must not
+        # be able to authorise mutation over the gate that reads it.
+        #
+        # ONE CALL SITE, EXECUTED TWICE, rather than two call sites. The
+        # single site is what keeps "there is exactly one way this process
+        # obtains a mutation runtime" true and checkable.
+        reconciled = False
+        while True:
+            runtime = bootstrap_mutation_runtime(client=self.client)
+            self._mutation_runtime = runtime
+            verdict = runtime.replay_verdict
+
+            if verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE:
+                break
+
+            # Only CANCELLATION debt is recoverable here. Unresolved
+            # SUBMISSION debt is a different obligation with no read that
+            # can discharge it, so a journal owing one is refused exactly
+            # as before -- and a journal owing BOTH is still refused after
+            # the cancel pass, because the gate reads both families.
+            if reconciled or not verdict.blocking_cancel_ids:
+                self._release_mutation_runtime()
+                raise RuntimeError(self._reconciliation_refusal(verdict))
+
+            # RELEASED BEFORE THE RE-BOOTSTRAP, NOT AFTER. Closing the
+            # session drops the exclusive `flock` and forces the next
+            # replay to re-read the file; holding two sessions over one
+            # journal would deadlock the second open.
+            try:
+                reconcile_cancellation_debt(
+                    replay=runtime.session.replay,
+                    writer=runtime.session.writer,
+                    client=self.client,
+                )
+            except BaseException:
+                self._release_mutation_runtime()
+                raise
             self._release_mutation_runtime()
-            raise RuntimeError(self._reconciliation_refusal(verdict))
+            reconciled = True
 
         # 6. EVERYTHING BELOW OWNS A LIVE JOURNAL LOCK. From here until
         # `_startup` returns, a failure must release it inside this process

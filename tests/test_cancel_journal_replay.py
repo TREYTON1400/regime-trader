@@ -392,6 +392,35 @@ class TestCombinedReconciliation:
         assert R.CancelJournalState.ACKNOWLEDGED not in CANCEL_RECONCILIATION_STATES
         assert R.CancelJournalState.REJECTED not in CANCEL_RECONCILIATION_STATES
 
+        # THE VALUE CHECK ALONE CANNOT SEE THE DEFECT ANY MORE, which is
+        # why the SHAPE is pinned too. Since the reconciliation schema
+        # slice, the states with outgoing edges happen to be exactly these
+        # three -- so rewriting this constant as a comprehension over
+        # `CANCEL_LEGAL_TRANSITIONS` would produce an identical set and
+        # every value assertion in this repository would stay green. It
+        # would also silently re-classify settled mutations the moment a
+        # later slice earns an edge out of `ACKNOWLEDGED`. The definition
+        # must therefore remain a literal enumeration.
+        import ast as _ast
+        import pathlib as _pathlib
+        tree = _ast.parse(
+            _pathlib.Path("core/mutation_journal_replay.py").read_text())
+        node = next(
+            n for n in tree.body
+            if isinstance(n, _ast.AnnAssign)
+            and getattr(n.target, "id", None) == "CANCEL_RECONCILIATION_STATES")
+        assert isinstance(node.value, _ast.Call)
+        assert getattr(node.value.func, "id", None) == "frozenset"
+        assert len(node.value.args) == 1
+        arg = node.value.args[0]
+        assert isinstance(arg, _ast.Set), (
+            "a literal set of members, never a comprehension over the "
+            "transition graph")
+        assert len(arg.elts) == 3
+        assert all(isinstance(e, _ast.Attribute) for e in arg.elts)
+        assert sorted(e.attr for e in arg.elts) == [
+            "AMBIGUOUS", "PREPARED", "UNRESOLVED"]
+
 
 # ---------------------------------------------------------------------------
 # Target-terminality firewall
@@ -427,8 +456,22 @@ class TestTargetTerminalityFirewall:
 
     def test_replay_never_derives_resolution_from_empty_edges(self):
         """
-        The cancel graph is intentionally incomplete, so `not
-        cancel_legal_transitions(state)` would read AMBIGUOUS as finished.
+        WAS "the cancel graph is intentionally incomplete, so `not
+        cancel_legal_transitions(state)` would read AMBIGUOUS as finished."
+        The reconciliation schema slice made that reasoning false --
+        `AMBIGUOUS` has successors now -- and in doing so made the rule it
+        defends MORE important, not less.
+
+        THE HAZARD IS NOW DORMANT, WHICH IS WORSE THAN OBVIOUS. Under the
+        current graph the states with outgoing edges happen to be exactly
+        the states that owe a reconciliation, so a derivation would give
+        the right answer today and a reader could "prove" the explicit
+        constant redundant. It is not: the moment a later slice earns an
+        edge out of `ACKNOWLEDGED`, a derived set would start classifying
+        settled mutations as outstanding, and one out of a state that
+        should still block would fail OPEN. The assertion below is
+        unchanged -- replay must never name the helper -- and it is the
+        only thing standing between that coincidence and a refactor.
         """
         src = RP.__file__
         text = open(src).read()
@@ -517,7 +560,7 @@ class TestIsolation:
                         "CancelPreparedRecord", "CancelTransitionRecord"):
                 if sym in text:
                     users.append((f.name, sym))
-        # THREE sanctioned consumers, each narrow and for a different
+        # FOUR sanctioned consumers, each narrow and for a different
         # reason. The GATE reads only the blocker tuple, to decide
         # eligibility, and touches no cancel type. The WRITER holds the
         # record types it appends and the replay state it is hydrated from.
@@ -525,11 +568,26 @@ class TestIsolation:
         # else -- crucially it names no REPLAY symbol at all, which is what
         # keeps this test's headline invariant true: reconstructing history
         # is not something a mutation boundary does.
+        #
+        # THE STARTUP RECONCILER IS THE FOURTH, and it is the first module
+        # that legitimately READS reconstructed cancel history -- that is
+        # its entire job. It names the two replay-shaped facts it is handed
+        # (`cancel_reconciliation`, `cancel_states`) and the transition
+        # type it appends, and it does NOT name `CancelReplayState`,
+        # `CANCEL_RECONCILIATION_STATES` or `CancelPreparedRecord`. The
+        # first two matter most: it consumes the blocking tuple replay
+        # already computed rather than re-deriving the blocking set, so
+        # the explicit constant stays the one authority and this module
+        # stays out of the replay module's importer census.
+        #
         # Runtime, executor, orchestrator and everything else must still be
         # free of all of these.
         assert users == [
             ("cancel_boundary.py", "CancelPreparedRecord"),
             ("cancel_boundary.py", "CancelTransitionRecord"),
+            ("cancel_reconciler.py", "cancel_states"),
+            ("cancel_reconciler.py", "cancel_reconciliation"),
+            ("cancel_reconciler.py", "CancelTransitionRecord"),
             ("mutation_journal.py", "cancel_states"),
             ("mutation_journal.py", "CancelPreparedRecord"),
             ("mutation_journal.py", "CancelTransitionRecord"),

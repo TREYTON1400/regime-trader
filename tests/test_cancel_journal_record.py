@@ -608,10 +608,22 @@ class TestUnwired:
     #: cancellation resolved to; it builds no record, serializes nothing and
     #: cannot name the two record types. That the other ten stay closed to
     #: it is the whole value of the per-symbol form.
+    #:
+    #: THE STARTUP RECONCILER IS THE THIRD NON-STORAGE CONSUMER, and it is
+    #: admitted to exactly TWO symbols rather than to the boundary's three.
+    #: It appends cancellation OUTCOMES, so it builds a
+    #: `CancelTransitionRecord` and names the state it moves to -- but it
+    #: never opens a cancellation, so `CancelPreparedRecord` stays closed
+    #: to it. That asymmetry is the guard doing its job: a module that can
+    #: only ever describe an EXISTING obligation must not be able to
+    #: manufacture a new one, and under a global allowlist admitting it
+    #: would have handed it that power silently.
     SYMBOL_CONSUMERS = {
         "CancelPreparedRecord": {"cancel_boundary.py"},
-        "CancelTransitionRecord": {"cancel_boundary.py"},
-        "CancelJournalState": {"cancel_boundary.py", "order_executor.py"},
+        "CancelTransitionRecord": {"cancel_boundary.py",
+                                   "cancel_reconciler.py"},
+        "CancelJournalState": {"cancel_boundary.py", "order_executor.py",
+                               "cancel_reconciler.py"},
     }
 
     def _sanctioned_for(self, symbol):
@@ -673,6 +685,13 @@ class TestUnwired:
         """
         A census of who is sanctioned at all, pinned by value so a new name
         cannot be added without this assertion changing.
+
+        IT JUST CHANGED, WHICH IS THE MECHANISM WORKING. The startup
+        cancellation reconciler is the fifth sanctioned module and the
+        third outside the storage layer. The list is still exhaustive and
+        still by value: the runtime, the orchestrator, the submission
+        boundary and the cancel permit remain unable to name any guarded
+        symbol at all.
         """
         sanctioned = set(self.STORAGE_CONSUMERS)
         for allowed in self.SYMBOL_CONSUMERS.values():
@@ -681,7 +700,13 @@ class TestUnwired:
                               "mutation_journal_replay.py",
                               "mutation_journal.py",
                               "cancel_boundary.py",
-                              "order_executor.py"}, sorted(sanctioned)
+                              "order_executor.py",
+                              "cancel_reconciler.py"}, sorted(sanctioned)
+        # PER-SYMBOL REACH STAYS PINNED TOO, so admitting a module for one
+        # symbol can never quietly admit it for another. The reconciler
+        # describes obligations and must never open one.
+        assert self.SYMBOL_CONSUMERS["CancelPreparedRecord"] == {
+            "cancel_boundary.py"}, "only the boundary may OPEN a cancellation"
 
     def test_the_permit_module_names_no_cancel_record_symbol(self):
         """

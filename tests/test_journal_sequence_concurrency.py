@@ -741,19 +741,28 @@ class TestProductionCallerCensus:
     #: instead would let either boundary call anything the other can, and
     #: the separation is the point: a submission boundary that could write
     #: a cancellation record has stopped meaning what its name says.
+    #:
+    #: THE CANCEL TRANSITION FORM HAS TWO CALLERS AND THE PREPARED FORM
+    #: HAS ONE. Opening a cancellation and describing one are different
+    #: powers: the startup reconciler appends outcomes for obligations it
+    #: only READ about, so it needs the transition form and must never
+    #: reach the PREPARED form. Per-method keying is what makes that
+    #: expressible at all.
     ATOMIC_CALLERS = {
         "append_prepared_at_next_seq": {"submission_boundary.py"},
         "append_transition_at_next_seq": {"submission_boundary.py"},
         "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
-        "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+        "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
+                                                 "cancel_reconciler.py"},
     }
 
     def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
         """
         WAS "the boundary is the only atomic caller", singular, when
-        `SubmissionBoundary` was the only one. There are two now, each
-        owning a different pair of methods, and the census says so
-        per-method rather than pooling them into one allowlist.
+        `SubmissionBoundary` was the only one, then two boundaries each
+        owning a pair. The census is still per-method rather than a pooled
+        allowlist, which is what lets the ONE method that legitimately
+        gained a second caller gain it without loosening the other three.
         """
         callers = {}
         for f in _core_modules():
@@ -767,22 +776,39 @@ class TestProductionCallerCensus:
         assert callers == self.ATOMIC_CALLERS, callers
 
     def test_the_atomic_caller_map_is_pinned_by_value(self):
-        """Widening a boundary's reach must be a visible edit to this map."""
+        """
+        Widening a boundary's reach must be a visible edit to this map.
+
+        ONE METHOD NOW HAS TWO CALLERS, and the blanket `len == 1` is
+        replaced by per-method counts rather than dropped. Appending a
+        cancellation OUTCOME is legitimately done from two places -- the
+        boundary, for an attempt it just made, and the startup reconciler,
+        for one it only read about. The other three APIs keep their single
+        caller, asserted individually, so a third caller anywhere still
+        fails here.
+        """
         assert self.ATOMIC_CALLERS == {
             "append_prepared_at_next_seq": {"submission_boundary.py"},
             "append_transition_at_next_seq": {"submission_boundary.py"},
             "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
-            "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+            "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
+                                                     "cancel_reconciler.py"},
         }
-        for method, allowed in self.ATOMIC_CALLERS.items():
-            assert len(allowed) == 1, (method, allowed)
+        for method in ("append_prepared_at_next_seq",
+                       "append_transition_at_next_seq",
+                       "append_cancel_prepared_at_next_seq"):
+            assert len(self.ATOMIC_CALLERS[method]) == 1, method
+        assert len(
+            self.ATOMIC_CALLERS["append_cancel_transition_at_next_seq"]) == 2
 
     def test_the_cancel_atomic_api_has_exactly_one_caller(self):
         """
-        WAS "still has no production caller", true while the cancel writer
-        was landed alone. Its one intended caller now exists, and the guard
-        becomes an exact-value statement about which module that is rather
-        than a claim the API is unused.
+        WAS "still has no production caller", then "exactly one". Both
+        were true when written. The TRANSITION form now has exactly two,
+        and the PREPARED form still has exactly one -- which is the
+        distinction worth pinning: a cancellation may be DESCRIBED by the
+        boundary that attempted it or by the startup reconciler that later
+        read its target, but it may only be OPENED by the boundary.
 
         AST, NOT RAW TEXT, and that is a real change: the previous form
         matched the symbol anywhere in the file, so a docstring naming the
@@ -800,7 +826,8 @@ class TestProductionCallerCensus:
                     callers.setdefault(symbol, set()).add(f.name)
         assert callers == {
             "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
-            "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+            "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
+                                                     "cancel_reconciler.py"},
         }, callers
 
     def test_seq_unassigned_is_used_only_where_expected(self):
@@ -816,6 +843,14 @@ class TestProductionCallerCensus:
         pins how many times each may name the placeholder. Without that, a
         sanctioned module could start constructing arbitrary drafts and the
         set would still look correct.
+
+        THE STARTUP RECONCILER IS THE THIRD NAMED USER, AND IT BUILDS ONE
+        DRAFT, not two. It appends only outcomes, so a second occurrence
+        there would mean it had learned to open a cancellation -- which is
+        exactly what the count is for. Using the placeholder at all is the
+        point: it is how the module stays out of sequence allocation, and
+        `test_no_production_module_reads_the_journal_sequence` separately
+        proves it never reads `next_seq` instead.
         """
         users = []
         for f in _core_modules():
@@ -826,11 +861,15 @@ class TestProductionCallerCensus:
                         and isinstance(node.ctx, ast.Load)):
                     users.append(f.name)
         assert sorted(set(users)) == ["cancel_boundary.py",
+                                      "cancel_reconciler.py",
                                       "submission_boundary.py"], users
         assert users.count("submission_boundary.py") == 2, (
             "exactly two drafts: the PREPARED record and the transition")
         assert users.count("cancel_boundary.py") == 2, (
             "exactly two drafts: the cancel PREPARED and its outcome")
+        assert users.count("cancel_reconciler.py") == 1, (
+            "exactly one draft: the outcome. The reconciler never OPENS a "
+            "cancellation, so a second here would be a real widening")
 
     def test_the_defining_module_only_defines_it(self):
         tree = ast.parse(pathlib.Path(

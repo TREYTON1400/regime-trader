@@ -1572,12 +1572,20 @@ class TestNotWired:
         # per-symbol guard in `tests/test_cancel_journal_record.py` limits
         # it to three of the eleven cancel-specific symbols and keeps the
         # serializers, wire key sets and transition table closed to it.
+        # THE STARTUP CANCELLATION RECONCILER IS THE SIXTH, AND IT IS THE
+        # FIRST NON-BOUNDARY WRITER. It builds cancel OUTCOME records for
+        # obligations replay handed it, so it must name the model -- but
+        # the per-symbol guard in tests/test_cancel_journal_record.py
+        # holds it to TWO of the eleven cancel symbols, and it is the one
+        # consumer here that cannot name `CancelPreparedRecord` at all.
+        # Describing an existing cancellation and opening a new one stay
+        # different powers.
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
-                          "cancel_boundary"}, (
-            "only the journal layer, the two mutation boundaries and the "
-            "protected-submit owner may consume the record model; got %s"
-            % sorted(direct))
+                          "cancel_boundary", "cancel_reconciler"}, (
+            "only the journal layer, the two mutation boundaries, the "
+            "protected-submit owner and the startup reconciler may consume "
+            "the record model; got %s" % sorted(direct))
 
         # F17-5: `order_executor` reaches the layer through the injected
         # session TYPE alone. `test_108` pins that it is the only reference

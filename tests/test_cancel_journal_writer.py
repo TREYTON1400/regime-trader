@@ -864,21 +864,30 @@ class TestScope:
         "append_prepared_at_next_seq": {"submission_boundary.py"},
         "append_transition_at_next_seq": {"submission_boundary.py"},
         "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
-        "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+        # TWO CALLERS, AND THEY ARE NOT INTERCHANGEABLE. The boundary
+        # appends the outcome of a cancellation it just attempted; the
+        # startup reconciler appends the outcome of one it only READ
+        # about. Both describe an existing obligation, which is why both
+        # may append a TRANSITION -- and neither gains the PREPARED form
+        # above, so only the boundary can still open one.
+        "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
+                                                 "cancel_reconciler.py"},
     }
 
     def test_only_the_cancel_boundary_calls_the_cancel_append_api(self):
         """
-        WAS "no production module calls the cancel append API", which was
-        true while the capability was landed alone and is false by design
-        now: the cancellation boundary exists precisely to call it.
+        WAS "no production module calls the cancel append API", then "the
+        cancellation boundary only". Both were true when written and both
+        are false by design now: the startup reconciler appends cancel
+        TRANSITIONS too.
 
-        THE GUARD DID NOT WEAKEN, IT GAINED A SUBJECT. Before, any caller
-        failed. Now exactly one named module may call each method, and the
+        THE GUARD DID NOT WEAKEN, IT GAINED A SECOND NAMED SUBJECT. Each
+        method still names its exact permitted callers by value, the
         submission boundary is still refused the cancel API just as the
-        cancellation boundary is refused the submit API. The executor, the
-        runtime, the orchestrator and everything else remain refused
-        outright.
+        cancellation boundary is refused the submit API, and the PREPARED
+        form still admits the boundary alone -- the reconciler may
+        describe an obligation, never open one. The executor, the runtime,
+        the orchestrator and everything else remain refused outright.
 
         AST, NOT RAW TEXT. `append_cancel_prepared` is a prefix of
         `append_cancel_prepared_at_next_seq`, and both appear in prose; an
@@ -908,15 +917,32 @@ class TestScope:
         """
         Widening a boundary's reach has to be a visible edit to this map,
         not a side effect of some other change.
+
+        THE "EXACTLY ONE CALLER PER METHOD" CLAUSE IS GONE, AND ONLY FOR
+        THE ONE METHOD THAT EARNED IT. Three of the four atomic APIs still
+        have a single caller and are asserted so individually. Only
+        `append_cancel_transition_at_next_seq` has two, because appending
+        a cancellation OUTCOME is legitimately done from two places: the
+        boundary, for an attempt it just made, and the startup reconciler,
+        for one it only read about. Replacing the blanket `len == 1` with
+        four per-method assertions is what keeps this a value pin rather
+        than a weakened rule -- a third caller on any method still fails.
         """
         assert self.ATOMIC_CALLERS == {
             "append_prepared_at_next_seq": {"submission_boundary.py"},
             "append_transition_at_next_seq": {"submission_boundary.py"},
             "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
-            "append_cancel_transition_at_next_seq": {"cancel_boundary.py"},
+            "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
+                                                     "cancel_reconciler.py"},
         }
+        singles = ("append_prepared_at_next_seq",
+                   "append_transition_at_next_seq",
+                   "append_cancel_prepared_at_next_seq")
+        for method in singles:
+            assert len(self.ATOMIC_CALLERS[method]) == 1, method
+        assert len(
+            self.ATOMIC_CALLERS["append_cancel_transition_at_next_seq"]) == 2
         for method, allowed in self.ATOMIC_CALLERS.items():
-            assert len(allowed) == 1, (method, allowed)
             assert all(m.endswith(".py") for m in allowed), method
 
     def test_neither_boundary_reaches_the_other_atomic_api(self):
@@ -1173,6 +1199,54 @@ class TestTargetResolvedThroughTheRealStack:
             paper.append_cancel_transition(transition(
                 paper, after, prev=CS.TARGET_RESOLVED))
         assert untouched(paper) == before
+
+    @pytest.mark.parametrize(
+        "chain,forged",
+        [([CS.AMBIGUOUS], CS.PREPARED),
+         ([CS.AMBIGUOUS, CS.UNRESOLVED], CS.AMBIGUOUS)],
+        ids=["ambiguous_claiming_prepared", "unresolved_claiming_ambiguous"])
+    def test_a_resolution_forging_its_previous_state_is_refused(
+            self, paper, chain, forged):
+        """
+        R-S1. THE CHECK THIS PINS ONLY BECAME LOAD-BEARING WHEN THE GRAPH
+        WIDENED, which is why it had no direct test until now.
+
+        While `PREPARED` was the only state with successors, the writer's
+        `record.prev_state is current.state` check was fully REDUNDANT: a
+        forged previous state could only name `PREPARED`, and if the real
+        current state was anything else its empty successor set refused the
+        edge anyway. Widening `AMBIGUOUS` and `UNRESOLVED` into sets that
+        OVERLAP `PREPARED`'s destroyed that redundancy and created eight
+        (current, forged prev, next) triples that pass both the record
+        layer and the writer's graph check while lying about history. Both
+        cases below are such triples, and they are not one family: one
+        forges `PREPARED` from `AMBIGUOUS`, the other forges `AMBIGUOUS`
+        from `UNRESOLVED`, and only the writer's current-state check
+        separates either from a legal append.
+
+        THE DAMAGE IS THE HISTORY, NOT THE STATE. Both forgeries end at
+        `TARGET_RESOLVED`, which is where an honest pass would have gone
+        too. What they destroy is the record that the attempt was ever
+        ambiguous -- the exact fact `prev_state` exists to preserve.
+
+        REFUSED BEFORE THE WRITE, NOT CAUGHT AFTER IT. Replay independently
+        rejects a forged chain, but only once the bytes are already durable
+        and the journal is unreadable. Asserting the bytes, the sequence
+        and the folded state are ALL untouched is what distinguishes
+        "refused" from "refused eventually", and it is why this test cannot
+        be satisfied by replay's later check.
+
+        BOTH CASES MUST FAIL if `record.prev_state is not current.state`
+        is removed from the writer.
+        """
+        self._chain(paper, chain)
+        before = (untouched(paper), paper.next_seq,
+                  paper._cancel_states[CID_A].state)
+        with pytest.raises(J.MutationJournalError, match="currently"):
+            paper.append_cancel_transition_at_next_seq(transition(
+                paper, CS.TARGET_RESOLVED, prev=forged))
+        assert (untouched(paper), paper.next_seq,
+                paper._cancel_states[CID_A].state) == before
 
     def test_a_resolution_naming_another_target_is_refused(self, paper):
         """

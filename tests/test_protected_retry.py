@@ -2465,13 +2465,26 @@ class TestCancelArchitectureIsPinned:
 
     def test_s21_s22_the_exact_lookup_has_one_caller_and_it_is_the_adapter(
             self):
+        """
+        WAS "one caller". The startup cancellation reconciler is the
+        second, and it reads the same primitive for the opposite moment:
+        this suite's adapter reads BEFORE a DELETE to decide whether to
+        send one, the reconciler reads AFTER a crash to decide whether an
+        obligation is already discharged.
+
+        WHAT THIS SUITE ACTUALLY OWNS IS THE SECOND ASSERTION, and it is
+        unchanged: inside `OrderExecutor`, the exact lookup still has
+        exactly ONE caller and it is still `_cancel_target_lookup`. A
+        second reader appearing in this class -- reconciliation reaching
+        for the lookup itself, say -- would still fail here.
+        """
         users = []
         for f in sorted(pathlib.Path("core").glob("*.py")):
             if f.name == "alpaca_client.py":
                 continue
             if "lookup_order_by_broker_order_id" in f.read_text():
                 users.append(f.name)
-        assert users == ["order_executor.py"]
+        assert users == ["cancel_reconciler.py", "order_executor.py"], users
         assert _callers_of("lookup_order_by_broker_order_id") == [
             "_cancel_target_lookup"]
 
