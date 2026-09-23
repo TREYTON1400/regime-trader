@@ -1680,34 +1680,32 @@ class CancelJournalState(Enum):
     #: as "the cancellation succeeded" would be exactly the conflation the
     #: two-reading design exists to prevent.
     #:
-    #: NOT REACHED FROM `ACKNOWLEDGED` OR `REJECTED` IN THIS BUILD. Those
-    #: two settle the MUTATION, so replay does not hold them open, and
-    #: whether a crash between an acknowledged DELETE and its confirming
-    #: read leaves an obligation nothing is watching is a question with its
-    #: own crash-window analysis and its own slice. Adding the edge here
-    #: would answer it by accident.
+    #: REACHED FROM `ACKNOWLEDGED` AND `REJECTED` TOO, for the same reason.
+    #: Those two settle the cancellation REQUEST, not the target: an
+    #: accepted DELETE can leave the order in `pending_cancel`, where it
+    #: can still fill, and a refused one leaves it exactly as live as it
+    #: was. Both still owe the target read, and a terminal answer
+    #: discharges them exactly as it discharges an ambiguous attempt.
     TARGET_RESOLVED = "target_resolved"
 
 
 #: The legal cancel transition graph, STILL INCOMPLETE, and now carrying
 #: the resolution edges the reconciliation slice earns.
 #:
-#: WHAT CHANGED AND WHAT DID NOT. The three states replay holds open --
-#: `PREPARED`, `AMBIGUOUS`, `UNRESOLVED` -- may now reach
-#: `TARGET_RESOLVED`, because there is finally an evidence rule that
+#: WHAT CHANGED AND WHAT DID NOT. Every state replay holds open --
+#: `PREPARED`, `ACKNOWLEDGED`, `REJECTED`, `AMBIGUOUS`, `UNRESOLVED` -- may
+#: reach `TARGET_RESOLVED`, because there is an evidence rule that
 #: justifies leaving them: an exact read of the target returning a status
 #: this repository already trusts as final. THE SCHEMA SUPPORTS THAT
-#: RECONCILER; IT IS NOT ONE. Nothing in this build writes the new state,
-#: and a census test pins that.
+#: RECONCILER; IT IS NOT ONE.
 #:
-#: `ACKNOWLEDGED` AND `REJECTED` STILL HAVE NO OUTGOING EDGES, and their
-#: emptiness still means what the previous revision said: not that they are
-#: finished, but that this build knows of no evidence that could justify
-#: leaving them. They settle the MUTATION, so replay never held them open;
-#: whether a crash between an acknowledged DELETE and its confirming read
-#: leaves an unwatched obligation is a separate question with its own
-#: crash-window analysis, and inventing the edge here would answer it by
-#: accident.
+#: `ACKNOWLEDGED` AND `REJECTED` LEAVE BY THE SAME TWO EDGES. They settle
+#: the MUTATION, never the target, so a crash between an answered DELETE
+#: and its confirming read would otherwise leave an obligation nothing is
+#: watching. The same exact target read either discharges them
+#: (`TARGET_RESOLVED`) or records that it established nothing
+#: (`UNRESOLVED`). An older build that meets one of these edges refuses it
+#: as an illegal transition, which is the intended fail-closed downgrade.
 #:
 #: FOR THE SAME REASON THIS MODULE EXPORTS NO CANCEL "TERMINAL" SET. The
 #: submit side derives terminality from "has no outgoing edges", which would
@@ -1725,8 +1723,14 @@ CANCEL_LEGAL_TRANSITIONS: "Mapping[CancelJournalState, frozenset]" = {
         CancelJournalState.UNRESOLVED,
         CancelJournalState.TARGET_RESOLVED,
     }),
-    CancelJournalState.ACKNOWLEDGED: frozenset(),
-    CancelJournalState.REJECTED: frozenset(),
+    CancelJournalState.ACKNOWLEDGED: frozenset({
+        CancelJournalState.UNRESOLVED,
+        CancelJournalState.TARGET_RESOLVED,
+    }),
+    CancelJournalState.REJECTED: frozenset({
+        CancelJournalState.UNRESOLVED,
+        CancelJournalState.TARGET_RESOLVED,
+    }),
     CancelJournalState.AMBIGUOUS: frozenset({
         CancelJournalState.UNRESOLVED,
         CancelJournalState.TARGET_RESOLVED,

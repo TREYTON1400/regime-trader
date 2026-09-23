@@ -44,6 +44,8 @@ from tests.test_cancel_journal_writer import (ACCOUNT, CID_A, CID_B, CS,
 
 CID_C = "cccccccc-dddd-4eee-8fff-000000000000"
 TARGET_C = "11112222-3333-4444-8555-666677778888"
+CID_D = "dddddddd-eeee-4fff-8aaa-111111111111"
+TARGET_D = "99998888-7777-4666-8555-444433332222"
 
 #: Every broker-mutating surface the reconciler must never reach.
 MUTATION_SURFACES = (
@@ -280,7 +282,11 @@ _LOOKUPS = [
 
 _STARTS = [("prepared", []),
            ("ambiguous", [CS.AMBIGUOUS]),
-           ("unresolved", [CS.AMBIGUOUS, CS.UNRESOLVED])]
+           ("unresolved", [CS.AMBIGUOUS, CS.UNRESOLVED]),
+           # The settled-cancel slice: an answered request owes the same
+           # target read, with the same evidence rule.
+           ("acknowledged", [CS.ACKNOWLEDGED]),
+           ("rejected", [CS.REJECTED])]
 
 MATRIX = [(sn, chain, ln, mk, note)
           for sn, chain in _STARTS for ln, mk, note in _LOOKUPS]
@@ -288,7 +294,7 @@ MATRIX = [(sn, chain, ln, mk, note)
 
 class TestDecisionMatrix:
     """
-    21 cells: three blocking states by seven lookup classes.
+    35 cells: five blocking states by seven lookup classes.
 
     EVERY CELL ASSERTS THE SAME SIX THINGS -- read count, read target,
     resulting state, the durable note, the fresh gate verdict and zero
@@ -330,11 +336,48 @@ class TestDecisionMatrix:
             observation = replay.cancel_states[CID_A].last_observation
             assert observation.note == note
             assert len(observation.note) <= R.MAX_OBSERVATION_TEXT
+            # exactly one row appended on top of the history
+            assert replay.cancel_states[CID_A].transition_count == (
+                len(chain) + 1)
+        else:
+            assert replay.cancel_states[CID_A].transition_count == len(chain)
 
     def test_the_matrix_covers_every_verdict(self):
         """No verdict may be left untested by the table above."""
         assert {note for _, _, _, _, note in MATRIX} == {
             v.value for v in TargetVerdict}
+
+    def test_the_matrix_covers_every_blocking_state(self):
+        """
+        No state replay holds open may be left untested -- including the
+        two answered-request states the settled-cancel slice added.
+        """
+        starts = {(chain[-1] if chain else CS.PREPARED)
+                  for _, chain in _STARTS}
+        assert starts == {CS.PREPARED, CS.ACKNOWLEDGED, CS.REJECTED,
+                          CS.AMBIGUOUS, CS.UNRESOLVED}
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    @pytest.mark.parametrize("status", sorted(CR._KNOWN_LIVE_STATUSES))
+    def test_an_answered_cancel_with_a_live_target_is_not_discharged(
+            self, tmp_path, answered, status):
+        """
+        THE HAZARD THE SLICE EXISTS FOR. An accepted DELETE can leave the
+        order in `pending_cancel`, which can still fill; a refused one
+        leaves it exactly as live as before. Every recognised live status
+        must leave the answered obligation outstanding.
+        """
+        wrote, client, replay, verdict, _ = run(
+            tmp_path, [(CID_A, TARGET_A, [answered])],
+            {TARGET_A: found(TARGET_A, status)})
+        assert client.reads == [TARGET_A]
+        assert wrote is True
+        assert replay.cancel_states[CID_A].state is CS.UNRESOLVED
+        assert replay.cancel_states[CID_A].last_observation.note == (
+            "unresolved_live")
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
 
     def test_ambiguity_survives_resolution(self, tmp_path):
         """
@@ -354,23 +397,75 @@ class TestDecisionMatrix:
 class TestPassBehaviour:
 
     def test_no_debt_means_no_broker_read_and_no_write(self, tmp_path):
-        """A clean journal must not pay a round-trip or change timing."""
+        """
+        A clean journal must not pay a round-trip or change timing.
+        "Clean" means every cancellation reached TARGET_RESOLVED -- an
+        answered request is debt, not a clean journal.
+        """
         wrote, client, _, verdict, unchanged = run(
-            tmp_path, [(CID_A, TARGET_A, [CS.ACKNOWLEDGED])], {})
+            tmp_path,
+            [(CID_A, TARGET_A, [CS.ACKNOWLEDGED, CS.TARGET_RESOLVED]),
+             (CID_B, TARGET_B, [CS.REJECTED, CS.TARGET_RESOLVED])], {})
         assert client.reads == []
         assert wrote is False and unchanged
         assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
 
-    def test_settled_states_are_never_reconciled(self, tmp_path):
-        """ACKNOWLEDGED and REJECTED are not obligations; they get no read."""
-        _, client, replay, _, unchanged = run(
+    def test_answered_states_are_reconciled_like_any_obligation(
+            self, tmp_path):
+        """
+        WAS "settled states are never reconciled". ACKNOWLEDGED and
+        REJECTED answer the REQUEST, not the target, so since the
+        settled-cancel slice each gets exactly one exact read of its own
+        target, and a terminal answer discharges it.
+        """
+        wrote, client, replay, verdict, _ = run(
             tmp_path,
             [(CID_A, TARGET_A, [CS.ACKNOWLEDGED]),
-             (CID_B, TARGET_B, [CS.REJECTED])], {})
-        assert client.reads == []
-        assert unchanged
-        assert replay.cancel_states[CID_A].state is CS.ACKNOWLEDGED
-        assert replay.cancel_states[CID_B].state is CS.REJECTED
+             (CID_B, TARGET_B, [CS.REJECTED])],
+            {TARGET_A: found(TARGET_A, "canceled"),
+             TARGET_B: found(TARGET_B, "filled")})
+        assert client.reads == [TARGET_A, TARGET_B]
+        assert wrote is True
+        assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert replay.cancel_states[CID_B].state is CS.TARGET_RESOLVED
+        assert replay.cancel_states[CID_A].transition_count == 2
+        assert replay.cancel_states[CID_B].transition_count == 2
+        assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+
+    def test_mixed_cancel_obligations_in_one_pass(self, tmp_path):
+        """
+        ONE PASS, FOUR KINDS OF DEBT. ACK+terminal, REJECT+live,
+        PREPARED+terminal, UNRESOLVED+live. Sorted order, one read per
+        cancel_id, partial progress durable, and the fresh replay blocks
+        exactly the obligations that survive.
+        """
+        wrote, client, replay, verdict, _ = run(tmp_path, [
+            (CID_A, TARGET_A, [CS.ACKNOWLEDGED]),
+            (CID_B, TARGET_B, [CS.REJECTED]),
+            (CID_C, TARGET_C, []),
+            (CID_D, TARGET_D, [CS.AMBIGUOUS, CS.UNRESOLVED])],
+            {TARGET_A: found(TARGET_A, "expired"),
+             TARGET_B: found(TARGET_B, "pending_cancel"),
+             TARGET_C: found(TARGET_C, "filled"),
+             TARGET_D: found(TARGET_D, "new")})
+        order = sorted([CID_A, CID_B, CID_C, CID_D])
+        by_cid = {CID_A: TARGET_A, CID_B: TARGET_B, CID_C: TARGET_C,
+                  CID_D: TARGET_D}
+        assert client.reads == [by_cid[c] for c in order]
+        assert wrote is True
+        st = replay.cancel_states
+        assert st[CID_A].state is CS.TARGET_RESOLVED
+        assert st[CID_A].transition_count == 2
+        assert st[CID_B].state is CS.UNRESOLVED
+        assert st[CID_B].transition_count == 2
+        assert st[CID_C].state is CS.TARGET_RESOLVED
+        assert st[CID_C].transition_count == 1
+        # no self-loop: the already-UNRESOLVED obligation gained no row
+        assert st[CID_D].state is CS.UNRESOLVED
+        assert st[CID_D].transition_count == 2
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == tuple(sorted((CID_B, CID_D)))
+        assert replay.cancel_reconciliation == tuple(sorted((CID_B, CID_D)))
 
     def test_partial_progress_over_several_obligations(self, tmp_path):
         """A terminal, B live, C terminal -- one stuck target blocks nobody."""
@@ -425,6 +520,33 @@ class TestPassBehaviour:
         assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
         assert replay.cancel_states[CID_B].state is CS.TARGET_RESOLVED
 
+    def test_two_answered_cancellations_on_one_target_each_get_their_own_read(
+            self, tmp_path):
+        """The duplicate-target policy is unchanged for answered requests."""
+        _, client, replay, _, _ = run(tmp_path, [
+            (CID_A, TARGET_A, [CS.ACKNOWLEDGED]),
+            (CID_B, TARGET_A, [CS.REJECTED])],
+            {TARGET_A: found(TARGET_A, "new")})
+        assert client.reads == [TARGET_A, TARGET_A]
+        assert replay.cancel_states[CID_A].state is CS.UNRESOLVED
+        assert replay.cancel_states[CID_B].state is CS.UNRESOLVED
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_a_resolved_answered_cancel_cannot_mask_submission_debt(
+            self, tmp_path, answered):
+        wrote, _, replay, verdict, _ = run(
+            tmp_path, [(CID_A, TARGET_A, [answered])],
+            {TARGET_A: found(TARGET_A, "filled")}, submit=True)
+        assert wrote is True
+        assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert verdict.blocking_cancel_ids == ()
+        assert verdict.blocking_client_order_ids
+        assert verdict.eligibility is (
+            ReplayEligibility.RECONCILIATION_REQUIRED)
+        assert replay.reconciliation, "the submission still owes one"
+        assert replay.mutation_reconciliation_required
+
     def test_a_resolved_cancel_cannot_mask_unresolved_submission_debt(
             self, tmp_path):
         wrote, _, replay, verdict, _ = run(
@@ -452,37 +574,92 @@ class TestPassBehaviour:
 
 class TestFailsClosed:
 
-    @pytest.mark.parametrize("field", ["account_fingerprint", "mode"],
-                             ids=["account", "mode"])
+    #: Every state replay holds open, each reached by a legal history.
+    #: TARGET_RESOLVED is deliberately absent: it is not an obligation.
+    _BLOCKING_CHAINS = [
+        ("prepared", CS.PREPARED, []),
+        ("acknowledged", CS.ACKNOWLEDGED, [CS.ACKNOWLEDGED]),
+        ("rejected", CS.REJECTED, [CS.REJECTED]),
+        ("ambiguous", CS.AMBIGUOUS, [CS.AMBIGUOUS]),
+        ("unresolved", CS.UNRESOLVED, [CS.AMBIGUOUS, CS.UNRESOLVED]),
+    ]
+    #: (field, foreign value, the refusal that must fire). Realistic
+    #: foreign values: another account's real fingerprint, and LIVE mode.
+    _BINDINGS = [
+        ("account_fingerprint",
+         J.account_fingerprint(J.JournalMode.PAPER, "acct-somebody-else"),
+         "another account"),
+        ("mode", "live", "across modes"),
+    ]
+
+    @pytest.mark.parametrize(
+        "field,foreign,refusal", _BINDINGS,
+        ids=["account", "mode"])
+    @pytest.mark.parametrize(
+        "label,state,chain", _BLOCKING_CHAINS,
+        ids=[c[0] for c in _BLOCKING_CHAINS])
     def test_a_foreign_obligation_is_refused_before_any_read(
-            self, tmp_path, field):
+            self, tmp_path, label, state, chain, field, foreign, refusal):
         """
         PROVENANCE IS CHECKED BEFORE THE NETWORK, so a mismatch can never
         become a read -- or a journal row -- about another environment.
+
+        EVERY BLOCKING STATE, BOTH DIMENSIONS. The settled-cancel slice
+        widened the obligations the reconciler accepts to include
+        `ACKNOWLEDGED` and `REJECTED`; this pins that the account and mode
+        binding was not narrowed to the older states along the way. Each
+        dimension is poisoned alone and must be refused by ITS OWN check
+        -- the message is matched -- so one check cannot stand in for the
+        other.
         """
-        d, path = build(tmp_path, [(CID_A, TARGET_A, [CS.AMBIGUOUS])])
+        d, path = build(tmp_path, [(CID_A, TARGET_A, chain)])
         session = open_journal_session(mode=J.JournalMode.PAPER,
                                        account_id=ACCOUNT, base=d, path=path,
                                        allow_create=False)
         before = open(path, "rb").read()
         replay = session.replay
-        poisoned = replay.cancel_states[CID_A]._replace(**{field: "elsewhere"})
+        # a real, currently blocking obligation in exactly this state
+        assert replay.cancel_states[CID_A].state is state
+        assert replay.cancel_reconciliation == (CID_A,)
+        seq_before = session.writer.next_seq
+        poisoned = replay.cancel_states[CID_A]._replace(**{field: foreign})
+        assert getattr(poisoned, field) != getattr(
+            replay.cancel_states[CID_A], field)
         replay = replay._replace(cancel_states={CID_A: poisoned})
+        # ExplodingClient raises AssertionError -- not RuntimeError -- on
+        # any mutation surface or unscripted attribute, so a mutation
+        # attempt could not be absorbed by the `raises` below.
         client = ExplodingClient({TARGET_A: found(TARGET_A, "filled")})
         try:
-            with pytest.raises(RuntimeError, match="Refusing to read"):
+            with pytest.raises(RuntimeError, match=refusal):
                 reconcile_cancellation_debt(replay=replay,
                                             writer=session.writer,
                                             client=client)
+            assert session.writer.next_seq == seq_before
         finally:
             session.close()
-        assert client.reads == []
+        assert client.reads == [], "refused only after a broker read"
         assert open(path, "rb").read() == before
+
+        # the fresh fold is untouched and still owes the reconciliation
+        fresh = open_journal_session(mode=J.JournalMode.PAPER,
+                                     account_id=ACCOUNT, base=d, path=path,
+                                     allow_create=False)
+        try:
+            assert fresh.replay.cancel_states[CID_A].state is state
+            assert fresh.replay.cancel_reconciliation == (CID_A,)
+        finally:
+            fresh.close()
 
     def test_an_unreconcilable_state_in_the_blocking_tuple_is_refused(
             self, tmp_path):
-        """An inconsistent replay must not widen what this slice touches."""
-        d, path = build(tmp_path, [(CID_A, TARGET_A, [CS.ACKNOWLEDGED])])
+        """
+        An inconsistent replay must not widen what this slice touches.
+        Since the settled-cancel slice the only state outside the five is
+        TARGET_RESOLVED, so that is the one injected.
+        """
+        d, path = build(tmp_path, [(CID_A, TARGET_A,
+                                    [CS.ACKNOWLEDGED, CS.TARGET_RESOLVED])])
         session = open_journal_session(mode=J.JournalMode.PAPER,
                                        account_id=ACCOUNT, base=d, path=path,
                                        allow_create=False)
@@ -561,6 +738,200 @@ class TestFailsClosed:
 # ---------------------------------------------------------------------------
 # Structural firewalls
 # ---------------------------------------------------------------------------
+
+class TestSettledCancelCrashWindows:
+    """
+    EVERY CRASH POINT AROUND AN ANSWERED CANCEL FAILS CLOSED OR KEEPS THE
+    RIGHT RESOLUTION. Each test drives the real writer, replay and gate
+    over a real journal, "crashing" by abandoning the process state and
+    re-opening from disk.
+    """
+
+    @staticmethod
+    def _verdict(d, path):
+        s = open_journal_session(mode=J.JournalMode.PAPER, account_id=ACCOUNT,
+                                 base=d, path=path, allow_create=False)
+        try:
+            return s.replay, classify_replay_eligibility(s)
+        finally:
+            s.close()
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_answer_durable_then_crash_before_lookup(self, tmp_path, answered):
+        d, path = build(tmp_path, [(CID_A, TARGET_A, [answered])])
+        replay, verdict = self._verdict(d, path)
+        assert replay.cancel_states[CID_A].state is answered
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_terminal_read_then_crash_before_append(self, tmp_path, answered):
+        """
+        The venue said terminal, but the process died before the row was
+        durable. Nothing on disk changed, so the next start still blocks
+        -- and its own pass, reading again, discharges it.
+        """
+        d, path = build(tmp_path, [(CID_A, TARGET_A, [answered])])
+        before = open(path, "rb").read()
+        session = open_journal_session(mode=J.JournalMode.PAPER,
+                                       account_id=ACCOUNT, base=d, path=path,
+                                       allow_create=False)
+
+        class Crash(BaseException):
+            pass
+
+        def die(record):
+            assert record.prev_state is answered
+            assert record.state is CS.TARGET_RESOLVED
+            raise Crash()
+
+        session.writer.append_cancel_transition_at_next_seq = die
+        client = ExplodingClient({TARGET_A: found(TARGET_A, "filled")})
+        try:
+            with pytest.raises(Crash):
+                reconcile_cancellation_debt(replay=session.replay,
+                                            writer=session.writer,
+                                            client=client)
+        finally:
+            session.close()
+        assert client.reads == [TARGET_A]
+        assert open(path, "rb").read() == before
+        replay, verdict = self._verdict(d, path)
+        assert replay.cancel_states[CID_A].state is answered
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+
+        # the next startup's own pass re-reads and discharges
+        s2 = open_journal_session(mode=J.JournalMode.PAPER,
+                                  account_id=ACCOUNT, base=d, path=path,
+                                  allow_create=False)
+        c2 = ExplodingClient({TARGET_A: found(TARGET_A, "filled")})
+        try:
+            reconcile_cancellation_debt(replay=s2.replay, writer=s2.writer,
+                                        client=c2)
+        finally:
+            s2.close()
+        replay, verdict = self._verdict(d, path)
+        assert c2.reads == [TARGET_A]
+        assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_unresolved_append_then_crash(self, tmp_path, answered):
+        """
+        A live answer recorded UNRESOLVED, then the process died. The next
+        start blocks on UNRESOLVED; a still-live read writes nothing; a
+        terminal one discharges.
+        """
+        wrote, _, replay, verdict, _ = run(
+            tmp_path, [(CID_A, TARGET_A, [answered])],
+            {TARGET_A: found(TARGET_A, "pending_cancel")})
+        assert wrote is True
+        assert replay.cancel_states[CID_A].state is CS.UNRESOLVED
+        d = str(tmp_path / "j")
+        path = os.path.join(d, "journal.jsonl")
+        replay, verdict = self._verdict(d, path)
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+
+        for status, want, changes in (("pending_cancel", CS.UNRESOLVED, False),
+                                      ("canceled", CS.TARGET_RESOLVED, True)):
+            before = open(path, "rb").read()
+            s = open_journal_session(mode=J.JournalMode.PAPER,
+                                     account_id=ACCOUNT, base=d, path=path,
+                                     allow_create=False)
+            try:
+                reconcile_cancellation_debt(
+                    replay=s.replay, writer=s.writer,
+                    client=ExplodingClient({TARGET_A: found(TARGET_A,
+                                                            status)}))
+            finally:
+                s.close()
+            assert (open(path, "rb").read() != before) is changes
+            replay, _ = self._verdict(d, path)
+            assert replay.cancel_states[CID_A].state is want
+        _, verdict = self._verdict(d, path)
+        assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_target_resolved_append_then_crash_before_fresh_replay(
+            self, tmp_path, answered):
+        """
+        The resolution is durable; the crash only loses the in-memory
+        state. The next start sees TARGET_RESOLVED, owes nothing, and
+        performs no read.
+        """
+        wrote, _, _, _, _ = run(tmp_path, [(CID_A, TARGET_A, [answered])],
+                                {TARGET_A: found(TARGET_A, "filled")})
+        assert wrote is True
+        d = str(tmp_path / "j")
+        path = os.path.join(d, "journal.jsonl")
+        replay, verdict = self._verdict(d, path)
+        assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+        s = open_journal_session(mode=J.JournalMode.PAPER, account_id=ACCOUNT,
+                                 base=d, path=path, allow_create=False)
+        c = ExplodingClient({})
+        try:
+            assert reconcile_cancellation_debt(
+                replay=s.replay, writer=s.writer, client=c) is False
+        finally:
+            s.close()
+        assert c.reads == []
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_a_torn_resolution_is_tail_damage_never_safe(
+            self, tmp_path, answered):
+        """
+        A resolution row cut off mid-write is not a resolution. The journal
+        refuses to open as appendable, so no SAFE verdict can come from it.
+        """
+        wrote, _, _, _, _ = run(tmp_path, [(CID_A, TARGET_A, [answered])],
+                                {TARGET_A: found(TARGET_A, "filled")})
+        assert wrote is True
+        d = str(tmp_path / "j")
+        path = os.path.join(d, "journal.jsonl")
+        data = open(path, "rb").read()
+        last = data.rstrip(b"\n").rfind(b"\n") + 1
+        with open(path, "wb") as f:
+            f.write(data[:last + (len(data) - last) // 2])
+        from core.mutation_journal_replay import JournalTailDamageError
+        with pytest.raises(JournalTailDamageError) as exc:
+            open_journal_session(mode=J.JournalMode.PAPER,
+                                 account_id=ACCOUNT, base=d, path=path,
+                                 allow_create=False)
+        # the verified prefix still records the answered, blocking state
+        verified = exc.value.verified
+        assert verified.cancel_states[CID_A].state is answered
+        assert verified.cancel_reconciliation == (CID_A,)
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    def test_only_a_fresh_replay_sees_the_resolution(self, tmp_path, answered):
+        """
+        The replay the pass consumed is stale by construction: it still
+        says the answered obligation blocks. Only bytes re-read off disk
+        may authorise startup, which is why the gate is re-run fresh.
+        """
+        d, path = build(tmp_path, [(CID_A, TARGET_A, [answered])])
+        s = open_journal_session(mode=J.JournalMode.PAPER, account_id=ACCOUNT,
+                                 base=d, path=path, allow_create=False)
+        try:
+            stale = s.replay
+            reconcile_cancellation_debt(
+                replay=stale, writer=s.writer,
+                client=ExplodingClient({TARGET_A: found(TARGET_A, "filled")}))
+        finally:
+            s.close()
+        assert stale.cancel_states[CID_A].state is answered
+        assert stale.cancel_reconciliation == (CID_A,)
+        replay, verdict = self._verdict(d, path)
+        assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+
 
 class TestStructure:
     SRC = pathlib.Path("core/cancel_reconciler.py").read_text()
@@ -673,6 +1044,53 @@ class TestStructure:
             if "TARGET_RESOLVED" in text:
                 writers.append(f.name)
         assert writers == ["cancel_reconciler.py"], writers
+
+    def test_the_reconciler_is_the_only_production_writer_of_unresolved(
+            self):
+        """
+        AST CENSUS of `CancelJournalState.UNRESOLVED`. Replay names it only
+        as a member of the literal blocking set -- a reader -- and must
+        construct no cancel transition; the reconciler is the one module
+        that can write it. The other constructor of cancel transitions,
+        the protected boundary, never names it.
+        """
+        naming, constructing = [], []
+        for f in sorted(pathlib.Path("core").glob("*.py")):
+            if f.name == "mutation_journal_record.py":
+                continue
+            tree = ast.parse(f.read_text())
+            if any(isinstance(n, ast.Attribute) and n.attr == "UNRESOLVED"
+                   and getattr(n.value, "id", None) in ("CancelJournalState",
+                                                        "CS")
+                   for n in ast.walk(tree)):
+                naming.append(f.name)
+            if any(isinstance(n, ast.Call)
+                   and getattr(n.func, "id", None) == "CancelTransitionRecord"
+                   for n in ast.walk(tree)):
+                constructing.append(f.name)
+        assert naming == ["cancel_reconciler.py",
+                          "mutation_journal_replay.py"], naming
+        assert constructing == ["cancel_boundary.py",
+                                "cancel_reconciler.py"], constructing
+
+    def test_the_reconciler_accepts_exactly_the_five_blocking_states(self):
+        """
+        The current-state defence is a literal tuple of exactly five named
+        members, in step with replay's literal set -- never derived.
+        """
+        fn = next(n for n in self.TREE.body
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name == "reconcile_cancellation_debt")
+        guards = [n for n in ast.walk(fn)
+                  if isinstance(n, ast.Compare)
+                  and len(n.ops) == 1 and isinstance(n.ops[0], ast.NotIn)
+                  and isinstance(n.comparators[0], ast.Tuple)]
+        assert len(guards) == 1
+        elts = guards[0].comparators[0].elts
+        assert sorted(e.attr for e in elts) == [
+            "ACKNOWLEDGED", "AMBIGUOUS", "PREPARED", "REJECTED", "UNRESOLVED"]
+        assert all(getattr(e.value, "id", None) == "CancelJournalState"
+                   for e in elts)
 
 
 class TestObservationIsNotAuthority:

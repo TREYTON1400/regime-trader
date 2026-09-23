@@ -83,10 +83,11 @@ def cancel_prepared(seq, cancel_id=CID_A, target=TARGET_A):
         created_at=NOW, seq=seq))
 
 
-def cancel_transition(seq, state, cancel_id=CID_A, target=TARGET_A):
+def cancel_transition(seq, state, cancel_id=CID_A, target=TARGET_A,
+                      prev=R.CancelJournalState.PREPARED):
     return R.serialize_cancel_transition(R.CancelTransitionRecord(
         journal_schema=1, cancel_id=cancel_id, target_broker_order_id=target,
-        seq=seq, prev_state=R.CancelJournalState.PREPARED, state=state,
+        seq=seq, prev_state=prev, state=state,
         transition_at=NOW, last_observation=None))
 
 
@@ -197,13 +198,30 @@ class TestGateTruthTable:
 
     @pytest.mark.parametrize("state", [
         R.CancelJournalState.ACKNOWLEDGED, R.CancelJournalState.REJECTED])
-    def test_g5_g6_a_resolved_cancel_does_not_block(self, state):
+    def test_g5_g6_an_answered_cancel_blocks_until_its_target_resolves(
+            self, state):
         """
-        THE CORRECTION IS NOT OVERBROAD. The gate responds to replay's
-        reconciliation POLICY, not to the mere presence of a cancel history.
+        WAS "a resolved cancel does not block", with ACKNOWLEDGED and
+        REJECTED as the resolved cases. They answer the REQUEST, not the
+        target, so since the settled-cancel slice they block like any
+        other outstanding obligation.
+
+        THE CORRECTION IS STILL NOT OVERBROAD. The gate responds to
+        replay's reconciliation POLICY, not to the mere presence of a
+        cancel history: once the target read lands, the same history is
+        safe.
         """
         verdict, auth, lease, rep = startup(
             [header(), cancel_prepared(2), cancel_transition(3, state)])
+        assert rep.cancel_reconciliation == (CID_A,)
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+        assert auth is None
+
+        verdict, auth, lease, rep = startup(
+            [header(), cancel_prepared(2), cancel_transition(3, state),
+             cancel_transition(4, R.CancelJournalState.TARGET_RESOLVED,
+                               prev=state)])
         assert rep.cancel_reconciliation == ()
         assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
         assert verdict.blocking_cancel_ids == ()
@@ -424,7 +442,9 @@ class TestMixedFamilies:
         prep, cid = submit_prepared(2)
         verdict, auth, _, _ = startup(
             [header(), prep, cancel_prepared(3),
-             cancel_transition(4, R.CancelJournalState.ACKNOWLEDGED)])
+             cancel_transition(4, R.CancelJournalState.ACKNOWLEDGED),
+             cancel_transition(5, R.CancelJournalState.TARGET_RESOLVED,
+                               prev=R.CancelJournalState.ACKNOWLEDGED)])
         assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
         assert verdict.blocking_client_order_ids == (cid,)
         assert verdict.blocking_cancel_ids == ()
@@ -432,11 +452,87 @@ class TestMixedFamilies:
 
     def test_both_resolved_is_safe(self):
         prep, trans, _ = submit_resolved(2)
+        # A refused request is NOT a resolved cancel.
         verdict, auth, _, _ = startup(
             [header(), prep, trans, cancel_prepared(4),
              cancel_transition(5, R.CancelJournalState.REJECTED)])
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+        assert auth is None
+
+        verdict, auth, _, _ = startup(
+            [header(), prep, trans, cancel_prepared(4),
+             cancel_transition(5, R.CancelJournalState.REJECTED),
+             cancel_transition(6, R.CancelJournalState.TARGET_RESOLVED,
+                               prev=R.CancelJournalState.REJECTED)])
         assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
         assert auth is not None
+
+
+# ---------------------------------------------------------------------------
+# Historical journals written before the settled-cancel slice
+# ---------------------------------------------------------------------------
+
+class TestHistoricalSettledCancelUpgrade:
+    """
+    A JOURNAL WRITTEN UNDER THE OLD RULES NEEDS NO MIGRATION. Before the
+    settled-cancel slice, a journal could legally end a cancellation in
+    `ACKNOWLEDGED` or `REJECTED` with no successor, and startup read it as
+    safe. The same bytes, read by this build, must parse and fold
+    unchanged and must now BLOCK -- by replay's interpretation alone,
+    with no rewrite, conversion or special case.
+
+    Each record below uses only edges legal before the slice
+    (`PREPARED -> ACKNOWLEDGED`, `PREPARED -> REJECTED`). The two cases
+    are deliberately separate tests rather than one parameterization, so
+    that either can fail on its own.
+    """
+
+    @staticmethod
+    def _sha(path):
+        import hashlib
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    def _startup_on(self, path):
+        session = S.open_journal_session(mode=J.JournalMode.PAPER,
+                                         account_id=ACCOUNT, path=path)
+        runtime = RT.MutationRuntime(session=session)
+        try:
+            return (runtime.replay_verdict, runtime.mutation_authority,
+                    session.replay)
+        finally:
+            runtime.close()
+
+    def test_a_historical_acknowledged_tail_now_requires_reconciliation(self):
+        path = build([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED)])
+        before = self._sha(path)
+        verdict, auth, rep = self._startup_on(path)
+        assert rep.cancel_states[CID_A].state is (
+            R.CancelJournalState.ACKNOWLEDGED)
+        assert rep.cancel_states[CID_A].transition_count == 1
+        assert rep.cancel_states[CID_A].target_broker_order_id == TARGET_A
+        assert rep.cancel_reconciliation == (CID_A,)
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+        assert auth is None
+        # NO MIGRATION: the file is byte-identical after a full startup.
+        assert self._sha(path) == before
+
+    def test_a_historical_rejected_tail_now_requires_reconciliation(self):
+        path = build([header(), cancel_prepared(2),
+                      cancel_transition(3, R.CancelJournalState.REJECTED)])
+        before = self._sha(path)
+        verdict, auth, rep = self._startup_on(path)
+        assert rep.cancel_states[CID_A].state is R.CancelJournalState.REJECTED
+        assert rep.cancel_states[CID_A].transition_count == 1
+        assert rep.cancel_states[CID_A].target_broker_order_id == TARGET_A
+        assert rep.cancel_reconciliation == (CID_A,)
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+        assert auth is None
+        assert self._sha(path) == before
 
 
 # ---------------------------------------------------------------------------

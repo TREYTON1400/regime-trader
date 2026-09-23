@@ -284,11 +284,11 @@ class TestCancelTransition:
         `CANCEL_LEGAL_TRANSITIONS` for the exact current state rather than
         reasoning about which one looks plausible.
 
-        THOSE EDGES ARE SCHEMA, NOT BEHAVIOUR. They exist so that a future
-        reconciler can discharge an outstanding target obligation on
-        evidence. That reconciler is not implemented, nothing in this build
-        writes `TARGET_RESOLVED`, and neither `ACKNOWLEDGED` nor `REJECTED`
-        may resolve.
+        THOSE EDGES ARE SCHEMA, NOT BEHAVIOUR. They exist so that the
+        startup reconciler can discharge an outstanding target obligation
+        on evidence; since the settled-cancel slice `ACKNOWLEDGED` and
+        `REJECTED` share the same two edges, and none of the three may
+        return to an answered-request state.
         """
         with pytest.raises(JournalRecordError, match="legal cancellation"):
             serialize_cancel_transition(transition(
@@ -383,17 +383,16 @@ class TestCancelStateModel:
 
     def test_the_transition_graph_is_exactly_this(self):
         """
-        WAS "only PREPARED has outgoing edges". The three states replay
-        holds open may now reach `TARGET_RESOLVED`, because there is
-        finally an evidence rule that earns the edge.
+        WAS "only PREPARED has outgoing edges", then "the three states
+        replay holds open may reach `TARGET_RESOLVED`". The settled-cancel
+        slice widened the held-open set to five: `ACKNOWLEDGED` and
+        `REJECTED` settle the REQUEST, never the target, so they owe the
+        same target read and leave by the same two edges it can earn.
 
-        EVERY STATE IS PINNED BY VALUE, including the two that stay empty.
-        A graph asserted only where it changed is a graph that can be
-        widened anywhere else without anyone noticing, and this table is
-        the whole of the durable legality contract.
-
-        THE TWO EMPTINESSES MEAN OPPOSITE THINGS, which is why they are
-        asserted with separate reasons below rather than in one loop.
+        EVERY STATE IS PINNED BY VALUE. A graph asserted only where it
+        changed is a graph that can be widened anywhere else without anyone
+        noticing, and this table is the whole of the durable legality
+        contract.
         """
         T = cancel_legal_transitions
         assert T(CancelJournalState.PREPARED) == frozenset({
@@ -403,21 +402,25 @@ class TestCancelStateModel:
             CancelJournalState.UNRESOLVED,
             CancelJournalState.TARGET_RESOLVED,
         })
+        # THE ANSWERED-REQUEST STATES, each pinned separately and exactly.
+        # Neither may reach `AMBIGUOUS` (the request was answered), `PREPARED`
+        # or the other answered state: only the target read may move them.
+        assert T(CancelJournalState.ACKNOWLEDGED) == frozenset({
+            CancelJournalState.UNRESOLVED,
+            CancelJournalState.TARGET_RESOLVED,
+        })
+        assert T(CancelJournalState.REJECTED) == frozenset({
+            CancelJournalState.UNRESOLVED,
+            CancelJournalState.TARGET_RESOLVED,
+        })
         assert T(CancelJournalState.AMBIGUOUS) == frozenset({
             CancelJournalState.UNRESOLVED,
             CancelJournalState.TARGET_RESOLVED,
         })
+        # NO SELF-LOOP: a pass that establishes nothing writes nothing.
         assert T(CancelJournalState.UNRESOLVED) == frozenset({
             CancelJournalState.TARGET_RESOLVED,
         })
-
-        # EMPTY BECAUSE NOTHING HAS EARNED AN EDGE YET. These two settle
-        # the MUTATION, so replay never holds them open; whether a crash
-        # between an acknowledged DELETE and its confirming read leaves an
-        # unwatched obligation is a separate question with its own slice.
-        for unearned in (CancelJournalState.ACKNOWLEDGED,
-                         CancelJournalState.REJECTED):
-            assert T(unearned) == frozenset(), unearned
 
         # EMPTY BECAUSE IT IS ACTUALLY FINAL. Positive evidence that an
         # order can no longer fill is not something a later read withdraws.

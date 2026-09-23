@@ -4,7 +4,9 @@ core/cancel_reconciler.py -- READ-ONLY STARTUP RECOVERY for cancellation debt.
 WHAT THIS IS. After a crash, the journal can hold cancellation obligations
 whose outcome this process never learned: a `PREPARED` attempt that may or
 may not have reached the venue, an `AMBIGUOUS` one whose `DELETE` response
-was lost, or an `UNRESOLVED` one an earlier pass could not settle. Replay
+was lost, an `ACKNOWLEDGED` or `REJECTED` one whose request was answered
+but whose target was never read back as dead, or an `UNRESOLVED` one an
+earlier pass could not settle. Replay
 reports them, the gate refuses to start, and until now nothing could ever
 clear them -- an ambiguous cancellation bricked every subsequent startup.
 This module is the one thing that can: at startup, before any mutation-
@@ -313,6 +315,8 @@ def reconcile_cancellation_debt(*, replay, writer, client) -> bool:
         # id that arrives here in one means the object is inconsistent.
         # Fail closed rather than widening the slice by accident.
         if current.state not in (CancelJournalState.PREPARED,
+                                 CancelJournalState.ACKNOWLEDGED,
+                                 CancelJournalState.REJECTED,
                                  CancelJournalState.AMBIGUOUS,
                                  CancelJournalState.UNRESOLVED):
             raise RuntimeError(

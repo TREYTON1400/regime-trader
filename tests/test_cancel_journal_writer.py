@@ -321,8 +321,12 @@ class TestCancelStateMachine:
             {CS.UNRESOLVED, CS.TARGET_RESOLVED})
         assert R.CANCEL_LEGAL_TRANSITIONS[CS.UNRESOLVED] == frozenset(
             {CS.TARGET_RESOLVED})
-        for settled in (CS.ACKNOWLEDGED, CS.REJECTED, CS.TARGET_RESOLVED):
-            assert R.CANCEL_LEGAL_TRANSITIONS[settled] == frozenset()
+        # The settled-cancel slice gave the two answered-request states the
+        # same two edges the target read can earn.
+        for answered in (CS.ACKNOWLEDGED, CS.REJECTED):
+            assert R.CANCEL_LEGAL_TRANSITIONS[answered] == frozenset(
+                {CS.UNRESOLVED, CS.TARGET_RESOLVED}), answered
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.TARGET_RESOLVED] == frozenset()
 
 
 # ---------------------------------------------------------------------------
@@ -345,9 +349,10 @@ class TestReplaySymmetry:
         assert result.cancel_states[CID_A].state is CS.PREPARED
         assert result.cancel_states[CID_A].target_broker_order_id == TARGET_A
 
+    # CW23: an answered request still owes the target read on restart.
     @pytest.mark.parametrize("state,blocks", [
-        (CS.ACKNOWLEDGED, False),   # CW23
-        (CS.REJECTED, False),
+        (CS.ACKNOWLEDGED, True),    # CW23
+        (CS.REJECTED, True),
         (CS.AMBIGUOUS, True),       # CW24
         (CS.UNRESOLVED, True),      # CW25
     ])
@@ -411,9 +416,22 @@ class TestRestart:
         again = self._resume(path)
         try:
             assert again.result.cancel_states[CID_A].state is CS.ACKNOWLEDGED
-            assert again.result.cancel_reconciliation == ()
+            # ANSWERED IS NOT DISCHARGED: the acknowledged request still
+            # owes the target read after this second restart.
+            assert again.result.cancel_reconciliation == (CID_A,)
+            w3 = again.writer
+            w3.append_cancel_transition(transition(
+                w3, CS.TARGET_RESOLVED, prev=CS.ACKNOWLEDGED))
         finally:
             again.writer.close()
+
+        final = self._resume(path)
+        try:
+            assert final.result.cancel_states[CID_A].state is (
+                CS.TARGET_RESOLVED)
+            assert final.result.cancel_reconciliation == ()
+        finally:
+            final.writer.close()
 
     def test_cw28_resume_hydrates_the_target_not_just_the_state(
             self, tmp_path):
@@ -972,12 +990,15 @@ class TestScope:
     def test_the_cancel_state_graph_widened_by_exactly_the_reviewed_edges(
             self):
         """
-        WAS "was not widened". It has been, deliberately and by exactly
-        four edges, so the claim is restated rather than deleted: a widening
-        beyond the reviewed set still fails here.
+        WAS "was not widened". It has been, deliberately: four edges in
+        the reconciliation schema slice, and four more (`ACKNOWLEDGED` and
+        `REJECTED` each to `UNRESOLVED` and `TARGET_RESOLVED`) in the
+        settled-cancel slice. The claim is restated rather than deleted: a
+        widening beyond the reviewed set still fails here, and every state
+        is pinned by value.
 
         `JOURNAL_SCHEMA` STAYING 1 IS THE HALF THAT DID NOT CHANGE, and it
-        is the reason this slice needs no writer, replay or gate edit: no
+        is the reason neither slice needed a writer or gate edit: no
         record type, no serialized key and no key set moved.
         """
         assert R.CANCEL_LEGAL_TRANSITIONS[CS.PREPARED] == frozenset(
@@ -988,10 +1009,14 @@ class TestScope:
         assert R.CANCEL_LEGAL_TRANSITIONS[CS.UNRESOLVED] == frozenset(
             {CS.TARGET_RESOLVED})
         assert R.CANCEL_LEGAL_TRANSITIONS[CS.TARGET_RESOLVED] == frozenset()
-        # The two that did NOT widen, asserted so a later slice has to say
-        # so on purpose.
-        assert R.CANCEL_LEGAL_TRANSITIONS[CS.ACKNOWLEDGED] == frozenset()
-        assert R.CANCEL_LEGAL_TRANSITIONS[CS.REJECTED] == frozenset()
+        # The settled-cancel widening, pinned exactly so a further widening
+        # (to AMBIGUOUS, PREPARED, or each other) has to say so on purpose.
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.ACKNOWLEDGED] == frozenset(
+            {CS.UNRESOLVED, CS.TARGET_RESOLVED})
+        assert R.CANCEL_LEGAL_TRANSITIONS[CS.REJECTED] == frozenset(
+            {CS.UNRESOLVED, CS.TARGET_RESOLVED})
+        assert sum(len(v) for v in R.CANCEL_LEGAL_TRANSITIONS.values()) == 12
+        assert set(R.CANCEL_LEGAL_TRANSITIONS) == set(CS)
         assert J.JOURNAL_SCHEMA == 1
 
     def test_cancel_records_use_the_one_framing_path(self):
@@ -1166,23 +1191,45 @@ class TestTargetResolvedThroughTheRealStack:
         self._chain(paper, [CS.AMBIGUOUS])
         assert CID_A in self._replay_of(paper).cancel_reconciliation
 
-    # -- the writer refuses the edges nothing has earned -----------------
+    # -- the answered-request edges the settled-cancel slice earned -----
 
-    @pytest.mark.parametrize("settled", [CS.ACKNOWLEDGED, CS.REJECTED],
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
                              ids=["acknowledged", "rejected"])
-    def test_a_settled_mutation_may_not_be_resolved_in_this_slice(
-            self, paper, settled):
+    @pytest.mark.parametrize("outcome", [CS.TARGET_RESOLVED, CS.UNRESOLVED],
+                             ids=["target_resolved", "unresolved"])
+    def test_an_answered_mutation_owes_and_may_settle_the_target_read(
+            self, paper, answered, outcome):
         """
-        DEFERRED ON PURPOSE, NOT OVERLOOKED. These two settle the MUTATION,
-        so replay never holds them open; whether a crash between an
-        acknowledged DELETE and its confirming read leaves an unwatched
-        obligation has its own crash-window analysis and its own slice.
+        WAS "a settled mutation may not be resolved in this slice", the
+        deferral the settled-cancel slice closes. An answered request says
+        nothing about whether the target can still fill, so it blocks on
+        replay and leaves by exactly the two edges the target read earns.
         """
-        self._chain(paper, [settled])
+        self._chain(paper, [answered])
+        paper.append_cancel_transition(transition(
+            paper, outcome, prev=answered))
+        r = self._replay_of(paper)
+        assert r.cancel_states[CID_A].state is outcome
+        assert r.cancel_states[CID_A].transition_count == 2
+        assert (CID_A in r.cancel_reconciliation) is (
+            outcome is CS.UNRESOLVED)
+
+    @pytest.mark.parametrize("answered", [CS.ACKNOWLEDGED, CS.REJECTED],
+                             ids=["acknowledged", "rejected"])
+    @pytest.mark.parametrize("after", [CS.AMBIGUOUS, CS.ACKNOWLEDGED,
+                                       CS.REJECTED],
+                             ids=["ambiguous", "ack", "reject"])
+    def test_an_answered_mutation_may_not_move_by_any_other_edge(
+            self, paper, answered, after):
+        """
+        ONLY THE TARGET READ MOVES IT. The request was answered, so it
+        cannot become ambiguous again, and it cannot be re-answered.
+        """
+        self._chain(paper, [answered])
         before = untouched(paper)
-        with pytest.raises(R.JournalRecordError):
+        with pytest.raises((R.JournalRecordError, J.MutationJournalError)):
             paper.append_cancel_transition(transition(
-                paper, CS.TARGET_RESOLVED, prev=settled))
+                paper, after, prev=answered))
         assert untouched(paper) == before
 
     @pytest.mark.parametrize("after", [CS.UNRESOLVED, CS.AMBIGUOUS,
@@ -1247,6 +1294,46 @@ class TestTargetResolvedThroughTheRealStack:
                 paper, CS.TARGET_RESOLVED, prev=forged))
         assert (untouched(paper), paper.next_seq,
                 paper._cancel_states[CID_A].state) == before
+
+    @pytest.mark.parametrize(
+        "actual,forged",
+        [(CS.ACKNOWLEDGED, CS.PREPARED),
+         (CS.REJECTED, CS.ACKNOWLEDGED)],
+        ids=["acknowledged_claiming_prepared",
+             "rejected_claiming_acknowledged"])
+    def test_an_answered_cancel_forging_its_previous_state_is_refused(
+            self, paper, actual, forged):
+        """
+        R-S1, FOR THE PREDECESSORS THE SETTLED-CANCEL SLICE MADE LEGAL.
+
+        Giving `ACKNOWLEDGED` and `REJECTED` an edge to `TARGET_RESOLVED`
+        created new (current, forged prev, next) triples that pass the
+        record layer AND the writer's graph check -- `PREPARED` and
+        `ACKNOWLEDGED` both legally reach `TARGET_RESOLVED` now -- while
+        lying about history. Only `record.prev_state is current.state`
+        separates each from a legal append.
+
+        Case A erases that the request was ever answered; case B rewrites
+        a refusal as an acceptance. Both must be refused BEFORE a byte is
+        written: journal bytes, `next_seq` and the folded state are all
+        asserted unchanged.
+        """
+        self._chain(paper, [actual])
+        with open(paper.path, "rb") as f:
+            bytes_before = f.read()
+        seq_before = paper.next_seq
+        state_before = paper._cancel_states[CID_A].state
+        assert state_before is actual
+        with pytest.raises(J.MutationJournalError, match="currently"):
+            paper.append_cancel_transition_at_next_seq(transition(
+                paper, CS.TARGET_RESOLVED, prev=forged))
+        with open(paper.path, "rb") as f:
+            assert f.read() == bytes_before
+        assert paper.next_seq == seq_before
+        assert paper._cancel_states[CID_A].state is state_before
+        r = self._replay_of(paper)
+        assert r.cancel_states[CID_A].state is actual
+        assert r.cancel_reconciliation == (CID_A,)
 
     def test_a_resolution_naming_another_target_is_refused(self, paper):
         """

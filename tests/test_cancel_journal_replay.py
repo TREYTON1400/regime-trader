@@ -151,9 +151,13 @@ class TestCancelHistories:
         assert res.cancel_reconciliation == (CID_A,)
         assert res.mutation_reconciliation_required is True
 
+    # EVERY OUTCOME OF THE REQUEST STILL OWES THE TARGET READ. `ACKNOWLEDGED`
+    # and `REJECTED` answer the DELETE, never whether the order can still
+    # fill, so since the settled-cancel slice they block exactly like the
+    # ambiguous outcomes. Only `TARGET_RESOLVED` -- see below -- discharges.
     @pytest.mark.parametrize("state,reconciles", [
-        (R.CancelJournalState.ACKNOWLEDGED, False),
-        (R.CancelJournalState.REJECTED, False),
+        (R.CancelJournalState.ACKNOWLEDGED, True),
+        (R.CancelJournalState.REJECTED, True),
         (R.CancelJournalState.AMBIGUOUS, True),
         (R.CancelJournalState.UNRESOLVED, True),
     ])
@@ -180,6 +184,19 @@ class TestCancelHistories:
                       cancel_transition(4, R.CancelJournalState.ACKNOWLEDGED)])
         assert set(res.cancel_states) == {CID_A, CID_B}
         assert res.cancel_states[CID_A].state is R.CancelJournalState.ACKNOWLEDGED
+        assert res.cancel_states[CID_B].state is R.CancelJournalState.PREPARED
+        # Both owe the target read; the acknowledged one is not settled.
+        assert res.cancel_reconciliation == (CID_A, CID_B)
+
+        # Discharging one leaves exactly the other, keyed by cancel_id.
+        res = replay([header(), cancel_prepared(2),
+                      cancel_prepared(3, cancel_id=CID_B, target=TARGET_B),
+                      cancel_transition(4, R.CancelJournalState.ACKNOWLEDGED),
+                      cancel_transition(
+                          5, R.CancelJournalState.TARGET_RESOLVED,
+                          prev=R.CancelJournalState.ACKNOWLEDGED)])
+        assert res.cancel_states[CID_A].state is (
+            R.CancelJournalState.TARGET_RESOLVED)
         assert res.cancel_states[CID_B].state is R.CancelJournalState.PREPARED
         assert res.cancel_reconciliation == (CID_B,)
 
@@ -344,8 +361,8 @@ class TestCombinedReconciliation:
         (R.CancelJournalState.PREPARED, True),
         (R.CancelJournalState.AMBIGUOUS, True),
         (R.CancelJournalState.UNRESOLVED, True),
-        (R.CancelJournalState.ACKNOWLEDGED, False),
-        (R.CancelJournalState.REJECTED, False),
+        (R.CancelJournalState.ACKNOWLEDGED, True),
+        (R.CancelJournalState.REJECTED, True),
     ])
     def test_c1_c5_submit_safe_plus_one_cancel(self, state, required):
         prep, trans, _ = submit_pair(2)
@@ -356,14 +373,46 @@ class TestCombinedReconciliation:
         assert res.reconciliation == ()
         assert res.mutation_reconciliation_required is required
 
+    @pytest.mark.parametrize("answered", [
+        R.CancelJournalState.ACKNOWLEDGED, R.CancelJournalState.REJECTED])
+    def test_c1b_an_answered_cancel_is_discharged_only_by_target_resolved(
+            self, answered):
+        """
+        THE ONLY WAY OUT for an answered request is the target read. With
+        a safe submit beside it, the journal is safe exactly when the
+        answered cancel reached `TARGET_RESOLVED`, and not before.
+        """
+        prep, trans, _ = submit_pair(2)
+        base = [header(), prep, trans, cancel_prepared(4),
+                cancel_transition(5, answered)]
+        assert replay(base).cancel_reconciliation == (CID_A,)
+        res = replay(base + [cancel_transition(
+            6, R.CancelJournalState.UNRESOLVED, prev=answered)])
+        assert res.cancel_reconciliation == (CID_A,)
+        assert res.mutation_reconciliation_required is True
+        res = replay(base + [cancel_transition(
+            6, R.CancelJournalState.TARGET_RESOLVED, prev=answered)])
+        assert res.reconciliation == ()
+        assert res.cancel_reconciliation == ()
+        assert res.mutation_reconciliation_required is False
+
     @pytest.mark.parametrize("state", [
         R.CancelJournalState.ACKNOWLEDGED, R.CancelJournalState.REJECTED])
     def test_c6_c7_a_resolved_cancel_never_rescues_an_unresolved_submit(
             self, state):
-        """AN OR, NEVER A VOTE. No cancel outcome can make a submit safe."""
+        """
+        AN OR, NEVER A VOTE. No cancel outcome can make a submit safe --
+        not even a cancellation whose target was positively resolved
+        after the request was answered.
+        """
         prep, cid = self._unresolved_submit(2)
         res = replay([header(), prep, cancel_prepared(3),
-                      cancel_transition(4, state)])
+                      cancel_transition(4, state),
+                      cancel_transition(
+                          5, R.CancelJournalState.TARGET_RESOLVED,
+                          prev=state)])
+        assert res.cancel_states[CID_A].state is (
+            R.CancelJournalState.TARGET_RESOLVED)
         assert res.reconciliation == (cid,)
         assert res.cancel_reconciliation == ()
         assert res.mutation_reconciliation_required is True
@@ -371,36 +420,78 @@ class TestCombinedReconciliation:
     def test_c8_one_unresolved_cancel_among_many_still_blocks(self):
         res = replay([header(), cancel_prepared(2),
                       cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
-                      cancel_prepared(4, cancel_id=CID_B, target=TARGET_B)])
+                      cancel_transition(
+                          4, R.CancelJournalState.TARGET_RESOLVED,
+                          prev=R.CancelJournalState.ACKNOWLEDGED),
+                      cancel_prepared(5, cancel_id=CID_B, target=TARGET_B)])
         assert res.cancel_reconciliation == (CID_B,)
         assert res.mutation_reconciliation_required is True
 
-    def test_c9_all_resolved_cancels_drive_no_reconciliation(self):
+        # And an answered-but-unread cancel is itself one of the many.
         res = replay([header(), cancel_prepared(2),
-                      cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                      cancel_transition(3, R.CancelJournalState.REJECTED),
                       cancel_prepared(4, cancel_id=CID_B, target=TARGET_B),
-                      cancel_transition(5, R.CancelJournalState.REJECTED,
-                                        cancel_id=CID_B, target=TARGET_B)])
+                      cancel_transition(
+                          5, R.CancelJournalState.TARGET_RESOLVED,
+                          cancel_id=CID_B, target=TARGET_B)])
+        assert res.cancel_reconciliation == (CID_A,)
+        assert res.mutation_reconciliation_required is True
+
+    def test_c9_all_resolved_cancels_drive_no_reconciliation(self):
+        """
+        "RESOLVED" MEANS THE TARGET, NOT THE REQUEST. Two answered
+        requests are NOT resolved until each target read lands.
+        """
+        answered = [header(), cancel_prepared(2),
+                    cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED),
+                    cancel_prepared(4, cancel_id=CID_B, target=TARGET_B),
+                    cancel_transition(5, R.CancelJournalState.REJECTED,
+                                      cancel_id=CID_B, target=TARGET_B)]
+        res = replay(answered)
+        assert res.cancel_reconciliation == (CID_A, CID_B)
+        assert res.mutation_reconciliation_required is True
+
+        res = replay(answered + [
+            cancel_transition(6, R.CancelJournalState.TARGET_RESOLVED,
+                              prev=R.CancelJournalState.ACKNOWLEDGED),
+            cancel_transition(7, R.CancelJournalState.TARGET_RESOLVED,
+                              prev=R.CancelJournalState.REJECTED,
+                              cancel_id=CID_B, target=TARGET_B)])
         assert res.cancel_reconciliation == ()
         assert res.mutation_reconciliation_required is False
 
     def test_the_reconciliation_set_is_explicit_not_derived(self):
         assert CANCEL_RECONCILIATION_STATES == frozenset({
             R.CancelJournalState.PREPARED,
+            R.CancelJournalState.ACKNOWLEDGED,
+            R.CancelJournalState.REJECTED,
             R.CancelJournalState.AMBIGUOUS,
             R.CancelJournalState.UNRESOLVED})
-        assert R.CancelJournalState.ACKNOWLEDGED not in CANCEL_RECONCILIATION_STATES
-        assert R.CancelJournalState.REJECTED not in CANCEL_RECONCILIATION_STATES
+        assert R.CancelJournalState.ACKNOWLEDGED in CANCEL_RECONCILIATION_STATES
+        assert R.CancelJournalState.REJECTED in CANCEL_RECONCILIATION_STATES
+        assert (R.CancelJournalState.TARGET_RESOLVED
+                not in CANCEL_RECONCILIATION_STATES)
 
-        # THE VALUE CHECK ALONE CANNOT SEE THE DEFECT ANY MORE, which is
-        # why the SHAPE is pinned too. Since the reconciliation schema
-        # slice, the states with outgoing edges happen to be exactly these
-        # three -- so rewriting this constant as a comprehension over
+        # COHERENCE: every blocking state has an earned way out, and the
+        # way out is exactly the target read. A blocking state with no
+        # edge to TARGET_RESOLVED would brick startup forever; a state
+        # with that edge which did not block would be a discharge path
+        # for debt nothing is watching.
+        T = R.CANCEL_LEGAL_TRANSITIONS
+        dischargeable = frozenset(
+            s for s in R.CancelJournalState
+            if R.CancelJournalState.TARGET_RESOLVED in T[s])
+        assert dischargeable == CANCEL_RECONCILIATION_STATES
+
+        # THE VALUE CHECK ALONE CANNOT SEE THE DEFECT, which is why the
+        # SHAPE is pinned too. Since the settled-cancel slice the states
+        # with outgoing edges are once again exactly these five -- so
+        # rewriting this constant as a comprehension over
         # `CANCEL_LEGAL_TRANSITIONS` would produce an identical set and
         # every value assertion in this repository would stay green. It
-        # would also silently re-classify settled mutations the moment a
-        # later slice earns an edge out of `ACKNOWLEDGED`. The definition
-        # must therefore remain a literal enumeration.
+        # would also silently re-classify the moment any later slice adds
+        # an edge for another reason. The definition must therefore remain
+        # a literal enumeration.
         import ast as _ast
         import pathlib as _pathlib
         tree = _ast.parse(
@@ -416,10 +507,12 @@ class TestCombinedReconciliation:
         assert isinstance(arg, _ast.Set), (
             "a literal set of members, never a comprehension over the "
             "transition graph")
-        assert len(arg.elts) == 3
+        assert len(arg.elts) == 5
         assert all(isinstance(e, _ast.Attribute) for e in arg.elts)
+        assert all(getattr(e.value, "id", None) == "CancelJournalState"
+                   for e in arg.elts)
         assert sorted(e.attr for e in arg.elts) == [
-            "AMBIGUOUS", "PREPARED", "UNRESOLVED"]
+            "ACKNOWLEDGED", "AMBIGUOUS", "PREPARED", "REJECTED", "UNRESOLVED"]
 
 
 # ---------------------------------------------------------------------------
@@ -469,9 +562,13 @@ class TestTargetTerminalityFirewall:
         constant redundant. It is not: the moment a later slice earns an
         edge out of `ACKNOWLEDGED`, a derived set would start classifying
         settled mutations as outstanding, and one out of a state that
-        should still block would fail OPEN. The assertion below is
-        unchanged -- replay must never name the helper -- and it is the
-        only thing standing between that coincidence and a refactor.
+        should still block would fail OPEN. (The settled-cancel slice
+        since earned exactly those edges out of `ACKNOWLEDGED` and
+        `REJECTED` and widened the explicit set to match, so the
+        coincidence holds again -- which is the dormant case.) The
+        assertion below is unchanged -- replay must never name the
+        helper -- and it is the only thing standing between that
+        coincidence and a refactor.
         """
         src = RP.__file__
         text = open(src).read()

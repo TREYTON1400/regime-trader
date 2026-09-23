@@ -277,19 +277,23 @@ class IntentReplayState(NamedTuple):
 #: Cancel states whose truth is NOT ESTABLISHED and which therefore remain an
 #: outstanding reconciliation obligation.
 #:
-#: LISTED EXPLICITLY, NEVER DERIVED FROM "no outgoing edges". The cancel
-#: transition graph is deliberately incomplete -- only `PREPARED` has
-#: successors, because cancel reconciliation is not designed yet -- so the
-#: submit side's rule ("terminal == nothing onward") would classify
-#: `AMBIGUOUS` and `UNRESOLVED` as finished, which is the exact opposite of
-#: what they mean. Writing the three states out is the only honest form.
+#: LISTED EXPLICITLY, NEVER DERIVED FROM THE TRANSITION GRAPH. Under the
+#: current graph the states with outgoing edges are exactly these five, and
+#: that coincidence is precisely why deriving the set would be a defect no
+#: test could see: the first edge added for any other reason would silently
+#: widen or narrow what blocks startup. Writing the five states out is the
+#: only honest form.
 #:
-#: `ACKNOWLEDGED` and `REJECTED` are ABSENT because the MUTATION is settled:
-#: the venue definitively accepted or definitively refused the cancellation
-#: request. That says nothing about the target order, and this module does
-#: not claim otherwise -- see `CancelReplayState`.
+#: `ACKNOWLEDGED` and `REJECTED` are PRESENT although the MUTATION is
+#: settled: the venue definitively accepted or definitively refused the
+#: cancellation request, and neither says the target order can no longer
+#: fill -- an accepted cancel can sit in `pending_cancel` and still fill.
+#: They owe the same target read as an ambiguous attempt -- see
+#: `CancelReplayState`.
 CANCEL_RECONCILIATION_STATES: frozenset = frozenset({
     CancelJournalState.PREPARED,
+    CancelJournalState.ACKNOWLEDGED,
+    CancelJournalState.REJECTED,
     CancelJournalState.AMBIGUOUS,
     CancelJournalState.UNRESOLVED,
 })

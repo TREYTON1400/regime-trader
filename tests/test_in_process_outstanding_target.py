@@ -1053,30 +1053,34 @@ class TestReadOnlyOperationsSurviveRevocation:
         assert (client.mutate_calls + client.cancel_calls) == before
 
 
-class TestRestartDebtIsStillOpen:
+class TestSettledCancelRestartDebt:
     """
-    THIS SLICE IS SAME-PROCESS ONLY, and that must stay visible.
+    THE RESTART HALF OF THE SAME INVARIANT, now closed.
 
-    `ACKNOWLEDGED` and `REJECTED` remain non-blocking on replay, so a
-    restart does NOT yet re-examine the target. Asserting the debt is what
-    stops a completion report from reading as though the invariant were
-    closed -- and this test is expected to be INVERTED by the settled-cancel
-    journal slice that follows.
+    This class began as a tripwire asserting that `ACKNOWLEDGED` and
+    `REJECTED` were still non-blocking on replay, so that a same-process
+    completion report could not read as though the restart hole were shut.
+    The settled-cancel journal slice inverted it: an answered cancellation
+    request still owes the target read after a restart, and it leaves only
+    by the two edges that read can earn.
     """
 
-    def test_acknowledged_and_rejected_are_still_restart_nonblocking(self):
+    def test_acknowledged_and_rejected_are_restart_blocking(self):
         from core.mutation_journal_record import CancelJournalState as CS
         from core.mutation_journal_replay import CANCEL_RECONCILIATION_STATES
-        assert CS.ACKNOWLEDGED not in CANCEL_RECONCILIATION_STATES
-        assert CS.REJECTED not in CANCEL_RECONCILIATION_STATES
+        assert CS.ACKNOWLEDGED in CANCEL_RECONCILIATION_STATES
+        assert CS.REJECTED in CANCEL_RECONCILIATION_STATES
+        assert CS.TARGET_RESOLVED not in CANCEL_RECONCILIATION_STATES
         assert CANCEL_RECONCILIATION_STATES == frozenset(
-            {CS.PREPARED, CS.AMBIGUOUS, CS.UNRESOLVED})
+            {CS.PREPARED, CS.ACKNOWLEDGED, CS.REJECTED, CS.AMBIGUOUS,
+             CS.UNRESOLVED})
 
-    def test_the_cancel_graph_was_not_touched_by_this_slice(self):
+    def test_answered_cancels_have_exactly_the_earned_edges(self):
         from core.mutation_journal_record import (CANCEL_LEGAL_TRANSITIONS,
                                                   CancelJournalState as CS)
-        assert CANCEL_LEGAL_TRANSITIONS[CS.ACKNOWLEDGED] == frozenset()
-        assert CANCEL_LEGAL_TRANSITIONS[CS.REJECTED] == frozenset()
+        earned = frozenset({CS.UNRESOLVED, CS.TARGET_RESOLVED})
+        assert CANCEL_LEGAL_TRANSITIONS[CS.ACKNOWLEDGED] == earned
+        assert CANCEL_LEGAL_TRANSITIONS[CS.REJECTED] == earned
 
 
 class TestRevocationIsOneWay:
