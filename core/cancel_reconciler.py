@@ -103,6 +103,11 @@ __all__ = [
 #: order -- both leave the obligation outstanding today, but only one of
 #: them says so honestly in the journal, and a future slice that treats
 #: "known live" as grounds for any action must not inherit the other.
+#:
+#: `stopped` and `done_for_day` are here, not in the dead set: Alpaca
+#: documents a `stopped` order as guaranteed a trade that has not yet
+#: occurred, and a `done_for_day` one as receiving updates again on the next
+#: trading day. Neither proves the target can no longer fill.
 _KNOWN_LIVE_STATUSES = frozenset({
     "new",
     "accepted",
@@ -111,6 +116,8 @@ _KNOWN_LIVE_STATUSES = frozenset({
     "pending_replace",
     "replaced",
     "suspended",
+    "stopped",
+    "done_for_day",
 })
 
 

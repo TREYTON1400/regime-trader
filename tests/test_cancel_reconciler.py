@@ -236,10 +236,48 @@ class TestClassifier:
         extra = OE._CANCELLED_STATUSES - (OE._FILLED_STATUSES
                                           | OE._TERMINAL_DEAD_STATUSES)
         assert extra == {"pending_cancel", "pending_replace", "replaced",
-                         "suspended"}
+                         "suspended", "stopped", "done_for_day"}
         for status in sorted(extra):
             assert classify_target(found(TARGET_A, status)) not in (
                 CR._RESOLVING), status
+
+    def test_the_trusted_taxonomy_is_pinned_by_literal_value(self):
+        """
+        FIXED LITERALS, NOT THE PRODUCTION SETS. Every test parametrized
+        over `_TERMINAL_DEAD_STATUSES` moves with it, so putting `stopped`
+        or `done_for_day` back -- or dropping a genuinely dead status --
+        would leave those tests green. This one cannot move.
+        """
+        assert OE._FILLED_STATUSES == {"filled"}
+        assert OE._TERMINAL_DEAD_STATUSES == {
+            "canceled", "cancelled", "expired", "rejected"}
+        assert CR._KNOWN_LIVE_STATUSES == frozenset({
+            "new", "accepted", "partially_filled", "pending_cancel",
+            "pending_replace", "replaced", "suspended", "stopped",
+            "done_for_day"})
+        assert not (CR._KNOWN_LIVE_STATUSES
+                    & (OE._FILLED_STATUSES | OE._TERMINAL_DEAD_STATUSES))
+
+    @pytest.mark.parametrize("status", ["stopped", "done_for_day"],
+                             ids=["stopped", "done_for_day"])
+    def test_a_not_dead_status_is_known_live(self, status):
+        """
+        `stopped`: a trade is guaranteed but has not yet occurred.
+        `done_for_day`: updates resume on the next trading day. Both can
+        still execute, so both are live -- recognised, never resolving.
+        """
+        assert classify_target(found(TARGET_A, status)) is (
+            TargetVerdict.UNRESOLVED_LIVE)
+
+    @pytest.mark.parametrize("status,want", [
+        ("filled", TargetVerdict.RESOLVED_FILLED),
+        ("canceled", TargetVerdict.RESOLVED_DEAD),
+        ("expired", TargetVerdict.RESOLVED_DEAD),
+        ("rejected", TargetVerdict.RESOLVED_DEAD),
+        ("wat", TargetVerdict.UNRESOLVED_UNKNOWN_STATUS),
+    ], ids=["filled", "canceled", "expired", "rejected", "unknown"])
+    def test_literal_controls(self, status, want):
+        assert classify_target(found(TARGET_A, status)) is want
 
     def test_the_reconciler_imports_the_taxonomy_rather_than_restating_it(
             self):
@@ -268,7 +306,13 @@ class TestClassifier:
 _LOOKUPS = [
     ("filled", lambda: found(TARGET_A, "filled"), "resolved_filled"),
     ("dead", lambda: found(TARGET_A, "canceled"), "resolved_dead"),
+    ("dead_expired", lambda: found(TARGET_A, "expired"), "resolved_dead"),
+    ("dead_rejected", lambda: found(TARGET_A, "rejected"), "resolved_dead"),
     ("live", lambda: found(TARGET_A, "new"), "unresolved_live"),
+    # NOT DEAD, whatever an earlier taxonomy said: each can still execute.
+    ("stopped", lambda: found(TARGET_A, "stopped"), "unresolved_live"),
+    ("done_for_day", lambda: found(TARGET_A, "done_for_day"),
+     "unresolved_live"),
     ("unknown", lambda: found(TARGET_A, "wat"), "unresolved_unknown_status"),
     ("absent", lambda: not_found(TARGET_A, OrderLookupOutcome.ABSENT),
      "unresolved_absent"),
@@ -294,7 +338,7 @@ MATRIX = [(sn, chain, ln, mk, note)
 
 class TestDecisionMatrix:
     """
-    35 cells: five blocking states by seven lookup classes.
+    55 cells: five blocking states by eleven lookup classes.
 
     EVERY CELL ASSERTS THE SAME SIX THINGS -- read count, read target,
     resulting state, the durable note, the fresh gate verdict and zero
@@ -388,6 +432,95 @@ class TestDecisionMatrix:
                                  {TARGET_A: found(TARGET_A, "filled")})
         assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
         assert replay.cancel_states[CID_A].transition_count == 2
+
+
+# ---------------------------------------------------------------------------
+# `stopped` and `done_for_day` across restarts
+# ---------------------------------------------------------------------------
+
+def _restart_pass(d, path, answers):
+    """One more startup over an EXISTING journal: reconcile, then re-gate."""
+    session = open_journal_session(mode=J.JournalMode.PAPER,
+                                   account_id=ACCOUNT, base=d, path=path,
+                                   allow_create=False)
+    client = ExplodingClient(answers)
+    before = open(path, "rb").read()
+    try:
+        wrote = reconcile_cancellation_debt(
+            replay=session.replay, writer=session.writer, client=client)
+    finally:
+        session.close()
+    unchanged = before == open(path, "rb").read()
+    fresh = open_journal_session(mode=J.JournalMode.PAPER,
+                                 account_id=ACCOUNT, base=d, path=path,
+                                 allow_create=False)
+    try:
+        return (wrote, client, fresh.replay,
+                classify_replay_eligibility(fresh), unchanged)
+    finally:
+        fresh.close()
+
+
+class TestNotDeadStatusesAcrossRestarts:
+    """
+    The obligation must stay open for as long as the target reads a status
+    that can still execute, and close only on later genuinely final
+    evidence. Each status is named literally so the expectation cannot
+    follow a production set back into the dead taxonomy.
+    """
+
+    @pytest.mark.parametrize("status", ["stopped", "done_for_day"],
+                             ids=["stopped", "done_for_day"])
+    @pytest.mark.parametrize("start,chain", _STARTS,
+                             ids=[s for s, _ in _STARTS])
+    def test_never_target_resolved(self, tmp_path, status, start, chain):
+        wrote, client, replay, verdict, unchanged = run(
+            tmp_path, [(CID_A, TARGET_A, chain)],
+            {TARGET_A: found(TARGET_A, status)})
+        assert client.reads == [TARGET_A]
+        st = replay.cancel_states[CID_A]
+        assert st.state is CS.UNRESOLVED
+        assert st.state is not CS.TARGET_RESOLVED
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+        if start == "unresolved":
+            assert wrote is False and unchanged, "no self-loop row"
+            assert st.transition_count == len(chain)
+        else:
+            assert wrote is True
+            assert st.last_observation.note == "unresolved_live"
+            assert st.transition_count == len(chain) + 1
+
+    @pytest.mark.parametrize("status", ["stopped", "done_for_day"],
+                             ids=["stopped", "done_for_day"])
+    def test_blocked_until_later_final_evidence(self, tmp_path, status):
+        """
+        Start 1 reads the status: UNRESOLVED. Start 2 reads it again:
+        nothing written, still blocked. Start 3 reads `canceled`: resolved,
+        and only then does the fresh gate permit mutation.
+        """
+        d, path = build(tmp_path, [(CID_A, TARGET_A, [CS.ACKNOWLEDGED])])
+        answer = {TARGET_A: found(TARGET_A, status)}
+
+        wrote, _, replay, verdict, _ = _restart_pass(d, path, answer)
+        assert wrote is True
+        assert replay.cancel_states[CID_A].state is CS.UNRESOLVED
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+
+        wrote, _, replay, verdict, unchanged = _restart_pass(d, path, answer)
+        assert wrote is False and unchanged
+        assert replay.cancel_states[CID_A].state is CS.UNRESOLVED
+        assert verdict.eligibility is ReplayEligibility.RECONCILIATION_REQUIRED
+        assert verdict.blocking_cancel_ids == (CID_A,)
+
+        wrote, _, replay, verdict, _ = _restart_pass(
+            d, path, {TARGET_A: found(TARGET_A, "canceled")})
+        assert wrote is True
+        assert replay.cancel_states[CID_A].state is CS.TARGET_RESOLVED
+        assert replay.cancel_states[CID_A].last_observation.note == (
+            "resolved_dead")
+        assert verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE
+        assert verdict.blocking_cancel_ids == ()
 
 
 # ---------------------------------------------------------------------------

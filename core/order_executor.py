@@ -321,8 +321,18 @@ _CANCELLED_STATUSES = {"canceled", "cancelled", "expired", "replaced",
 #: and an order can resume from it. Every exclusion errs toward NOT retrying,
 #: which is the safe direction -- a missed retry costs a fill, a wrong retry
 #: costs an unintended position.
-_TERMINAL_DEAD_STATUSES = {"canceled", "cancelled", "expired", "rejected",
-                           "done_for_day", "stopped"}
+#:
+#: THE MEMBERSHIP RULE: a status belongs here only if the order cannot
+#: produce any unknown future execution. Alpaca documents exactly
+#: `canceled`, `expired` and `rejected` (with `filled`, kept separately) as
+#: "no further updates will occur for the order"; `cancelled` is a spelling
+#: alias Alpaca does not emit. `stopped` and `done_for_day` are NOT dead and
+#: were removed: Alpaca defines `stopped` as "a trade is guaranteed for the
+#: order ... but has not yet occurred", and `done_for_day` as "will not
+#: receive further updates until the next trading day". Both can still
+#: execute, so treating either as dead skipped the DELETE and authorised a
+#: replacement while the original could still fill.
+_TERMINAL_DEAD_STATUSES = {"canceled", "cancelled", "expired", "rejected"}
 
 #: F17 SLICE B. The four boundary dispositions that mean NO cancellation
 #: operation was created -- no identity, no durable record, no permit and

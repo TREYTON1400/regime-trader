@@ -54,6 +54,7 @@ from core.risk_manager import (
     TradeSignal,
 )
 from core.order_intent import IntentKind
+from core.mutation_authority import MutationAuthorityState, MutationHaltError
 from tests.conftest import entry_intent, mutation_capabilities, protected_capabilities, retry_intent
 
 
@@ -513,14 +514,15 @@ class TestReconciliation:
 
     @pytest.mark.parametrize("status", ["pending_cancel", "pending_replace",
                                         "replaced", "suspended", "accepted",
-                                        "partially_filled"])
+                                        "partially_filled", "stopped",
+                                        "done_for_day"])
     def test_06b_non_terminal_statuses_are_not_treated_as_cancelled(self,
                                                                     status):
         """
         `_CANCELLED_STATUSES` (used to stop polling) includes pending_cancel,
-        pending_replace, replaced and suspended -- none of which mean the
-        order cannot still fill. Treating them as terminal is exactly how a
-        retry double-fills.
+        pending_replace, replaced, suspended, stopped and done_for_day --
+        none of which mean the order cannot still fill. Treating them as
+        terminal is exactly how a retry double-fills.
         """
         assert status not in _TERMINAL_DEAD_STATUSES
         t = FakeTrading(reads=[("new", "10", "0"), (status, "10", "0")])
@@ -1063,3 +1065,50 @@ class TestPositiveControls:
         t = FakeTrading(reads=[("new", "10", "0"), (status, "10", "0")])
         _, t, _ = run(t)
         assert len(retries(t)) == 1, f"{status} should permit a retry"
+
+    @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
+    def test_each_documented_dead_status_authorises_a_retry(self, status):
+        """
+        FIXED LITERALS. The node above is parametrized over the production
+        set and would silently lose a case if one were dropped from it.
+        """
+        t = FakeTrading(reads=[("new", "10", "0"), (status, "10", "0")])
+        _, t, _ = run(t)
+        assert len(retries(t)) == 1, f"{status} should permit a retry"
+
+
+# ===========================================================================
+# `stopped` and `done_for_day` are NOT dead
+# ===========================================================================
+
+class TestStoppedAndDoneForDayRefuseTheReplacement:
+    """
+    Alpaca: `stopped` is guaranteed a trade that has not yet occurred;
+    `done_for_day` resumes on the next trading day. The timed-out original
+    reads the status at the pre-read, the exact lookup and the post-read,
+    so it can still execute. The whole submit path must cancel it, refuse
+    the replacement, and leave the next cycle unable to submit.
+    """
+
+    @pytest.mark.parametrize("status", ["stopped", "done_for_day"],
+                             ids=["stopped", "done_for_day"])
+    def test_cancel_attempted_and_no_replacement(self, status):
+        t = FakeTrading(reads=[(status, "10", "0")])
+        result, t, client, ex = run_ex(t)
+        assert t.cancels == [t.original_id], "exactly one protected DELETE"
+        assert retries(t) == [], f"{status} must not authorise a retry"
+        assert "cancel_unconfirmed_open" in result.message
+        assert result.order_record.status is not OrderStatus.CANCELLED
+        assert (ex._mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    @pytest.mark.parametrize("status", ["stopped", "done_for_day"],
+                             ids=["stopped", "done_for_day"])
+    def test_the_next_cycle_cannot_submit(self, status):
+        """The unresolved target blocks FUTURE mutation, not only this retry."""
+        t = FakeTrading(reads=[(status, "10", "0")])
+        _, t, _, ex = run_ex(t)
+        sent = len(t.submitted)
+        with pytest.raises(MutationHaltError):
+            ex.submit_order(signal(), decision(10.0), intent=entry_intent())
+        assert len(t.submitted) == sent, "no broker submission after revoke"

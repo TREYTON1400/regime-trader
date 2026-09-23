@@ -1559,12 +1559,15 @@ CANCEL_UUID = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 OTHER_UUID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 
 _TRUSTED_TERMINAL = ("filled", "canceled", "cancelled", "expired",
-                     "rejected", "done_for_day", "stopped")
+                     "rejected")
 #: In `_CANCELLED_STATUSES` but NOT dead. An order in `pending_cancel` can
 #: still fill and `replaced` hands its remainder to a successor, so the
-#: cancel adapter must never read them as terminal.
+#: cancel adapter must never read them as terminal. `stopped` is guaranteed
+#: a trade that has not yet occurred, and `done_for_day` resumes on the next
+#: trading day -- neither is dead either.
 _NOT_TRUSTED_TERMINAL = ("pending_cancel", "pending_replace", "replaced",
-                         "suspended", "new", "accepted", "partially_filled")
+                         "suspended", "new", "accepted", "partially_filled",
+                         "stopped", "done_for_day")
 
 
 def _lookup_result(outcome_name, *, status=None, order_id=CANCEL_UUID,
@@ -2145,8 +2148,7 @@ class TestPostReadIsTheOnlyRetryAuthority:
         assert rec.filled_qty == 10.0
 
     @pytest.mark.parametrize("status", ["canceled", "cancelled", "expired",
-                                        "rejected", "done_for_day",
-                                        "stopped"])
+                                        "rejected"])
     def test_b27_a_trusted_dead_terminal_post_read_permits_the_retry(
             self, runtime, status):
         rt, _ = runtime
@@ -2155,7 +2157,8 @@ class TestPostReadIsTheOnlyRetryAuthority:
 
     @pytest.mark.parametrize("status", ["pending_cancel", "pending_replace",
                                         "replaced", "suspended", "new",
-                                        "accepted", "partially_filled"])
+                                        "accepted", "partially_filled",
+                                        "stopped", "done_for_day"])
     def test_b28_a_still_live_post_read_refuses(self, runtime, status):
         rt, _ = runtime
         plan, _, _ = _reconcile(rt, _ReconTrading(status))
@@ -2167,6 +2170,170 @@ class TestPostReadIsTheOnlyRetryAuthority:
         plan, _, _ = _reconcile(rt, _ReconTrading(None))
         assert plan.allowed is False
         assert plan.reason == "cancel_unconfirmed_unreadable"
+
+
+# ---------------------------------------------------------------------------
+# B41-B45  `stopped` and `done_for_day` are NOT terminal
+# ---------------------------------------------------------------------------
+#
+# Alpaca documents `stopped` as "a trade is guaranteed for the order ... but
+# has not yet occurred" and `done_for_day` as "will not receive further
+# updates until the next trading day". Both were once in the dead set, which
+# skipped the DELETE and authorised a replacement while the original could
+# still execute. Every node below names its status LITERALLY rather than
+# deriving it from the production set, so putting either status back into
+# `_TERMINAL_DEAD_STATUSES` cannot silently move the expectation with it.
+
+_NOT_DEAD = pytest.mark.parametrize("status", ["stopped", "done_for_day"],
+                                    ids=["stopped", "done_for_day"])
+
+
+class _SameStatusTrading:
+    """
+    Every read of the ORIGINAL order says `status`: the pre-read, and the
+    post-read after the DELETE. Unlike `_ReconTrading`, the pre-read is not
+    forced live, so the decision to ENTER the protected cancellation is
+    exercised by the status under test too.
+
+    The DELETE snapshots the journal's record types at the moment it is
+    sent, which is what proves PREPARED was durable before the mutation.
+    """
+
+    def __init__(self, status, journal_path, *, cancel_raises=None):
+        self.status = status
+        self.path = journal_path
+        self.cancel_raises = cancel_raises
+        self.reads = 0
+        self.cancels = []
+        self.journal_at_delete = None
+
+    def get_order_by_id(self, oid):
+        self.reads += 1
+        o = _Order(oid=oid, qty="10")
+        o.status = self.status
+        return o
+
+    def cancel_order_by_id(self, oid):
+        self.journal_at_delete = [r.get("record_type")
+                                  for r in _records(self.path)]
+        self.cancels.append(oid)
+        if self.cancel_raises is not None:
+            raise self.cancel_raises
+
+
+def _cancel_states(path):
+    """`cancel_prepared`, then each cancel transition's state, in order."""
+    out = []
+    for r in _records(path):
+        if r.get("record_type") == "cancel_prepared":
+            out.append("cancel_prepared")
+        elif r.get("record_type") == "cancel_transition":
+            out.append(r["state"])
+    return out
+
+
+def _reconcile_same_status(runtime_obj, path, status, *, cancel_raises=None):
+    trading = _SameStatusTrading(status, path, cancel_raises=cancel_raises)
+    client = _ReconClient(trading)
+    client._lookup = _lookup_result("FOUND", status=status)
+    ex = _cancel_executor(runtime_obj, client=client)
+    rec = _record()
+    plan = ex._reconcile_for_retry(CANCEL_UUID, rec, 10.0)
+    return plan, rec, client, trading
+
+
+class TestStoppedAndDoneForDayAreNotTerminal:
+
+    @_NOT_DEAD
+    def test_b41_the_exact_lookup_is_active_not_terminal(self, runtime,
+                                                         status):
+        rt, _ = runtime
+        ex = _cancel_executor(rt, client=_CancelClient(
+            lookup=_lookup_result("FOUND", status=status)))
+        out = ex._cancel_target_lookup(CANCEL_UUID)
+        assert out.disposition is CancelTargetDisposition.ACTIVE
+        assert out.broker_order_id == CANCEL_UUID
+
+    @_NOT_DEAD
+    def test_b42_the_protected_cancel_sends_one_delete_after_prepared(
+            self, runtime, status):
+        """
+        NOT A NO-OP. A TERMINAL target is the one exemption that sends no
+        DELETE; these statuses must earn the cancellation instead, with
+        the durable PREPARED on disk before the request leaves.
+        """
+        rt, path = runtime
+        client = _CancelClient(lookup=_lookup_result("FOUND", status=status))
+        ex = _cancel_executor(rt, client=client)
+        outcome = ex._protected_cancel(broker_order_id=CANCEL_UUID,
+                                       symbol="SPY")
+        assert outcome.disposition is CancelDisposition.MUTATED
+        assert outcome.disposition is not CancelDisposition.TARGET_TERMINAL
+        assert outcome.state is CancelJournalState.ACKNOWLEDGED
+        assert client.cancelled == [CANCEL_UUID]
+        assert client.events.index("lookup") < client.events.index(
+            "cancel_order")
+        assert _cancel_states(path) == ["cancel_prepared", "acknowledged"]
+
+    @_NOT_DEAD
+    def test_b43_a_still_same_status_post_read_refuses_and_revokes(
+            self, runtime, status):
+        """
+        THE DOUBLE-FILL THIS SLICE CLOSES. Pre-read, exact lookup and
+        post-read all report the status. The cancellation must be entered
+        (exactly one DELETE, after a durable PREPARED), the retry refused
+        as still open, and authority revoked: the original can still
+        execute, and the next bar would otherwise submit over it.
+        """
+        rt, path = runtime
+        plan, rec, client, trading = _reconcile_same_status(rt, path, status)
+        assert trading.cancels == [CANCEL_UUID], "exactly one DELETE"
+        assert trading.journal_at_delete == ["header", "cancel_prepared"], (
+            "PREPARED must be durable before the DELETE is sent")
+        assert _cancel_states(path) == ["cancel_prepared", "acknowledged"]
+        assert plan.allowed is False
+        assert plan.already_filled is False
+        assert plan.reason == "cancel_unconfirmed_open"
+        assert rec.status is not OrderStatus.CANCELLED
+        assert rec.error == f"cancellation unconfirmed: status={status}"
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    @_NOT_DEAD
+    def test_b44_a_refused_delete_still_refuses_and_revokes(self, runtime,
+                                                            status):
+        """
+        A 422 is a recorded non-event, not proof of death. The target still
+        reads the same status, so it can still execute: refuse and revoke.
+        """
+        rt, path = runtime
+        plan, _, _, trading = _reconcile_same_status(
+            rt, path, status, cancel_raises=_Status(422))
+        assert trading.cancels == [CANCEL_UUID]
+        assert _cancel_states(path) == ["cancel_prepared", "rejected"]
+        assert plan.allowed is False
+        assert plan.reason == "cancel_unconfirmed_open"
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.REVOKED)
+
+    @_NOT_DEAD
+    def test_b45_a_later_canceled_post_read_is_the_only_release(
+            self, runtime, status):
+        """
+        Mirror control. The cancellation is entered because of the status;
+        once the venue then reports `canceled` the target IS dead, so the
+        retry is owed and authority is untouched. Proves the refusals
+        above come from the status, not from a harness that always refuses.
+        """
+        rt, _ = runtime
+        client = _ReconClient(_ReconTrading("canceled"))
+        client._lookup = _lookup_result("FOUND", status=status)
+        ex = _cancel_executor(rt, client=client)
+        plan = ex._reconcile_for_retry(CANCEL_UUID, _record(), 10.0)
+        assert client.cancelled == [CANCEL_UUID]
+        assert plan.allowed is True and plan.qty == 10.0
+        assert (rt.mutation_lease_manager.authority.state
+                is MutationAuthorityState.ALLOWED)
 
 
 # ---------------------------------------------------------------------------
