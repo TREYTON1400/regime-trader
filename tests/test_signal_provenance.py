@@ -966,15 +966,22 @@ class TestRiskReductionUnblocked:
     """
     Stale data must never trap the bot in exposure. These all run with the
     most hostile provenance available -- None -- and must still reach the
-    broker.
+    broker (or, for the local-only `modify_stop`, must still be accepted).
     """
 
     def test_32_modify_stop_available(self):
+        """
+        Still AVAILABLE under hostile provenance, but no longer a broker
+        call: the entry-order PATCH was retired and `modify_stop` tightens
+        the local record only. Availability is what this class pins.
+        """
         client = _broker_client()
         ex = _executor(client)
-        ex._order_log["t1"] = _record()
-        ex.modify_stop("SPY", 99.0)
-        assert client._trading.replace_order_by_id.called
+        record = _record()
+        ex._order_log["t1"] = record
+        assert ex.modify_stop("SPY", 99.0) is True
+        assert record.stop_loss == 99.0
+        assert not client._trading.replace_order_by_id.called
 
     def test_33_cancel_order_available(self):
         client = _broker_client()

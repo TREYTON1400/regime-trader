@@ -643,13 +643,25 @@ class TestModifyStop:
         mock_client._trading.replace_order_by_id.assert_not_called()
 
     def test_modify_stop_accepted_when_tighter(self, executor, mock_client):
-        """BUY: new_stop > current_stop → accepted, replace called."""
-        self._add_record(executor, symbol="SPY", side="buy", stop=441.0, alpaca_id="alp-1")
+        """
+        BUY: new_stop > current_stop → accepted LOCALLY, no broker call.
+
+        INVERTED, NOT DELETED. This used to assert `replace_order_by_id` was
+        called once. That PATCH targeted the entry order and was retired, so
+        acceptance now means the local record was tightened and nothing was
+        sent to the venue.
+        """
+        tid = self._add_record(executor, symbol="SPY", side="buy", stop=441.0,
+                               alpaca_id="alp-1")
         mock_client.get_position.return_value = _make_broker_position("SPY")
-        mock_client._trading.replace_order_by_id.return_value = MagicMock()
         result = executor.modify_stop("SPY", new_stop=445.0)
         assert result is True
-        mock_client._trading.replace_order_by_id.assert_called_once()
+        rec = executor._order_log[tid]
+        assert rec.stop_loss == 445.0
+        assert rec.alpaca_order_id == "alp-1"
+        mock_client._trading.replace_order_by_id.assert_not_called()
+        mock_client._trading.submit_order.assert_not_called()
+        mock_client._trading.cancel_order_by_id.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

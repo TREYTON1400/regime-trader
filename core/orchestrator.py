@@ -2159,12 +2159,16 @@ class Orchestrator:
                     old_stop = pos.stop_loss
                     # Update in-memory position directly (works after restart)
                     pos.stop_loss = new_stop
-                    # Also attempt to update via order executor (works if order record exists)
+                    # Also tighten the executor's LOCAL order record (if one
+                    # exists). This is bookkeeping only: no broker stop order
+                    # exists and none is modified -- the trailing stop is
+                    # local state, not venue-enforced protection.
                     if not self._dry_run:
                         self.order_executor.modify_stop(pos.symbol, new_stop)
                     else:
                         logger.info(
-                            "[DRY RUN] Would tighten broker stop: %s %.4f -> %.4f",
+                            "[DRY RUN] Would tighten local trailing stop: "
+                            "%s %.4f -> %.4f",
                             pos.symbol, old_stop, new_stop,
                         )
                     logger.debug(

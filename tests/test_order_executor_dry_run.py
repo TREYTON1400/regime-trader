@@ -83,7 +83,6 @@ MUTATION_BOUNDARIES = (
     # F17 Slice B: the one protected cancellation path. This is where the
     # public client DELETE is named, under the mutation lease.
     "_protected_cancel",
-    "modify_stop",
     "cancel_order",
     "cancel_order_by_id",
     "close_position",
@@ -91,6 +90,19 @@ MUTATION_BOUNDARIES = (
     "execute_rebalance",
     "cancel_all_orders",
 )
+
+# Methods that perform NO broker mutation yet deliberately keep the dry-run
+# gate, so a dry-run caller that forgot its own guard is still reported.
+# `modify_stop` moved here when its `replace_order_by_id` PATCH was retired:
+# it now tightens the local order record only, so it no longer belongs in the
+# inventory of things that CAUSE a broker mutation -- but its refusal under
+# dry-run is unchanged and is still swept below.
+LOCAL_ONLY_GATED = (
+    "modify_stop",
+)
+
+#: Everything that must refuse under dry-run.
+DRY_RUN_GATED = MUTATION_BOUNDARIES + LOCAL_ONLY_GATED
 
 READ_ONLY_METHODS = (
     "_poll_for_fill", "_finalize_fill", "get_order_status", "wait_for_fill",
@@ -348,13 +360,13 @@ def _invoke(executor, name):
 
 class TestEveryBoundaryRefusesUnderDryRun:
 
-    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    @pytest.mark.parametrize("method", DRY_RUN_GATED)
     def test_raises_dry_run_mutation_error(self, method):
         ex = _executor(dry_run=True)
         with pytest.raises(DryRunMutationError):
             _invoke(ex, method)
 
-    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    @pytest.mark.parametrize("method", DRY_RUN_GATED)
     def test_no_broker_mutation_reached(self, method):
         """
         Deliberately NOT wrapped in pytest.raises. The subject here is the
@@ -374,7 +386,7 @@ class TestEveryBoundaryRefusesUnderDryRun:
             f"{method} reached the broker under dry-run: {_mutation_calls(client)}"
         )
 
-    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    @pytest.mark.parametrize("method", DRY_RUN_GATED)
     def test_error_names_the_action(self, method):
         ex = _executor(dry_run=True)
         with pytest.raises(DryRunMutationError) as exc:
@@ -548,7 +560,7 @@ class TestRetryPathCannotBypass:
 
 class TestObservability:
 
-    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    @pytest.mark.parametrize("method", DRY_RUN_GATED)
     def test_critical_logged_for_every_boundary(self, method):
         log = MagicMock(name="TradeLogger")
         ex = _executor(dry_run=True, logger=log)
@@ -683,7 +695,7 @@ class TestLiveModeUnaffected:
         ex = _executor(dry_run=False)
         assert ex._refuse_if_dry_run("submit_order", "SPY") is None
 
-    @pytest.mark.parametrize("method", MUTATION_BOUNDARIES)
+    @pytest.mark.parametrize("method", DRY_RUN_GATED)
     def test_live_mode_never_raises_the_dry_run_error(self, method):
         ex = _executor(dry_run=False)
         try:
@@ -714,12 +726,21 @@ class TestLiveModeUnaffected:
         assert ex.cancel_all_orders() == 3
         assert client.cancel_all_orders.called
 
-    def test_live_modify_stop_reaches_broker(self):
+    def test_live_modify_stop_is_local_only(self):
+        """
+        INVERTED, NOT DELETED. This used to assert the PATCH reached the
+        broker. That PATCH targeted the ENTRY order and was retired: outside
+        dry-run `modify_stop` now tightens the local record and reaches no
+        broker mutator at either layer.
+        """
         client = _broker_client()
         ex = _executor(dry_run=False, client=client)
-        ex._order_log["t1"] = _record()
-        ex.modify_stop("SPY", 99.0)
-        assert client._trading.replace_order_by_id.called
+        record = _record()
+        ex._order_log["t1"] = record
+        assert ex.modify_stop("SPY", 99.0) is True
+        assert record.stop_loss == 99.0
+        assert _mutation_calls(client) == []
+        assert not client._mutate_once.called
 
     def test_live_close_position_reaches_broker(self):
         client = _broker_client()
@@ -851,7 +872,7 @@ class TestForgottenCallerGuardIsStillBlocked:
 
     def test_unguarded_caller_is_refused_for_every_boundary(self):
         from core.orchestrator import Orchestrator
-        for method in MUTATION_BOUNDARIES:
+        for method in DRY_RUN_GATED:
             client = _broker_client()
             orc = object.__new__(Orchestrator)
             orc._dry_run = True
@@ -1042,7 +1063,15 @@ class TestSurfaceIsComplete:
         # than adding one: `_reconcile_for_retry` stopped naming a mutator
         # and `_protected_cancel` started. An exact equality is kept so the
         # swap had to be acknowledged here.
-        assert len(derived) == 12, f"detector found {len(derived)} boundaries"
+        # ELEVEN SINCE THE TRAILING-STOP REPLACEMENT WAS RETIRED.
+        # `modify_stop` named `_trading.replace_order_by_id` against the
+        # ENTRY order; it now performs local bookkeeping only, so it left
+        # the derived set. Pinned below so a restored PATCH fails here.
+        assert len(derived) == 11, f"detector found {len(derived)} boundaries"
+        assert "modify_stop" not in derived, (
+            "modify_stop names a broker mutator again -- the retired "
+            "replace_order_by_id PATCH of the entry order has come back"
+        )
         assert "_protected_submit" in derived, (
             "detector missed the shared protected send — the one place every "
             "submit, initial and retry, now reaches the broker"

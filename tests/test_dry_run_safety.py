@@ -4,7 +4,9 @@ tests/test_dry_run_safety.py
 --mode dry-run must never mutate broker state.
 
 Two paths previously called the broker with no _dry_run guard:
-  * _update_trailing_stops -> order_executor.modify_stop  (replace_order_by_id)
+  * _update_trailing_stops -> order_executor.modify_stop  (replace_order_by_id;
+    that broker call has since been retired and modify_stop is local-only,
+    but its executor dry-run gate and this caller guard both remain)
   * shutdown               -> order_executor.cancel_all_orders
 
 These tests assert the guards exist. They FAIL against the pre-fix
@@ -45,7 +47,11 @@ MUTATING_METHODS = [
     # Slice B routed it through `_protected_cancel`, which is listed here
     # too -- reconciliation still CAUSES the cancellation, the helper is
     # where it is now named.
-    "_reconcile_for_retry", "_protected_cancel", "modify_stop",
+    "_reconcile_for_retry", "_protected_cancel",
+    # `modify_stop` no longer reaches the broker (its entry-order PATCH was
+    # retired), but it keeps its executor dry-run gate, so a dry-run caller
+    # must still never invoke it. Kept here for that caller-side sweep.
+    "modify_stop",
     "cancel_order", "cancel_all_orders", "cancel_all", "cancel_order_by_id",
     "close_position", "close_all_positions", "execute_rebalance",
 ]
@@ -96,7 +102,7 @@ def _no_mutation_called(executor):
 class TestTrailingStopsDryRun:
 
     def test_dry_run_does_not_modify_broker_stop(self):
-        """modify_stop reaches replace_order_by_id — forbidden under dry-run."""
+        """modify_stop carries a dry-run gate, so the caller must not reach it."""
         orc = _orchestrator(dry_run=True)
         orc.tracker.get_all_positions.return_value = [_position()]
         orc.market_data.get_latest_bars.return_value = _bars_that_force_a_tighter_stop()
@@ -113,7 +119,7 @@ class TestTrailingStopsDryRun:
             "tightening branch, so the guard was never exercised"
         )
         assert not orc.order_executor.modify_stop.called, (
-            "dry-run called modify_stop — this modifies a live broker order"
+            "dry-run called modify_stop — its executor dry-run gate would refuse"
         )
 
     def test_live_mode_still_modifies_stop(self):
@@ -125,7 +131,7 @@ class TestTrailingStopsDryRun:
         orc._update_trailing_stops(_regime())
 
         assert orc.order_executor.modify_stop.called, (
-            "non-dry-run must still tighten the broker stop"
+            "non-dry-run must still tighten the local order-record stop"
         )
 
     def test_dry_run_still_updates_in_memory_stop(self):
@@ -496,7 +502,12 @@ class TestMutationSurfaceHasNotDrifted:
     def test_detector_is_not_vacuous(self):
         """Positive control: an empty derivation would make the above pass."""
         derived = self._derive()
-        assert len(derived) >= 12, f"detector found only {len(derived)} boundaries"
+        # ELEVEN SINCE THE TRAILING-STOP REPLACEMENT WAS RETIRED:
+        # `modify_stop` no longer names `replace_order_by_id` and left the
+        # derived set. Pinned by name so a restored PATCH fails here rather
+        # than being absorbed by the lower bound.
+        assert len(derived) >= 11, f"detector found only {len(derived)} boundaries"
+        assert "modify_stop" not in derived, sorted(derived)
         # F17 Slice B: the protected cancellation is a broker mutator site
         # in its own right, and the detector must see it. Pinned by name so
         # the count above cannot be satisfied by some other method drifting

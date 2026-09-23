@@ -16,7 +16,6 @@ from typing import Callable, NamedTuple, Optional
 from alpaca.trading.requests import (
     LimitOrderRequest,
     MarketOrderRequest,
-    ReplaceOrderRequest,
     StopLossRequest,
     TakeProfitRequest,
 )
@@ -2088,18 +2087,33 @@ class OrderExecutor:
 
     def modify_stop(self, symbol: str, new_stop: float) -> bool:
         """
-        Tighten the stop-loss on the most recent open/filled order for *symbol*.
+        Tighten the LOCAL stop-loss on the most recent order record for *symbol*.
+
+        LOCAL BOOKKEEPING ONLY -- THIS PERFORMS NO BROKER MUTATION. It used
+        to PATCH `record.alpaca_order_id` via `replace_order_by_id`, but that
+        id is the ENTRY order: production places no protective stop leg (the
+        bracket path has no caller), so there was never a broker stop to
+        move. An accepted PATCH would instead have created a successor order
+        under a new UUID that this process discarded, escaping every F17
+        control. The mutation was retired rather than protected.
+
+        NOTHING HERE IS BROKER-ENFORCED. The stop lives in process memory,
+        does not survive restart, and no venue order backs it.
 
         Only tightening is allowed:
           BUY  orders: new_stop must be > current_stop (move stop up).
           SELL orders: new_stop must be < current_stop (move stop down).
+
+        The dry-run gate is kept so a dry-run caller that forgot its own
+        guard is still reported, exactly as before.
 
         Args:
             symbol:   Ticker symbol.
             new_stop: New stop-loss price.
 
         Returns:
-            True if modification was submitted successfully, False otherwise.
+            True if the local record was tightened, False if there is no
+            active record or the new value would widen the stop.
         """
         self._refuse_if_dry_run("modify_stop", f"{symbol} stop->{new_stop}")
 
@@ -2129,18 +2143,8 @@ class OrderExecutor:
                 )
                 return False
 
-        try:
-            self._client._trading.replace_order_by_id(
-                record.alpaca_order_id,
-                ReplaceOrderRequest(stop_price=new_stop),
-            )
-        except Exception as exc:
-            if self._logger:
-                self._logger.log_error(
-                    f"modify_stop failed for {symbol}: {exc}"
-                )
-            return False
-
+        # Local record only. `alpaca_order_id` is deliberately untouched:
+        # no broker order was replaced, so there is no successor id.
         record.modifications.append({
             "ts": datetime.utcnow().isoformat(),
             "field": "stop_loss",
