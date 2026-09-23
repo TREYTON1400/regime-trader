@@ -176,6 +176,23 @@ REVOKE_REASON_CANCEL_UNRECOGNISED_OUTCOME = (
     "a broker cancellation returned an outcome this integration does not "
     "recognise"
 )
+#: F17 IN-PROCESS OUTSTANDING-TARGET SAFETY. A cancellation was ATTEMPTED
+#: and nothing in what came back proved the target dead. THE TRIGGER IS
+#: TERMINALITY, NOT THE REQUEST. Whether a DELETE was issued, answered,
+#: refused or never sent at all is not the safety question: an order that
+#: can still fill is either proven gone or it is not. That is why this is
+#: a fourth reason and not a reuse of the ambiguous one -- an operator
+#: reading "ambiguous" looks for a DELETE whose fate is unknown, and here
+#: the DELETE's fate may be perfectly well known and still irrelevant.
+#: What is unknown is whether an order that can still fill is sitting at
+#: the venue, and this process must create no exposure that could overlap
+#: it. The wording deliberately says "attempt", so it stays true on the
+#: no-operation paths where the boundary's own pre-DELETE read ended the
+#: operation before any request existed.
+REVOKE_REASON_CANCEL_TARGET_UNRESOLVED = (
+    "a cancellation attempt did not prove its target order terminal; it "
+    "may still fill and no further exposure may be created by this process"
+)
 
 
 def _request_enum_value(value: object) -> object:
@@ -1176,6 +1193,20 @@ class OrderExecutor:
         #: Set only when a cancellation was attempted and came back
         #: ambiguous. False on every path that issued no DELETE.
         cancel_ambiguous = False
+        #: THE SAFETY TRIGGER, AND IT IS ABOUT THE TARGET. Set when a
+        #: cancellation was ATTEMPTED and the boundary's answer did not
+        #: positively establish that the target is dead. It is deliberately
+        #: NOT "a DELETE was answered": the boundary's own pre-DELETE read
+        #: can end the operation without sending anything -- ABSENT, an
+        #: inconclusive read, a permanent lookup failure -- and every one
+        #: of those leaves the order just as able to fill as an
+        #: acknowledged DELETE does. Only `TARGET_TERMINAL` is proof, and
+        #: only because it is built from an exact read whose status is in
+        #: this module's own trusted terminal sets. Every exit below that
+        #: has not since proven the target dead must revoke when this is
+        #: true: from here on an order that can still fill may be sitting
+        #: at the venue, and the next bar would otherwise submit over it.
+        target_unproven = False
 
         # If the order is still OPEN, abandon it FIRST. We have already given
         # up waiting, so cancelling is unconditionally the risk-reducing move
@@ -1212,6 +1243,18 @@ class OrderExecutor:
             # exposure R2-B3a exists to prevent. So the read still happens
             # and the evidence is still recorded; what ambiguity removes is
             # permission to act on it, enforced at the retry decision.
+            # ONE POSITIVE EXEMPTION, NAMED EXPLICITLY. Written as "is not
+            # TARGET_TERMINAL" rather than as a list of the unproven
+            # members so that a disposition added to the enum later is
+            # unproven by DEFAULT and has to be argued into the exemption,
+            # never silently inherited into it.
+            target_unproven = (
+                outcome.disposition
+                is not CancelDisposition.TARGET_TERMINAL)
+            # UNCHANGED SEMANTICS. `state` is None on every non-MUTATED
+            # disposition, so the `MUTATED` conjunct is redundant today and
+            # kept anyway: it states the precondition the AMBIGUOUS branch
+            # relies on instead of leaning on a property of another module.
             cancel_ambiguous = (
                 outcome.disposition is CancelDisposition.MUTATED
                 and outcome.state is CancelJournalState.AMBIGUOUS)
@@ -1224,7 +1267,19 @@ class OrderExecutor:
                     f"submitted (cancel_id={outcome.cancel_id})",
                     alert=True)
 
-            order = self._read_order(alpaca_id)
+            # AN UNEXPECTED RAISE HERE STILL LEAVES AN UNPROVEN TARGET. The
+            # reader itself swallows broker errors, so this catches the
+            # unforeseen -- and authority is revoked BEFORE the exception
+            # continues on its way, because the caller above logs and the
+            # next bar would otherwise submit under authority nothing has
+            # re-justified. The original exception is re-raised unchanged;
+            # the halt applies to FUTURE mutation, not to this failure.
+            try:
+                order = self._read_order(alpaca_id)
+            except BaseException:
+                if target_unproven and not cancel_ambiguous:
+                    self._revoke_for_unresolved_cancel_target()
+                raise
             if order is None:
                 # AMBIGUITY IS THE STRONGER REASON, so it is the one
                 # recorded. "Could not re-read" and "the venue may hold a
@@ -1245,6 +1300,12 @@ class OrderExecutor:
                     "cancellation ambiguous: authority revoked"
                     if cancel_ambiguous
                     else "cancellation unconfirmed: order unreadable")
+                # AMBIGUITY ALREADY REVOKED, under the lease. This is the
+                # other half: a cancellation was attempted, nothing proved
+                # the target dead, and the read that was supposed to settle
+                # it failed.
+                if target_unproven and not cancel_ambiguous:
+                    self._revoke_for_unresolved_cancel_target()
                 return _RetryPlan(reason=reason)
             status = _alpaca_status_str(order)
 
@@ -1264,6 +1325,8 @@ class OrderExecutor:
                 f"status={status})",
                 alert=True)
             record.error = "reconciliation failed: unusable quantities"
+            if target_unproven and not cancel_ambiguous:
+                self._revoke_for_unresolved_cancel_target()
             return _RetryPlan(reason="unusable_quantities")
 
         if filled > order_qty:
@@ -1275,6 +1338,8 @@ class OrderExecutor:
                 alert=True)
             record.filled_qty = filled
             record.error = "reconciliation failed: filled_qty exceeds qty"
+            if target_unproven and not cancel_ambiguous:
+                self._revoke_for_unresolved_cancel_target()
             return _RetryPlan(filled_qty=filled, order_qty=order_qty,
                               reason="filled_exceeds_qty")
 
@@ -1321,6 +1386,19 @@ class OrderExecutor:
                 f"cancel_error={cancel_error})",
                 alert=True)
             record.error = f"cancellation unconfirmed: status={status}"
+            # THE CASE THIS SLICE EXISTS FOR. A cancellation was attempted,
+            # nothing proved the target dead, and the exact read above shows
+            # it still capable of filling. It does not matter whether the
+            # venue acknowledged a DELETE, refused one, or the boundary's
+            # pre-DELETE read ended the operation before one was sent --
+            # the order can still execute either way. Refusing THIS retry
+            # was already correct and is not enough: the process stays
+            # alive, the next bar computes its allocation from FILLED
+            # positions, sees the same gap, and submits again while the old
+            # order can still execute. Revoking is what makes that
+            # impossible.
+            if target_unproven:
+                self._revoke_for_unresolved_cancel_target()
             return _RetryPlan(filled_qty=filled, order_qty=order_qty,
                               reason="cancel_unconfirmed_open")
 
@@ -2538,6 +2616,39 @@ class OrderExecutor:
                 % " or ".join(missing)
             )
         return boundary, lease_manager
+
+    def _revoke_for_unresolved_cancel_target(self) -> None:
+        """
+        Halt this process's mutation authority: a cancelled order may live.
+
+        WHY THE ATTRIBUTE AND NOT `_require_cancel_capabilities`. This runs
+        only after `_protected_cancel` returned, which means that gate has
+        already passed and both capabilities exist. Calling it again would
+        add a second caller to a census that exists to prove exactly one
+        method holds those capabilities, and would buy nothing.
+
+        FAIL CLOSED IF THERE IS NOTHING TO REVOKE. A missing lease manager
+        here is an invariant violation, not a condition to shrug at: the
+        one thing that must never happen is an executor that could not
+        revoke carrying on as though it had. Refusing is the honest answer
+        and matches what a missing capability already does one layer up.
+
+        ONE-WAY, AND NO RE-ARM. `revoke` is the existing primitive; nothing
+        in this class can restore authority, and recovery is a restart
+        whose fresh replay decides. Note that until the settled-cancel
+        journal slice lands, that restart does NOT yet re-examine an
+        ACKNOWLEDGED or REJECTED cancellation -- see the deferred debt.
+        """
+        lease_manager = self._mutation_lease_manager
+        if lease_manager is None:
+            raise ProtectedSubmissionError(
+                "a cancellation left its target unproven and this executor "
+                "holds no mutation lease manager, so mutation authority "
+                "cannot be revoked. Refusing rather than continuing with "
+                "authority this process can no longer justify."
+            )
+        lease_manager.authority.revoke(
+            reason=REVOKE_REASON_CANCEL_TARGET_UNRESOLVED)
 
     @staticmethod
     def _cancel_error_note(outcome) -> Optional[str]:
