@@ -17,7 +17,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, NamedTuple, Optional
 
 import pandas as pd
 from rich.console import Console
@@ -144,6 +144,77 @@ def _validate_max_bars_without_data(value: object) -> int:
             f"failure had been observed."
         )
     return value
+
+
+
+# ---------------------------------------------------------------------------
+# Circuit-breaker L1: narrow capabilities handed to the risk-off worker and
+# the position tracker. Module-level on purpose: a closure built here captures
+# ONLY what it names, never the Orchestrator.
+# ---------------------------------------------------------------------------
+
+#: How long teardown waits for the risk-off worker before refusing to close
+#: the mutation runtime under it.
+RISK_WORKER_STOP_TIMEOUT_SECONDS: float = 5.0
+
+
+class WorkerNotQuiescentError(RuntimeError):
+    """
+    The risk-off worker could not be confirmed stopped, so the mutation
+    runtime (journal session and writer) it may still use was NOT closed.
+    """
+
+
+class _AccountEquity(NamedTuple):
+    """The one account fact the risk-off worker needs."""
+
+    equity: object
+
+
+def _exact_equity_reader(client) -> "Callable[[], _AccountEquity]":
+    """
+    A zero-argument, READ-ONLY exact account-equity reader for the worker.
+
+    The worker refuses bound methods, so `client.get_account` is never
+    handed over. This closure performs the read and returns only the
+    equity, unvalidated -- the worker validates it and refuses anything
+    that is not finite and positive. It performs no mutation.
+    """
+    read_account = client.get_account
+
+    def read_account_equity() -> _AccountEquity:
+        return _AccountEquity(equity=getattr(read_account(), "equity", None))
+
+    return read_account_equity
+
+
+def _trip_acceptor_for(coordinator) -> "Callable[[], object]":
+    """
+    The worker's only trip capability: "durably accept the pending trip".
+
+    A plain function rather than the coordinator's bound method, so the
+    worker is never handed the coordinator -- and through it the journal
+    writer -- as a receiver.
+    """
+    accept = coordinator.accept_pending_trip
+
+    def accept_pending_trip():
+        return accept()
+
+    return accept_pending_trip
+
+
+def _risk_nudge_for(worker) -> "Callable[[], None]":
+    """
+    The tracker's only risk capability: "please evaluate soon".
+
+    A plain function rather than `worker.nudge` itself, so the tracker is
+    not handed the worker object as a bound receiver.
+    """
+    def risk_nudge() -> None:
+        worker.nudge()
+
+    return risk_nudge
 
 
 class Orchestrator:
@@ -286,6 +357,14 @@ class Orchestrator:
         self._session_start_time: datetime = datetime.now()
         self._trades_this_session: int = 0
         self._cb_events_this_session: int = 0
+        # Circuit-breaker L1. The ONE risk-off worker (sole breaker
+        # evaluator), the bar-thread halt-observation latch, and a one-slot
+        # cell through which the worker reads the regime label for the
+        # breaker's diagnostic `was_hmm_wrong` without holding this object.
+        self._risk_worker = None
+        self._risk_trip_coordinator = None
+        self._cb_halt_alerted: bool = False
+        self._regime_label_cell: list = [""]
         self._regime_distribution: dict[str, int] = {}
         self._last_retrain_date: Optional[datetime.date] = None  # type: ignore[valid-type]
 
@@ -458,10 +537,33 @@ class Orchestrator:
         from core.order_executor import OrderExecutor
         from core.position_tracker import PositionTracker
         from core.alerts import AlertManager
+        from core.risk_off_worker import RiskOffWorker, baseline_store_for
+        from core.risk_trip_coordinator import (
+            RiskTripCoordinator,
+            trip_store_for,
+        )
         from core.dashboard import TerminalDashboard
 
         # 4. Remaining subsystems (order matters — circuit_breaker first)
         self.circuit_breaker = CircuitBreaker(self.config)
+
+        # CIRCUIT-BREAKER L2-B: THE ONE TRIP OWNER, AND THE DURABLE HALT.
+        # Built on the SAME breaker and the SAME verified journal session, and
+        # built FIRST: a replayed accepted trip restores the breaker to HALTED
+        # here, before the worker, the risk manager or any thread exists, so
+        # nothing can admit new exposure against a durably halted account.
+        self._risk_trip_coordinator = self._build_risk_trip_coordinator(
+            RiskTripCoordinator, trip_store_for)
+
+        # CIRCUIT-BREAKER L1: THE SOLE EVALUATOR, BUILT BEFORE ANY THREAD.
+        # Constructed here -- after the breaker exists and the journal was
+        # verified SAFE, before the tracker's stream starts -- so a
+        # construction failure refuses startup with nothing running. It is
+        # STARTED only at the end of this method, once every dependency it
+        # reads is in place. There is no fallback evaluator: a worker that
+        # cannot be built is a startup failure.
+        self._risk_worker = self._build_risk_worker(RiskOffWorker,
+                                                    baseline_store_for)
 
         self.market_data = MarketData(
             self.client,
@@ -490,7 +592,9 @@ class Orchestrator:
 
         self.tracker = PositionTracker(
             self.client,
-            circuit_breaker=self.circuit_breaker,
+            # L1: the tracker no longer evaluates the breaker; a fill only
+            # nudges the risk-off worker to evaluate promptly.
+            risk_nudge=_risk_nudge_for(self._risk_worker),
             config=self.config,
             logger=self._trade_logger,
         )
@@ -604,11 +708,129 @@ class Orchestrator:
         self._session_start_equity = self.tracker.get_portfolio_value()
         self._session_start_time = datetime.now()
 
+        # 10. START THE RISK-OFF WORKER, LAST. Every dependency it reads --
+        # the verified journal session, the breaker, the account reader --
+        # exists now. A start failure is a startup safety failure: it
+        # propagates, `_startup` releases the runtime (stopping the worker
+        # first), and no trading loop begins.
+        try:
+            self._risk_worker.start()
+        except Exception as exc:
+            raise RuntimeError(
+                f"refusing to start: the risk-off worker failed to start "
+                f"({type(exc).__name__}). There is no fallback breaker "
+                f"evaluator.") from exc
+
         self._components_initialized = True
         logger.warning(
             "System online | session=%s equity=%.2f",
             self.session_id, self._session_start_equity,
         )
+
+    def _build_risk_trip_coordinator(self, coordinator_cls, store_factory):
+        """
+        Construct the ONE trip coordinator and restore any durable halt.
+
+        The store is the mutation runtime's own session writer and replay --
+        no second journal, no side file -- or, in dry-run, an ephemeral store
+        seeded from that replay. A replayed accepted trip is applied to the
+        shared breaker before this returns.
+
+        Raises:
+            RuntimeError: no runtime, or construction or restore failed.
+                Startup refuses.
+        """
+        runtime = getattr(self, "_mutation_runtime", None)
+        if runtime is None:
+            raise RuntimeError(
+                "refusing to start: no mutation runtime is retained, so the "
+                "risk trip coordinator has no verified journal.")
+        try:
+            coordinator = coordinator_cls(
+                circuit_breaker=self.circuit_breaker,
+                store=store_factory(runtime.session, dry_run=self._dry_run))
+            coordinator.restore_durable_halt()
+        except Exception as exc:
+            raise RuntimeError(
+                f"refusing to start: the risk trip coordinator could not be "
+                f"built or could not restore the durable halt "
+                f"({type(exc).__name__}).") from exc
+        return coordinator
+
+    def _build_risk_worker(self, worker_cls, store_factory):
+        """
+        Construct the ONE risk-off worker over the SAME verified journal.
+
+        The baseline store comes from the mutation runtime's own session --
+        the replay that was just verified and the writer that owns the
+        journal's sequence -- never from a second journal or a side file.
+        In dry-run the store is ephemeral and seeded read-only, per the
+        worker's own contract.
+
+        The worker receives narrow callables only: an exact-equity reader
+        closing over the client's read method, a clock, and a regime-label
+        reader closing over a one-slot cell. Never the client, the executor
+        or this Orchestrator.
+
+        Raises:
+            RuntimeError: no runtime, or construction failed. Startup
+                refuses; nothing was started.
+        """
+        runtime = getattr(self, "_mutation_runtime", None)
+        if runtime is None:
+            raise RuntimeError(
+                "refusing to start: no mutation runtime is retained, so the "
+                "risk-off worker has no verified journal for its baselines.")
+        coordinator = getattr(self, "_risk_trip_coordinator", None)
+        if coordinator is None:
+            raise RuntimeError(
+                "refusing to start: no risk trip coordinator exists, so a "
+                "breaker trip could not be durably accepted.")
+        label_cell = self._regime_label_cell
+        try:
+            store = store_factory(runtime.session, dry_run=self._dry_run)
+            return worker_cls(
+                account_reader=_exact_equity_reader(self.client),
+                baseline_store=store,
+                circuit_breaker=self.circuit_breaker,
+                trip_acceptor=_trip_acceptor_for(coordinator),
+                clock=lambda: datetime.now(timezone.utc),
+                regime_label=lambda: label_cell[0] or "",
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"refusing to start: the risk-off worker could not be "
+                f"constructed ({type(exc).__name__}). There is no fallback "
+                f"breaker evaluator.") from exc
+
+    def _stop_risk_worker(self) -> bool:
+        """
+        Stop the risk-off worker and report whether it is QUIESCENT.
+
+        True when there is no worker, or the worker confirmed QUIESCENT
+        (never started, or thread dead with nothing in flight). False for
+        anything else -- still alive after the timeout, a failing stop, or
+        an answer that is not QUIESCENT -- because only a confirmed stop may
+        let the runtime close. Safe to call repeatedly: the worker's
+        admission stays closed, so a late fill nudge is refused.
+        """
+        from core.risk_off_worker import WorkerStopResult
+        worker = getattr(self, "_risk_worker", None)
+        if worker is None:
+            return True
+        try:
+            result = worker.stop(RISK_WORKER_STOP_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logger.critical("risk-off worker stop failed (%s); treating it "
+                            "as NOT quiescent.", type(exc).__name__)
+            return False
+        if result is not WorkerStopResult.QUIESCENT:
+            logger.critical(
+                "risk-off worker is NOT quiescent after %.1fs (%s); the "
+                "mutation runtime will not be closed under it.",
+                RISK_WORKER_STOP_TIMEOUT_SECONDS, result)
+            return False
+        return True
 
     def _release_mutation_runtime(self) -> None:
         """
@@ -628,6 +850,10 @@ class Orchestrator:
         error level, because a journal that would not close is worth
         knowing about even when it is not the headline.
 
+        THE ONE EXCEPTION IS A LIVE RISK WORKER: `WorkerNotQuiescentError`
+        is raised, the runtime is neither closed nor forgotten, and on the
+        startup path the original failure rides along as `__context__`.
+
         `MutationRuntime.close()` is itself idempotent, so a second call
         here is a no-op rather than something to guard against.
 
@@ -638,6 +864,15 @@ class Orchestrator:
         HERE would abort the rest of shutdown. The same reason
         `AlpacaClient.account_identity` reads `_account_id` this way.
         """
+        # THE WORKER STOPS FIRST: it appends risk baselines through this
+        # runtime's writer. A worker not confirmed QUIESCENT keeps the
+        # runtime open and fails the release -- this is the one close site,
+        # so every teardown path inherits the barrier.
+        if not self._stop_risk_worker():
+            raise WorkerNotQuiescentError(
+                "refusing to close the mutation runtime: the risk-off worker "
+                "is still running (an account read may be in flight). The "
+                "journal stays open; shutdown did NOT complete.")
         runtime = getattr(self, "_mutation_runtime", None)
         if runtime is None:
             self._mutation_runtime = None
@@ -1652,6 +1887,9 @@ class Orchestrator:
 
             old_label = self._current_regime_label
             self._current_regime_label = regime.label
+            label_cell = getattr(self, "_regime_label_cell", None)
+            if label_cell is not None:
+                label_cell[0] = regime.label
             self._current_regime_confidence = regime.probability
             self._current_regime_asof = regime_asof
 
@@ -1786,59 +2024,42 @@ class Orchestrator:
             # 6. Update trailing stops
             self._update_trailing_stops(regime)
 
-            # 7. Circuit breaker evaluation
+            # 7. CIRCUIT-BREAKER OBSERVATION ONLY (circuit-breaker L1).
+            #
+            # The bar thread no longer EVALUATES the breaker: the risk-off
+            # worker is the sole evaluator, from exact account equity and
+            # durable baselines. The old step computed drawdown from the
+            # tracker's startup-only equity and, on a trip, called
+            # `close_all_positions` directly -- an unprotected liquidation
+            # that is retired here and deliberately NOT replaced until the
+            # protected liquidation path exists.
+            #
+            # A halt already stops new strategy exposure through the
+            # existing checks (signal validation, the crypto path). This
+            # step only reports the halt once, and it does NOT consume the
+            # worker's trip latch: that is reserved for the future sole
+            # liquidation consumer.
             try:
-                equity = self.tracker.get_portfolio_value()
-                snap_obj = self.tracker.get_snapshot()
-                daily_start = snap_obj.get("daily_start", 0.0) if isinstance(snap_obj, dict) else 0.0
-
-                # Use tracker internals via get_snapshot dict
-                tracker_snap = self.tracker.snapshot()
-                daily_pnl = tracker_snap.get("daily_pnl", 0.0)
-                peak = self.tracker.get_peak_equity()
-
-                if peak > 0 and equity > 0:
-                    daily_start_eq = equity - daily_pnl
-                    daily_dd = daily_pnl / max(daily_start_eq, 1e-10)
-
-                    # Approximate weekly figures from tracker snapshot
-                    portfolio_snap = self.tracker.get_snapshot()
-                    weekly_pnl_val = (
-                        portfolio_snap.weekly_pnl
-                        if hasattr(portfolio_snap, "weekly_pnl")
-                        else 0.0
-                    )
-                    weekly_start_eq = equity - weekly_pnl_val
-                    weekly_dd = weekly_pnl_val / max(weekly_start_eq, 1e-10)
-                    peak_dd = (equity - peak) / max(peak, 1e-10)
-
-                    prev_halted = self.circuit_breaker.is_halted()
-                    self.circuit_breaker.evaluate(daily_dd, weekly_dd, peak_dd, regime.label)
-
-                    if self.circuit_breaker.is_halted() and not prev_halted:
-                        self._cb_events_this_session += 1
-                        logger.critical(
-                            "Circuit breaker triggered: %s | daily=%.2f%% peak=%.2f%%",
-                            self.circuit_breaker.status.value,
-                            daily_dd * 100, peak_dd * 100,
-                        )
-                        try:
-                            self.alert_manager.circuit_breaker_triggered(
-                                reason=self.circuit_breaker.status.value,
-                                drawdown=peak_dd,
-                            )
-                        except Exception:
-                            pass
-
-                        if not self._dry_run:
-                            try:
-                                self.order_executor.close_all_positions(
-                                    reason="circuit_breaker"
-                                )
-                            except Exception as exc:
-                                logger.error("close_all_positions failed: %s", exc)
+                if (self.circuit_breaker.is_halted()
+                        and not getattr(self, "_cb_halt_alerted", False)):
+                    self._cb_halt_alerted = True
+                    self._cb_events_this_session += 1
+                    status = self.circuit_breaker.status.value
+                    logger.critical(
+                        "Circuit breaker HALTED: %s. New strategy exposure "
+                        "is blocked; no automatic liquidation is performed "
+                        "in this build.", status)
+                    try:
+                        # History is a read; the trip latch is untouched.
+                        history = self.circuit_breaker.get_history()
+                        drawdown = (history[-1].get("peak_dd", 0.0)
+                                    if history else 0.0)
+                        self.alert_manager.circuit_breaker_triggered(
+                            reason=status, drawdown=drawdown)
+                    except Exception:
+                        pass
             except Exception as exc:
-                logger.warning("Circuit breaker evaluation error: %s", exc)
+                logger.warning("Circuit breaker observation error: %s", exc)
 
             # 8. Weekly retrain check
             self._check_weekly_retrain()
@@ -2294,6 +2515,13 @@ class Orchestrator:
                 self.tracker.stop()
             except Exception as exc:
                 logger.debug("tracker.stop error: %s", exc)
+
+        # 4b. Stop the risk-off worker (L1). After the tracker, so no new
+        # fill nudges arrive; before the runtime closes below. Not raising
+        # here keeps the exposure-reducing cancel below running;
+        # `_release_mutation_runtime` re-checks and refuses to close under
+        # a worker that is still alive.
+        self._stop_risk_worker()
 
         # 5. Cancel pending orders (NOT close positions)
         if self.order_executor is not None and not self._dry_run:

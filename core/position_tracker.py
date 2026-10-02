@@ -115,7 +115,7 @@ class PositionTracker:
     def __init__(
         self,
         client,
-        circuit_breaker=None,
+        risk_nudge: "Optional[Callable[[], None]]" = None,
         config: Optional[dict] = None,
         logger=None,
         canonicalize: "Optional[Callable[[str], str]]" = None,
@@ -123,7 +123,14 @@ class PositionTracker:
         """
         Args:
             client:          AlpacaClient instance.
-            circuit_breaker: Optional CircuitBreaker for drawdown gating.
+            risk_nudge:      Optional zero-argument callable invoked once per
+                             fill to request a prompt risk evaluation. Its
+                             ONLY power is "please evaluate soon": the
+                             tracker no longer evaluates the circuit breaker
+                             itself (circuit-breaker L1) -- the risk-off
+                             worker is the sole evaluator, reading exact
+                             account equity rather than this tracker's
+                             startup-only `_equity`.
             config:          Full app config dict; reads from config['broker'].
             logger:          Optional logger; falls back to stdlib if None.
             canonicalize:    Optional symbol canonicalizer (R2-B7). Defaults
@@ -134,7 +141,7 @@ class PositionTracker:
                              function with no config.
         """
         self._client = client
-        self._circuit_breaker = circuit_breaker
+        self._risk_nudge = risk_nudge
         self._logger = logger if logger is not None else logging.getLogger(__name__)
 
         # Pull reconnect params from config['broker'] or top-level config
@@ -621,21 +628,17 @@ class PositionTracker:
                     )
                 self._positions[symbol] = new_pos
 
-            # Snapshot for circuit-breaker evaluation (must hold lock for reads)
-            equity = self._equity
-            daily_start = self._daily_start_equity
-            weekly_start = self._weekly_start_equity
-            peak = self._peak_equity
-
-        # Circuit-breaker check outside the lock (cb.evaluate is not thread-unsafe)
-        if self._circuit_breaker is not None and peak > 0:
-            daily_dd = (equity - daily_start) / max(daily_start, 1e-10)
-            weekly_dd = (equity - weekly_start) / max(weekly_start, 1e-10)
-            peak_dd = (equity - peak) / max(peak, 1e-10)
-            self._circuit_breaker.evaluate(
-                daily_dd, weekly_dd, peak_dd,
-                regime_label=self._current_regime,
-            )
+        # A fill may have moved equity: ask the risk-off worker to evaluate
+        # promptly. ONE nudge per fill, outside the lock, never an
+        # evaluation here -- the worker coalesces nudges and reads exact
+        # account equity itself. A failing nudge must not break the stream.
+        if self._risk_nudge is not None:
+            try:
+                self._risk_nudge()
+            except Exception as exc:
+                self._logger.warning(
+                    "PositionTracker: risk nudge raised: %s", exc
+                )
 
         # Fire fill callbacks
         for cb in list(self._fill_callbacks):

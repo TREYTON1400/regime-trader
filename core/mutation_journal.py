@@ -63,11 +63,20 @@ from core.mutation_journal_record import (
     CancelPreparedRecord,
     CancelTransitionRecord,
     JournalMode,
+    EMPTY_RISK_BASELINES,
     PreparedRecord,
+    RiskBaselineRecord,
+    RiskTripAcceptedRecord,
     TransitionRecord,
+    apply_risk_baseline,
+    risk_baseline_successor_error,
+    risk_trip_successor_error,
     serialize_cancel_prepared,
     serialize_cancel_transition,
     serialize_prepared,
+    serialize_risk_baseline,
+    serialize_risk_trip_accepted,
+    risk_trip_key_material,
     serialize_transition,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA
@@ -90,6 +99,8 @@ __all__ = [
     "HEADER_SEQ",
     "FIRST_RECORD_SEQ",
     "account_fingerprint",
+    "risk_trip_source_key",
+    "require_risk_trip_key_matches",
     "default_journal_path",
     "canonical_bytes",
     "payload_checksum",
@@ -263,6 +274,30 @@ def account_fingerprint(mode: JournalMode, account_id: str) -> str:
         )
     material = f"{FINGERPRINT_DOMAIN}|{mode.value}|{account_id}".encode("utf-8")
     return hashlib.sha256(material).hexdigest()[:FINGERPRINT_HEX_LENGTH]
+
+
+def risk_trip_source_key(**facts: Any) -> str:
+    """
+    The deterministic source-trip key: SHA-256 of the canonical bytes of
+    `risk_trip_key_material(**facts)`. Same facts, same key, in any
+    process; no `hash()`, no randomness, no `trip_seq`.
+    """
+    return hashlib.sha256(canonical_bytes(
+        risk_trip_key_material(**facts))).hexdigest()
+
+
+def require_risk_trip_key_matches(record: RiskTripAcceptedRecord) -> None:
+    """Raise unless *record*'s key is the digest of its own trip facts."""
+    expected = risk_trip_source_key(
+        account_fingerprint=record.account_fingerprint, mode=record.mode,
+        status=record.status, daily_dd=record.daily_dd,
+        weekly_dd=record.weekly_dd, peak_dd=record.peak_dd,
+        trip_at=record.trip_at)
+    if record.source_trip_key != expected:
+        raise MutationJournalError(
+            "the accepted trip's source_trip_key is not the digest of the "
+            "trip facts it carries; a key cannot be stated independently "
+            "of them.")
 
 
 def default_journal_path(mode: JournalMode,
@@ -501,7 +536,9 @@ class MutationJournalWriter:
 
     def __init__(self, *, path: str, mode: JournalMode, fingerprint: str,
                  fd: int, next_seq: int,
-                 cancel_states: Optional[Mapping[str, Any]] = None) -> None:
+                 cancel_states: Optional[Mapping[str, Any]] = None,
+                 risk_baselines: Any = None,
+                 risk_trip: Optional[RiskTripAcceptedRecord] = None) -> None:
         self._path = path
         self._mode = mode
         self._fingerprint = fingerprint
@@ -524,6 +561,17 @@ class MutationJournalWriter:
                 target_broker_order_id=replayed.target_broker_order_id,
                 state=replayed.state,
             )
+        # RISK BASELINES, HYDRATED THE SAME WAY AND FOR THE SAME REASON. A
+        # writer that did not know the current peak would accept a lower
+        # one, and replay refuses to read a peak that moves down. The
+        # replayed value is an immutable NamedTuple, so holding it is not
+        # aliasing mutable state.
+        self._risk_baselines = (risk_baselines if risk_baselines is not None
+                                else EMPTY_RISK_BASELINES)
+        # THE UNRESOLVED ACCEPTED RISK TRIP, IF ANY -- hydrated the same way.
+        # A writer that did not know one exists would append a second, and
+        # replay refuses to read a journal holding two.
+        self._risk_trip: Optional[RiskTripAcceptedRecord] = risk_trip
 
     # -- introspection -------------------------------------------------
 
@@ -648,7 +696,9 @@ class MutationJournalWriter:
     @classmethod
     def _adopt(cls, *, path: str, mode: JournalMode, fingerprint: str,
                fd: int, next_seq: int,
-               cancel_states: Optional[Mapping[str, Any]] = None
+               cancel_states: Optional[Mapping[str, Any]] = None,
+               risk_baselines: Any = None,
+               risk_trip: Optional[RiskTripAcceptedRecord] = None
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -687,7 +737,8 @@ class MutationJournalWriter:
                 f"{next_seq!r}."
             )
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
-                   next_seq=next_seq, cancel_states=cancel_states)
+                   next_seq=next_seq, cancel_states=cancel_states,
+                   risk_baselines=risk_baselines, risk_trip=risk_trip)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1316,6 +1367,92 @@ class MutationJournalWriter:
             target_broker_order_id=current.target_broker_order_id,
             state=record.state,
         )
+
+    def append_risk_baseline_at_next_seq(
+            self, record: RiskBaselineRecord) -> RiskBaselineRecord:
+        """
+        Append one durable circuit-breaker risk baseline at the next seq.
+
+        ATOMIC FORM ONLY. There is deliberately no exact-sequence primitive
+        for this family: nothing needs to choose a baseline's sequence, and
+        every extra append method is surface the scope census must pin.
+
+        THE SUCCESSOR RULE IS THE RECORD LAYER'S, NOT A COPY. The writer
+        refuses exactly what replay would refuse -- a second INITIAL, a
+        session or week that does not move forward, a peak that does not
+        rise -- because appending one would durably create a journal no
+        process can read back.
+
+        A BASELINE IS NOT MUTATION DEBT, and nothing here touches cancel or
+        submission state. Returns the durable record.
+
+        Raises:
+            JournalRecordError: malformed record, from the serializer.
+            MutationJournalError: writer not ready, wrong journal context, or
+                a successor replay would reject. Journal untouched, writer
+                stays READY.
+            JournalDurabilityError: write or barrier failed; writer POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_risk_baseline(record)
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="risk baseline",
+            )
+            error = risk_baseline_successor_error(self._risk_baselines,
+                                                  record)
+            if error is not None:
+                raise MutationJournalError(
+                    f"risk baseline refused before any byte was written: "
+                    f"{error}")
+            self._append_payload_locked(payload, record.seq)
+            # Durable first, then remembered -- the cancel family's order.
+            self._risk_baselines = apply_risk_baseline(self._risk_baselines,
+                                                       record)
+            return record
+
+    def append_risk_trip_accepted_at_next_seq(
+            self, record: RiskTripAcceptedRecord) -> RiskTripAcceptedRecord:
+        """
+        Durably accept one circuit-breaker trip at the next seq.
+
+        ATOMIC FORM ONLY, like the baseline family. The successor rule is the
+        record layer's `risk_trip_successor_error`, the one replay applies:
+        while an accepted trip is unresolved -- and nothing resolves one yet
+        -- any second record is refused, identical or not.
+
+        NOT MUTATION DEBT, and nothing here touches submission, cancel or
+        baseline state. Returns the durable record.
+
+        Raises:
+            JournalRecordError: malformed record, from the serializer.
+            MutationJournalError: writer not ready, wrong journal context, or
+                an accepted trip already exists. Journal untouched, writer
+                stays READY.
+            JournalDurabilityError: write or barrier failed; writer POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_risk_trip_accepted(record)
+            require_risk_trip_key_matches(record)
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="accepted risk trip",
+            )
+            error = risk_trip_successor_error(self._risk_trip, record)
+            if error is not None:
+                raise MutationJournalError(
+                    f"accepted risk trip refused before any byte was "
+                    f"written: {error}")
+            self._append_payload_locked(payload, record.seq)
+            # Durable first, then remembered.
+            self._risk_trip = record
+            return record
 
     def _require_journal_context(self, *, mode: JournalMode,
                                  fingerprint: str, what: str) -> None:

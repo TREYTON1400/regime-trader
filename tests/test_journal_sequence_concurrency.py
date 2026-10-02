@@ -754,6 +754,13 @@ class TestProductionCallerCensus:
         "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
         "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
                                                  "cancel_reconciler.py"},
+        # Circuit-breaker L0: the risk-off worker's durable baseline store
+        # is the ONE caller of the baseline append. It is not a mutation
+        # boundary and gains none of the four methods above.
+        "append_risk_baseline_at_next_seq": {"risk_off_worker.py"},
+        # Circuit-breaker L2-B: the trip coordinator's journal store is the
+        # ONE caller of the accepted-trip append. Not a mutation boundary.
+        "append_risk_trip_accepted_at_next_seq": {"risk_trip_coordinator.py"},
     }
 
     def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
@@ -793,10 +800,15 @@ class TestProductionCallerCensus:
             "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
             "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
                                                      "cancel_reconciler.py"},
+            "append_risk_baseline_at_next_seq": {"risk_off_worker.py"},
+            "append_risk_trip_accepted_at_next_seq": {
+                "risk_trip_coordinator.py"},
         }
         for method in ("append_prepared_at_next_seq",
                        "append_transition_at_next_seq",
-                       "append_cancel_prepared_at_next_seq"):
+                       "append_cancel_prepared_at_next_seq",
+                       "append_risk_baseline_at_next_seq",
+                       "append_risk_trip_accepted_at_next_seq"):
             assert len(self.ATOMIC_CALLERS[method]) == 1, method
         assert len(
             self.ATOMIC_CALLERS["append_cancel_transition_at_next_seq"]) == 2
@@ -862,6 +874,8 @@ class TestProductionCallerCensus:
                     users.append(f.name)
         assert sorted(set(users)) == ["cancel_boundary.py",
                                       "cancel_reconciler.py",
+                                      "risk_off_worker.py",
+                                      "risk_trip_coordinator.py",
                                       "submission_boundary.py"], users
         assert users.count("submission_boundary.py") == 2, (
             "exactly two drafts: the PREPARED record and the transition")
@@ -870,6 +884,14 @@ class TestProductionCallerCensus:
         assert users.count("cancel_reconciler.py") == 1, (
             "exactly one draft: the outcome. The reconciler never OPENS a "
             "cancellation, so a second here would be a real widening")
+        # Circuit-breaker L0: the baseline store builds ONE draft kind, the
+        # risk-baseline record, and nothing else.
+        assert users.count("risk_off_worker.py") == 1, (
+            "exactly one draft: the risk baseline")
+        # Circuit-breaker L2-B: the coordinator builds ONE draft kind, the
+        # accepted-trip record.
+        assert users.count("risk_trip_coordinator.py") == 1, (
+            "exactly one draft: the accepted risk trip")
 
     def test_the_defining_module_only_defines_it(self):
         tree = ast.parse(pathlib.Path(

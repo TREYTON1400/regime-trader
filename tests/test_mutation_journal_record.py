@@ -1580,9 +1580,16 @@ class TestNotWired:
         # consumer here that cannot name `CancelPreparedRecord` at all.
         # Describing an existing cancellation and opening a new one stay
         # different powers.
+        # CIRCUIT-BREAKER L0 ADDS THE RISK-OFF WORKER, THE SEVENTH. It builds
+        # risk-BASELINE records only -- no submission and no cancellation
+        # symbol -- and imports no client: it reads equity through an
+        # injected callable and cannot reach a broker mutator.
+        # CIRCUIT-BREAKER L2-B ADDS THE TRIP COORDINATOR, THE EIGHTH. It
+        # builds accepted-risk-trip records only and holds no client.
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
-                          "cancel_boundary", "cancel_reconciler"}, (
+                          "cancel_boundary", "cancel_reconciler",
+                          "risk_off_worker", "risk_trip_coordinator"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

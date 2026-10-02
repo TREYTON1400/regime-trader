@@ -13,12 +13,18 @@ import logging
 import collections
 from enum import Enum
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import requests
 from dotenv import load_dotenv
 
 from alpaca.trading.client import TradingClient
+from alpaca.trading.models import (
+    ClosePositionResponse,
+    FailedClosePositionDetails,
+    Order,
+)
+from pydantic import ValidationError as _SDKValidationError
 from alpaca.trading.requests import GetOrdersRequest
 from alpaca.trading.enums import QueryOrderStatus
 from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
@@ -525,6 +531,129 @@ class _TimeoutSession(requests.Session):
 # ---------------------------------------------------------------------------
 # AlpacaClient
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Bulk close-all (207 multi-status) response
+# ---------------------------------------------------------------------------
+
+class LiquidationResponseError(RuntimeError):
+    """
+    The bulk close-all answer as a whole could not be understood.
+
+    Always raised AFTER the DELETE was sent, so it never means "nothing
+    happened": the broker may have cancelled orders and closed positions.
+    """
+
+
+class CloseOutcome(Enum):
+    """What one per-position entry of a 207 answer established."""
+
+    #: 2xx, an `Order` body, and every identity invariant held.
+    SUCCEEDED = "succeeded"
+    #: Non-2xx with a `FailedClosePositionDetails` body: that position's
+    #: close was definitively refused.
+    FAILED = "failed"
+    #: Anything else. NEVER a success, and never silently dropped.
+    MALFORMED = "malformed"
+
+
+class ClosePositionResult(NamedTuple):
+    """
+    One normalised per-position result. Bounded fields only.
+
+    No broker message text is kept -- `FailedClosePositionDetails.message`
+    is free text and has no place in state a later durable record may be
+    built from. `reason` is a fixed token, set only for MALFORMED.
+    """
+
+    outcome: CloseOutcome
+    symbol: Optional[str]
+    http_status: Optional[int]
+    #: Canonical uuid text of the close order. SUCCEEDED only.
+    order_id: Optional[str] = None
+    #: `FailedClosePositionDetails.code`. FAILED only.
+    failure_code: Optional[int] = None
+    #: Fixed malformation token. MALFORMED only.
+    reason: Optional[str] = None
+
+
+def _canonical_uuid_text(value: object) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _parse_close_entry(entry: object) -> ClosePositionResult:
+    """
+    Classify one 207 entry. SUCCESS requires EVERY invariant; any doubt is
+    MALFORMED, which a caller must treat as "outcome unknown", not success.
+    """
+    def malformed(reason, symbol=None, status=None):
+        return ClosePositionResult(CloseOutcome.MALFORMED, symbol, status,
+                                   reason=reason)
+
+    if isinstance(entry, dict):
+        # Raw-data mode hands back plain dicts; validate them the same way.
+        try:
+            entry = ClosePositionResponse.model_validate(entry)
+        except _SDKValidationError:
+            return malformed("entry_validation_failed")
+    if not isinstance(entry, ClosePositionResponse):
+        return malformed("unexpected_entry_type")
+
+    symbol = entry.symbol if isinstance(entry.symbol, str) \
+        and entry.symbol.strip() else None
+    status = entry.status
+    if isinstance(status, bool) or not isinstance(status, int):
+        return malformed("missing_status", symbol)
+    body = entry.body
+
+    if 200 <= status < 300:
+        if not isinstance(body, Order):
+            return malformed("success_status_without_order", symbol, status)
+        order_id = _canonical_uuid_text(entry.order_id)
+        if order_id is None:
+            return malformed("missing_order_id", symbol, status)
+        body_id = _canonical_uuid_text(getattr(body, "id", None))
+        if body_id is None:
+            return malformed("missing_body_order_id", symbol, status)
+        if order_id != body_id:
+            return malformed("order_id_mismatch", symbol, status)
+        if symbol is None or body.symbol != symbol:
+            # Exact equality, no canonicalisation: the client holds no symbol
+            # map, and a mismatch it cannot explain must not become success.
+            return malformed("symbol_mismatch", symbol, status)
+        return ClosePositionResult(CloseOutcome.SUCCEEDED, symbol, status,
+                                   order_id=order_id)
+
+    if not isinstance(body, FailedClosePositionDetails):
+        return malformed("failure_status_without_details", symbol, status)
+    code = body.code if isinstance(body.code, int) \
+        and not isinstance(body.code, bool) else None
+    return ClosePositionResult(CloseOutcome.FAILED, symbol, status,
+                               failure_code=code)
+
+
+def parse_close_all_response(response: object
+                             ) -> "tuple[ClosePositionResult, ...]":
+    """
+    Normalise a `close_all_positions` answer. PURE.
+
+    Every entry yields exactly one result, in order; none is dropped. An
+    empty list is valid and yields an empty tuple -- it does NOT establish
+    that the account is flat. Anything that is not a list raises
+    `LiquidationResponseError`.
+    """
+    if not isinstance(response, (list, tuple)):
+        raise LiquidationResponseError(
+            f"the bulk close-all answer is a {type(response).__name__}, not a "
+            f"list; the broker may already have acted")
+    return tuple(_parse_close_entry(entry) for entry in response)
+
 
 class AlpacaClient:
     """
@@ -2035,20 +2164,42 @@ class AlpacaClient:
     # Liquidation
     # ------------------------------------------------------------------
 
-    def liquidate_all(self) -> list[dict]:
+    def liquidate_all(self) -> "tuple[ClosePositionResult, ...]":
         """
-        Close all open positions at market price.
+        Close all open positions at market price: ONE bulk DELETE attempt.
+
+        `DELETE /v2/positions?cancel_orders=true` through `_mutate_once`, so
+        at most one broker attempt with no retry at any layer. The venue
+        cancels open orders first and then closes each position; its 207
+        multi-status answer is one `ClosePositionResponse` per position.
+
+        THE RESPONSE IS PARSED, NEVER CONVERTED AS AN ORDER. The previous
+        body passed each `ClosePositionResponse` to `_order_to_dict`, which
+        reads `order.id` -- an attribute that model does not have -- so every
+        non-empty liquidation raised AFTER the DELETE had been sent. See
+        `parse_close_all_response` for the per-entry rules.
 
         Returns:
-            List of resulting order dicts.
+            One `ClosePositionResult` per response entry. An EMPTY tuple is a
+            valid answer and says nothing about whether the account is flat.
+
+        Raises:
+            LiquidationResponseError: the SDK could not validate the answer,
+                or it was not a list. RAISED AFTER THE REQUEST WAS SENT: the
+                broker may already have acted.
+            Whatever `_mutate_once` raises, untranslated.
         """
         self._rate_limit()
-        response = self._mutate_once(
-            self._trading.close_all_positions, cancel_orders=True
-        )
-        if response is None:
-            return []
-        return [self._order_to_dict(o) for o in response]
+        try:
+            response = self._mutate_once(
+                self._trading.close_all_positions, cancel_orders=True
+            )
+        except _SDKValidationError as exc:
+            raise LiquidationResponseError(
+                "the bulk close-all answer failed SDK validation after the "
+                "request was sent; the broker may already have acted"
+            ) from exc
+        return parse_close_all_response(response)
 
     # ------------------------------------------------------------------
     # Market data

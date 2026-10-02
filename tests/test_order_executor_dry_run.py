@@ -34,6 +34,7 @@ import pytest
 from tests.conftest import (canonical_trade_id,
                             protected_capabilities)
 
+from core.alpaca_client import ClosePositionResult, CloseOutcome
 from core.order_executor import (
     DryRunMutationError,
     OrderExecutor,
@@ -714,7 +715,9 @@ class TestLiveModeUnaffected:
     def test_live_circuit_breaker_close_all_positions_reaches_broker(self):
         """The emergency liquidation path must be untouched."""
         client = _broker_client()
-        client.liquidate_all.return_value = [{"symbol": "SPY"}]
+        client.liquidate_all.return_value = (ClosePositionResult(
+            CloseOutcome.SUCCEEDED, "SPY", 200,
+            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d"),)
         ex = _executor(dry_run=False, client=client)
         ex.close_all_positions(reason="circuit_breaker")
         assert client.liquidate_all.called

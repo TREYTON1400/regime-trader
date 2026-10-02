@@ -37,6 +37,7 @@ import pytest
 from tests.conftest import canonical_trade_id, mutation_capabilities, protected_capabilities
 
 from core.data_freshness import StaleMarketDataError, StaleRegimeError
+from core.alpaca_client import ClosePositionResult, CloseOutcome
 from core.order_executor import (
     DryRunMutationError,
     OrderExecutor,
@@ -1010,15 +1011,20 @@ class TestRiskReductionUnblocked:
         assert client._trading.submit_order.called
 
     def test_37_close_all_positions_available(self):
+        # L1: `liquidate_all` returns normalised results, not order dicts.
         client = _broker_client()
-        client.liquidate_all.return_value = [{"symbol": "SPY"}]
+        client.liquidate_all.return_value = (ClosePositionResult(
+            CloseOutcome.SUCCEEDED, "SPY", 200,
+            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d"),)
         ex = _executor(client)
         ex.close_all_positions(reason="circuit_breaker")
         assert client.liquidate_all.called
 
     def test_38_circuit_breaker_liquidation_available(self):
         client = _broker_client()
-        client.liquidate_all.return_value = [{"symbol": "SPY"}]
+        client.liquidate_all.return_value = (ClosePositionResult(
+            CloseOutcome.SUCCEEDED, "SPY", 200,
+            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d"),)
         ex = _executor(client, now=datetime(2030, 1, 1, tzinfo=UTC))
         ex.close_all_positions(reason="circuit_breaker")
         assert client.liquidate_all.called, (

@@ -992,8 +992,10 @@ class TestMutationPathCensus:
             ("alpaca_client.py", "liquidate_all", "_mutate_once"),
             # reachable, exposure-REDUCING
             ("orchestrator.py", "shutdown", "cancel_all_orders"),
-            ("orchestrator.py", "_on_bar", "close_all_positions"),
             ("order_executor.py", "cancel_all_orders", "cancel_all_orders"),
+            # latent since circuit-breaker L1: the bar thread's direct
+            # breaker liquidation was RETIRED, so this has no production
+            # caller until the protected liquidation path exists.
             ("order_executor.py", "close_all_positions", "liquidate_all"),
             # the gated submission funnel's own entry points
             ("orchestrator.py", "_on_bar", "submit_order"),

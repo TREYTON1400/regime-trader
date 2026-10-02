@@ -167,6 +167,26 @@ __all__ = [
     "deserialize_cancel_prepared",
     "serialize_cancel_transition",
     "deserialize_cancel_transition",
+    # -- risk-baseline durable record (circuit-breaker L0) -------------------
+    "RiskBaselineKind",
+    "RiskBaselineOrigin",
+    "RISK_BASELINE_KEYS",
+    "RiskBaselineRecord",
+    "RiskBaselineState",
+    "EMPTY_RISK_BASELINES",
+    "iso_week_key",
+    "risk_baseline_successor_error",
+    "apply_risk_baseline",
+    "serialize_risk_baseline",
+    "deserialize_risk_baseline",
+    # -- accepted risk trip: the durable halt (circuit-breaker L2-B) ---------
+    "RiskTripStatus",
+    "RISK_TRIP_ACCEPTED_KEYS",
+    "RiskTripAcceptedRecord",
+    "risk_trip_key_material",
+    "risk_trip_successor_error",
+    "serialize_risk_trip_accepted",
+    "deserialize_risk_trip_accepted",
 ]
 
 
@@ -2134,4 +2154,524 @@ def deserialize_cancel_transition(
             mapping["last_observation"]),
     )
     _validate_cancel_transition(record)
+    return record
+
+
+# ===========================================================================
+# RISK-BASELINE DURABLE RECORD (circuit-breaker L0)
+# ===========================================================================
+#
+# WHAT THIS IS. The circuit breaker measures drawdown against three
+# reference equities -- the start of the NYSE session, the start of the
+# trading week and the high-water mark. Until now those lived only in
+# `PositionTracker` memory, were never refreshed after startup, and (except
+# the weekly one, via the advisory snapshot) were forgotten on restart, so
+# the breaker could not see an intra-session loss at all. These records make
+# the three baselines durable risk state, bound to the journal's account and
+# mode like every other record in the file.
+#
+# WHAT THIS IS NOT. A baseline is NOT mutation debt. It describes no broker
+# request, owes no reconciliation and never contributes to
+# `RECONCILIATION_REQUIRED`: a journal holding only baselines replays exactly
+# as safe as one holding none. It is also not a breaker HALT -- durable halt
+# records are a later slice and deliberately absent here.
+#
+# ONE FAMILY, THREE KINDS, AND EACH KIND MOVES ONE WAY ONLY. A session
+# baseline may only be replaced by one for a strictly LATER session, a week
+# baseline by one for a strictly later week, and the peak only by a strictly
+# HIGHER equity. The rule is a pure function below, shared verbatim by the
+# writer (which refuses to append a successor replay would reject) and by
+# replay (which refuses to read one), so the two can never disagree about
+# what a well-formed history looks like.
+#
+# THE FIRST RECORD OF EACH KIND IS LABELLED `initial`, AND THAT LABEL IS THE
+# COVERAGE DISCLOSURE. A baseline is the first ACCEPTED exact account reading
+# of its period, which is not necessarily the period's open: the first-ever
+# initialisation can happen mid-session, and losses before that reading are
+# not covered. Nothing here backfills or invents historical equity.
+
+
+class RiskBaselineKind(Enum):
+    """Which reference equity a baseline record establishes."""
+
+    #: First accepted exact account-equity reading of an NYSE session.
+    SESSION_START = "session_start"
+    #: First accepted exact reading of the first observed session of an
+    #: NYSE trading week.
+    WEEK_START = "week_start"
+    #: A new high-water mark: strictly above every earlier peak record.
+    PEAK = "peak"
+
+
+class RiskBaselineOrigin(Enum):
+    """Why a baseline record was written. Diagnostic AND validated."""
+
+    #: The first record of its kind in this journal. Coverage starts HERE;
+    #: losses before this reading are not measured.
+    INITIAL = "initial"
+    #: A session or week baseline for a strictly later period.
+    ROLLOVER = "rollover"
+    #: A peak record strictly above the previous peak.
+    ADVANCE = "advance"
+
+
+_RISK_ORIGINS_FOR_KIND = {
+    RiskBaselineKind.SESSION_START: frozenset({RiskBaselineOrigin.INITIAL,
+                                               RiskBaselineOrigin.ROLLOVER}),
+    RiskBaselineKind.WEEK_START: frozenset({RiskBaselineOrigin.INITIAL,
+                                            RiskBaselineOrigin.ROLLOVER}),
+    RiskBaselineKind.PEAK: frozenset({RiskBaselineOrigin.INITIAL,
+                                      RiskBaselineOrigin.ADVANCE}),
+}
+
+
+RISK_BASELINE_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "kind", "origin", "session", "week",
+    "equity", "account_fingerprint", "mode", "observed_at", "seq",
+})
+
+
+class RiskBaselineRecord(NamedTuple):
+    """
+    One durable reference equity for the circuit breaker.
+
+    `session` and `week` are the NYSE session in which the reading was
+    accepted and that session's ISO week. For a PEAK they are context only;
+    for SESSION_START and WEEK_START they are the identity of the period the
+    baseline governs. `week` is always derived from `session`, never stated
+    independently, and a record whose two disagree is refused.
+    """
+
+    journal_schema: int
+    kind: RiskBaselineKind
+    origin: RiskBaselineOrigin
+    session: _datetime.date
+    week: str
+    equity: float
+    account_fingerprint: str
+    mode: "JournalMode"
+    observed_at: _datetime.datetime
+    seq: int
+
+
+class RiskBaselineState(NamedTuple):
+    """The latest durable baseline of each kind, or None if none exists."""
+
+    session_start: Optional[RiskBaselineRecord] = None
+    week_start: Optional[RiskBaselineRecord] = None
+    peak: Optional[RiskBaselineRecord] = None
+
+
+EMPTY_RISK_BASELINES = RiskBaselineState()
+
+_BASELINE_FIELD = {
+    RiskBaselineKind.SESSION_START: "session_start",
+    RiskBaselineKind.WEEK_START: "week_start",
+    RiskBaselineKind.PEAK: "peak",
+}
+
+
+def iso_week_key(session: _datetime.date) -> str:
+    """
+    The trading-week identity of *session*: its ISO year and week.
+
+    ZERO-PADDED SO STRING ORDER IS CHRONOLOGICAL ORDER, which is what lets
+    the successor rule compare weeks as text. NYSE weeks run Monday to
+    Friday, so an ISO week (Monday start) never splits one.
+    """
+    if not isinstance(session, _datetime.date) or isinstance(
+            session, _datetime.datetime):
+        raise JournalRecordError(
+            f"session must be a datetime.date, got {session!r}.")
+    year, week, _ = session.isocalendar()
+    return f"{year:04d}-W{week:02d}"
+
+
+def _require_equity(value: object) -> float:
+    """
+    Require a finite, strictly positive account equity, or raise.
+
+    `bool` is refused before anything else because it is an `int` subclass.
+    Zero is refused too: a zero baseline makes every drawdown undefined, and
+    silently storing one would disarm the breaker it exists to arm.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise JournalRecordError(
+            f"equity must be a real number, got {value!r} of type "
+            f"{type(value).__name__}.")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0.0:
+        raise JournalRecordError(
+            f"equity must be finite and strictly positive, got {value!r}.")
+    return number
+
+
+def _parse_session(value: object) -> _datetime.date:
+    if type(value) is not str:
+        raise JournalRecordError(
+            f"session must be ISO date text, got {value!r}.")
+    try:
+        parsed = _datetime.date.fromisoformat(value)
+    except ValueError:
+        raise JournalRecordError(
+            f"session {value!r} is not an ISO date.") from None
+    if parsed.isoformat() != value:
+        raise JournalRecordError(
+            f"session {value!r} is not the canonical ISO spelling.")
+    return parsed
+
+
+def _validate_risk_baseline(record: "RiskBaselineRecord") -> None:
+    """Validate every field of a risk-baseline record, or raise."""
+    if not isinstance(record, RiskBaselineRecord):
+        raise JournalRecordError(
+            f"record must be a RiskBaselineRecord, got {type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_member(record.kind, RiskBaselineKind, "kind")
+    _require_member(record.origin, RiskBaselineOrigin, "origin")
+    if record.origin not in _RISK_ORIGINS_FOR_KIND[record.kind]:
+        raise JournalRecordError(
+            f"origin {record.origin.value} is not valid for a "
+            f"{record.kind.value} baseline.")
+    if record.week != iso_week_key(record.session):
+        raise JournalRecordError(
+            f"week {record.week!r} is not the ISO week of session "
+            f"{record.session.isoformat()} ({iso_week_key(record.session)}).")
+    _require_equity(record.equity)
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_utc(record.observed_at, "observed_at")
+    _require_positive_int(record.seq, "seq")
+
+
+def risk_baseline_successor_error(state: "RiskBaselineState",
+                                  record: "RiskBaselineRecord"
+                                  ) -> Optional[str]:
+    """
+    Why *record* cannot follow *state*, or None if it can. PURE.
+
+    THE ONE-WAY RULES, IN ONE PLACE:
+
+      * the first record of a kind must be INITIAL, and only the first;
+      * SESSION_START may follow only for a strictly later session;
+      * WEEK_START may follow only for a strictly later week;
+      * PEAK may follow only with a strictly higher equity -- which is also
+        what refuses a duplicate identical peak.
+
+    A regression in any of these is not "the newer record wins": it means
+    the clock, the calendar or the equity feed disagrees with history, and
+    the honest answer is to refuse rather than let the breaker's reference
+    move backwards.
+    """
+    current = getattr(state, _BASELINE_FIELD[record.kind])
+    if current is None:
+        if record.origin is not RiskBaselineOrigin.INITIAL:
+            return (f"the first {record.kind.value} baseline must be "
+                    f"'initial', got {record.origin.value!r}.")
+        return None
+    if record.origin is RiskBaselineOrigin.INITIAL:
+        return (f"a {record.kind.value} baseline already exists (seq "
+                f"{current.seq}); a second 'initial' is refused.")
+    if record.kind is RiskBaselineKind.SESSION_START:
+        if not record.session > current.session:
+            return (f"session baseline for {record.session.isoformat()} "
+                    f"does not follow {current.session.isoformat()}.")
+    elif record.kind is RiskBaselineKind.WEEK_START:
+        if not record.week > current.week:
+            return (f"week baseline for {record.week} does not follow "
+                    f"{current.week}.")
+    else:
+        if not record.equity > current.equity:
+            return (f"peak {record.equity!r} does not exceed the current "
+                    f"peak {current.equity!r}; the high-water mark only "
+                    f"moves up.")
+    return None
+
+
+def apply_risk_baseline(state: "RiskBaselineState",
+                        record: "RiskBaselineRecord") -> "RiskBaselineState":
+    """Return *state* with *record* applied, or raise if it cannot follow."""
+    error = risk_baseline_successor_error(state, record)
+    if error is not None:
+        raise JournalRecordError(error)
+    return state._replace(**{_BASELINE_FIELD[record.kind]: record})
+
+
+def serialize_risk_baseline(record: "RiskBaselineRecord") -> dict:
+    """Render a risk-baseline record as JSON-compatible primitives."""
+    _validate_risk_baseline(record)
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "risk_baseline",
+        "kind": record.kind.value,
+        "origin": record.origin.value,
+        "session": record.session.isoformat(),
+        "week": record.week,
+        "equity": float(record.equity),
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "observed_at": record.observed_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_risk_baseline(
+        mapping: Mapping[str, Any]) -> "RiskBaselineRecord":
+    """Rebuild a `RiskBaselineRecord` from stored primitives. Exact keys."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored risk_baseline record must be a mapping, got "
+            f"{type(mapping).__name__}.")
+    if mapping.get("record_type") != "risk_baseline":
+        raise JournalRecordError(
+            f"record_type must be 'risk_baseline', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, RISK_BASELINE_KEYS, "risk_baseline")
+    record = RiskBaselineRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        kind=_enum_from_value(mapping["kind"], RiskBaselineKind, "kind"),
+        origin=_enum_from_value(mapping["origin"], RiskBaselineOrigin,
+                                "origin"),
+        session=_parse_session(mapping["session"]),
+        week=mapping["week"],
+        equity=_require_equity(mapping["equity"]),
+        account_fingerprint=_require_account_fingerprint(
+            mapping["account_fingerprint"]),
+        mode=_require_paper_mode(
+            _enum_from_value(mapping["mode"], JournalMode, "mode")),
+        observed_at=_parse_utc(mapping["observed_at"], "observed_at"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+    )
+    _validate_risk_baseline(record)
+    return record
+
+
+# ===========================================================================
+# ACCEPTED RISK TRIP -- THE FIRST DURABLE HALT (circuit-breaker L2-B)
+# ===========================================================================
+#
+# WHAT THIS IS. A `risk_trip_accepted` record says: the circuit breaker
+# latched a trip into a HALTED status, and that trip was DURABLY ACCEPTED as
+# a risk-halt obligation before anything consumed it. While one is
+# unresolved the account is durably halted for risk purposes: replay restores
+# the breaker to the recorded HALTED status on every restart.
+#
+# WHAT THIS IS NOT. It is not broker mutation debt and never contributes to
+# `RECONCILIATION_REQUIRED`. It does not say a liquidation was attempted,
+# that positions are flat, that orders were cancelled, or that anything was
+# reconciled. It authorises no broker call. Later slices own those facts.
+#
+# AT MOST ONE, AND NOTHING RESOLVES IT YET. There is no resolution record in
+# this slice, so the only valid durable states are "no accepted trip" and
+# "one unresolved accepted trip". A second record -- identical or not -- is
+# refused by the same pure rule in the writer and in replay.
+#
+# THE SOURCE TRIP KEY IDENTIFIES THE IN-MEMORY TRIP, NOT A JOURNAL ROW. It is
+# a digest, computed by the storage layer, over `risk_trip_key_material`: the
+# trip's immutable facts and the journal's provenance. It deliberately
+# excludes `trip_seq` (a per-process counter that restarts at 1) and the
+# journal `seq` (a row position). The writer and replay both require the
+# stored key to equal the digest of the record's own facts.
+
+
+class RiskTripStatus(Enum):
+    """
+    The HALTED statuses a trip can be accepted for.
+
+    Mirrors the HALTED members of `risk_manager.CircuitBreakerStatus` by
+    VALUE (a test pins the two together). Defined here rather than imported
+    because the record layer must not depend on the breaker. CLEAR and the
+    REDUCED statuses are not trips and are not representable.
+    """
+
+    HALTED_DAILY = "halted_daily"
+    HALTED_WEEKLY = "halted_weekly"
+    HALTED_PEAK = "halted_peak"
+
+
+RISK_TRIP_ACCEPTED_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "source_trip_key", "status",
+    "daily_dd", "weekly_dd", "peak_dd", "trip_at", "trip_seq",
+    "account_fingerprint", "mode", "accepted_at", "seq",
+})
+
+_SOURCE_TRIP_KEY_VERSION: str = "risk-trip-source-key-v1"
+_SOURCE_TRIP_KEY_HEX_LENGTH: int = 64
+
+
+class RiskTripAcceptedRecord(NamedTuple):
+    """
+    One durably accepted circuit-breaker trip.
+
+    `trip_at` is the trip's own latch time (`TripEvent.at`, epoch seconds)
+    and part of its identity. `trip_seq` is DIAGNOSTIC ONLY. `accepted_at`
+    is when the acceptance was written.
+    """
+
+    journal_schema: int
+    source_trip_key: str
+    status: RiskTripStatus
+    daily_dd: float
+    weekly_dd: float
+    peak_dd: float
+    trip_at: float
+    trip_seq: int
+    account_fingerprint: str
+    mode: "JournalMode"
+    accepted_at: _datetime.datetime
+    seq: int
+
+
+def _require_drawdown(value: object, field: str) -> float:
+    """
+    Require a drawdown in the breaker's domain: a finite fraction in
+    (-1, 0]. Gains are clamped to 0 upstream, and equity is positive, so a
+    loss can approach but never reach -100%. `bool` is refused first.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise JournalRecordError(
+            f"{field} must be a real number, got {value!r}.")
+    number = float(value)
+    if not math.isfinite(number) or not (-1.0 < number <= 0.0):
+        raise JournalRecordError(
+            f"{field} must be a finite drawdown in (-1, 0], got {value!r}.")
+    return number
+
+
+def _require_trip_time(value: object) -> float:
+    if isinstance(value, bool) or type(value) is not float:
+        raise JournalRecordError(
+            f"trip_at must be an exact float of epoch seconds, got "
+            f"{value!r}.")
+    if not math.isfinite(value) or value <= 0.0:
+        raise JournalRecordError(
+            f"trip_at must be finite and positive, got {value!r}.")
+    return value
+
+
+def risk_trip_key_material(*, account_fingerprint: str, mode: "JournalMode",
+                           status: RiskTripStatus, daily_dd: float,
+                           weekly_dd: float, peak_dd: float,
+                           trip_at: float) -> dict:
+    """
+    The exact facts that identify one latched in-memory trip. PURE.
+
+    The account fingerprint, the exact journal mode, the HALTED status, the
+    three drawdowns and the latch time, with every float rendered by
+    `float.hex()` -- exact and free of decimal rounding. `trip_seq` is
+    deliberately NOT an input. The storage layer
+    (`mutation_journal.risk_trip_source_key`) digests this; this module
+    picks no digest.
+    """
+    _require_account_fingerprint(account_fingerprint)
+    _require_member(mode, JournalMode, "mode")
+    _require_member(status, RiskTripStatus, "status")
+    return {
+        "v": _SOURCE_TRIP_KEY_VERSION,
+        "account_fingerprint": account_fingerprint,
+        "mode": mode.value,
+        "status": status.value,
+        "daily_dd": _require_drawdown(daily_dd, "daily_dd").hex(),
+        "weekly_dd": _require_drawdown(weekly_dd, "weekly_dd").hex(),
+        "peak_dd": _require_drawdown(peak_dd, "peak_dd").hex(),
+        "trip_at": _require_trip_time(trip_at).hex(),
+    }
+
+
+def _validate_risk_trip_accepted(record: "RiskTripAcceptedRecord") -> None:
+    """Validate every field. The key's SHAPE here; its digest in storage."""
+    if not isinstance(record, RiskTripAcceptedRecord):
+        raise JournalRecordError(
+            f"record must be a RiskTripAcceptedRecord, got "
+            f"{type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_member(record.status, RiskTripStatus, "status")
+    for field in ("daily_dd", "weekly_dd", "peak_dd"):
+        _require_drawdown(getattr(record, field), field)
+    _require_trip_time(record.trip_at)
+    _require_positive_int(record.trip_seq, "trip_seq")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_utc(record.accepted_at, "accepted_at")
+    _require_positive_int(record.seq, "seq")
+    key = record.source_trip_key
+    if isinstance(key, bool) or type(key) is not str \
+            or len(key) != _SOURCE_TRIP_KEY_HEX_LENGTH \
+            or any(c not in "0123456789abcdef" for c in key):
+        raise JournalRecordError(
+            f"source_trip_key must be {_SOURCE_TRIP_KEY_HEX_LENGTH} "
+            f"lower-case hex characters, got {key!r}.")
+
+
+def risk_trip_successor_error(current: Optional["RiskTripAcceptedRecord"],
+                              record: "RiskTripAcceptedRecord"
+                              ) -> Optional[str]:
+    """
+    Why *record* cannot follow *current*, or None if it can. PURE.
+
+    Shared verbatim by the writer and by replay. With no resolution record
+    in this slice, an unresolved accepted trip admits no successor at all:
+    a duplicate of the same trip is a second physical claim, and a
+    different trip would be a second concurrent obligation.
+    """
+    if current is None:
+        return None
+    if current.source_trip_key == record.source_trip_key:
+        return (f"the same source trip is already accepted (seq "
+                f"{current.seq}); a duplicate acceptance is refused.")
+    return (f"an unresolved accepted risk trip already exists (seq "
+            f"{current.seq}); a second, different accepted trip is refused.")
+
+
+def serialize_risk_trip_accepted(record: "RiskTripAcceptedRecord") -> dict:
+    """Render an accepted-trip record as JSON-compatible primitives."""
+    _validate_risk_trip_accepted(record)
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "risk_trip_accepted",
+        "source_trip_key": record.source_trip_key,
+        "status": record.status.value,
+        "daily_dd": float(record.daily_dd),
+        "weekly_dd": float(record.weekly_dd),
+        "peak_dd": float(record.peak_dd),
+        "trip_at": record.trip_at,
+        "trip_seq": record.trip_seq,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "accepted_at": record.accepted_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_risk_trip_accepted(
+        mapping: Mapping[str, Any]) -> "RiskTripAcceptedRecord":
+    """Rebuild a `RiskTripAcceptedRecord` from stored primitives. Exact keys."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored risk_trip_accepted record must be a mapping, got "
+            f"{type(mapping).__name__}.")
+    if mapping.get("record_type") != "risk_trip_accepted":
+        raise JournalRecordError(
+            f"record_type must be 'risk_trip_accepted', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, RISK_TRIP_ACCEPTED_KEYS, "risk_trip_accepted")
+    record = RiskTripAcceptedRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        source_trip_key=mapping["source_trip_key"],
+        status=_enum_from_value(mapping["status"], RiskTripStatus, "status"),
+        daily_dd=_require_drawdown(mapping["daily_dd"], "daily_dd"),
+        weekly_dd=_require_drawdown(mapping["weekly_dd"], "weekly_dd"),
+        peak_dd=_require_drawdown(mapping["peak_dd"], "peak_dd"),
+        trip_at=_require_trip_time(mapping["trip_at"]),
+        trip_seq=_require_positive_int(mapping["trip_seq"], "trip_seq"),
+        account_fingerprint=_require_account_fingerprint(
+            mapping["account_fingerprint"]),
+        mode=_require_paper_mode(
+            _enum_from_value(mapping["mode"], JournalMode, "mode")),
+        accepted_at=_parse_utc(mapping["accepted_at"], "accepted_at"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+    )
+    _validate_risk_trip_accepted(record)
     return record

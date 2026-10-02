@@ -2356,17 +2356,37 @@ class OrderExecutor:
             message=f"close_position: fill not confirmed within 60s (reason={reason})",
         )
 
-    def close_all_positions(self, reason: str = "circuit_breaker") -> list:
+    def close_all_positions(self, reason: str = "circuit_breaker") -> tuple:
         """
-        Close all open positions via liquidate_all(), then verify.
+        LEGACY bulk liquidation: ONE `liquidate_all` attempt, results returned.
 
-        Args:
-            reason: Human-readable reason (logged at WARNING level).
+        NO PRODUCTION CALLER. The circuit-breaker trip no longer calls this
+        (circuit-breaker L1); the protected liquidation path that will own
+        a trip is a later slice. This method is kept as a thin, gated
+        wrapper so that path has a correct primitive to build on.
+
+        ORDER OF REFUSALS, all before any broker contact:
+          1. dry-run -- the existing executor backstop, first as always;
+          2. PAPER provenance -- a temporary defence-in-depth gate, because
+             fixing the 207 parser made this method work, and a directly
+             constructed executor over a live client must not gain a
+             functioning bulk liquidation before the protected path exists.
+
+        WHAT IT NO LONGER DOES:
+          * build `OrderRecord`s -- liquidation orders are not strategy
+            entries, their fabricated side/stop values polluted
+            `_find_active_record`, and `_order_log` is not durable evidence;
+          * sleep-poll positions for 60 s on the calling thread --
+            verification belongs to read-only reconciliation, outside any
+            mutation critical section.
 
         Returns:
-            List of FillResult objects — one per closure order.
+            The normalised per-position results from `liquidate_all`. Only
+            `CloseOutcome.SUCCEEDED` entries are accepted closes; an empty
+            tuple says nothing about whether the account is flat.
         """
         self._refuse_if_dry_run("close_all_positions", f"(reason={reason})")
+        self._require_paper_for_liquidation()
 
         log = logging.getLogger(__name__)
         log.warning("close_all_positions triggered: reason=%s", reason)
@@ -2376,60 +2396,33 @@ class OrderExecutor:
                 f"close_all_positions: reason={reason}"
             )
 
-        raw_orders = self._client.liquidate_all()
-
-        # Build preliminary FillResult list from the broker response
-        results: list[FillResult] = []
-        for raw in raw_orders:
-            symbol = raw.get("symbol", "unknown")
-            alpaca_id = raw.get("id", "")
-            status_str = str(raw.get("status", "")).lower()
-            trade_id = self._generate_trade_id()
-
-            filled = status_str in _FILLED_STATUSES
-            record = OrderRecord(
-                trade_id=trade_id,
-                symbol=symbol,
-                side=str(raw.get("side", "sell")),
-                order_type="market",
-                qty=float(raw.get("qty") or 0),
-                limit_price=None,
-                stop_loss=0.0,
-                take_profit=None,
-                submitted_at=datetime.utcnow(),
-                filled_at=datetime.utcnow() if filled else None,
-                filled_qty=float(raw.get("filled_qty") or 0),
-                filled_avg_price=float(raw.get("filled_avg_price") or 0),
-                status=OrderStatus.FILLED if filled else OrderStatus.SUBMITTED,
-                alpaca_order_id=alpaca_id,
-                regime_at_entry="",
-                confidence_at_entry=0.0,
-                risk_decision_id="",
-            )
-            self._order_log[trade_id] = record
-            results.append(FillResult(
-                trade_id=trade_id,
-                order_record=record,
-                success=filled,
-                message=f"liquidate_all ({reason}): status={status_str}",
-            ))
-
-        # Verify positions are actually gone — poll for up to 60 s
-        deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:
-            try:
-                remaining = self._client.get_positions()
-                if not remaining:
-                    break
-            except Exception:
-                pass
-            time.sleep(5)
-        else:
+        results = self._client.liquidate_all()
+        for result in results:
             log.warning(
-                "close_all_positions: positions may not be fully cleared after 60s"
-            )
-
+                "close_all_positions (%s): %s %s status=%s",
+                reason, result.symbol, result.outcome.value,
+                result.http_status)
         return results
+
+    def _require_paper_for_liquidation(self) -> None:
+        """
+        Refuse the legacy bulk liquidation unless the client is PAPER.
+
+        TEMPORARY DEFENCE IN DEPTH, and not a substitute for the protected
+        liquidation boundary's own provenance gate. `is not True` rather
+        than a truthiness test, for the reason
+        `_require_paper_for_protected_mutation` gives.
+
+        Raises:
+            ProtectedSubmissionError: the client did not resolve to PAPER.
+                Nothing was sent.
+        """
+        if self._client.is_paper is not True:
+            raise ProtectedSubmissionError(
+                "refusing the bulk liquidation: this executor's client did "
+                "not resolve to PAPER. Live trading is not authorised in "
+                "this phase. Nothing was sent."
+            )
 
     # ------------------------------------------------------------------
     # Polling

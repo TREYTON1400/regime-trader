@@ -4,12 +4,14 @@ risk_manager.py
 All thresholds load from config['risk']. No hardcoded values.
 """
 import logging
+import math
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 import numpy as np
 import pandas as pd
@@ -50,6 +52,15 @@ class CircuitBreakerStatus(Enum):
     REDUCED_WEEKLY   = "reduced_weekly"
     HALTED_WEEKLY    = "halted_weekly"
     HALTED_PEAK      = "halted_peak"
+
+
+#: The statuses that halt new exposure. One definition, used by `is_halted`
+#: and by the trip latch, so the two can never disagree.
+_HALTED_STATUSES = frozenset({
+    CircuitBreakerStatus.HALTED_DAILY,
+    CircuitBreakerStatus.HALTED_WEEKLY,
+    CircuitBreakerStatus.HALTED_PEAK,
+})
 
 
 class RejectionReason(Enum):
@@ -156,6 +167,90 @@ class PortfolioState:
 # Circuit Breaker
 # ---------------------------------------------------------------------------
 
+class RiskInputError(ValueError):
+    """An input to the authoritative drawdown calculation is unusable."""
+
+
+class Drawdowns(NamedTuple):
+    """
+    Drawdowns as NON-POSITIVE fractions (e.g. -0.03 for a 3% loss).
+
+    A GAIN IS 0.0, NEVER A POSITIVE NUMBER. `CircuitBreaker.evaluate`
+    compares `abs(dd)` against its thresholds, so a positive "drawdown" --
+    equity above its baseline -- would read as a loss of the same size and
+    halt the book on a good day. Clamping to zero here is what makes the
+    `abs()` there mean what it says.
+    """
+
+    daily: float
+    weekly: float
+    peak: float
+
+
+def _require_positive_finite(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RiskInputError(
+            f"{name} must be a real number, got {value!r} of type "
+            f"{type(value).__name__}.")
+    number = float(value)
+    if not math.isfinite(number):
+        raise RiskInputError(f"{name} must be finite, got {value!r}.")
+    if number <= 0.0:
+        raise RiskInputError(
+            f"{name} must be strictly positive, got {value!r}. A zero or "
+            f"negative reference makes a drawdown meaningless.")
+    return number
+
+
+def compute_drawdowns(*, current_equity: object,
+                      session_start_equity: object,
+                      week_start_equity: object,
+                      peak_equity: object) -> Drawdowns:
+    """
+    THE authoritative drawdown formula for the circuit breaker. PURE.
+
+    `dd = min(0, (current - baseline) / baseline)` for each of the three
+    baselines. No broker access, no clock, no global state: every input is an
+    argument, so the definition can be tested exhaustively and cannot drift
+    between two call sites again.
+
+    FAILS LOUDLY RATHER THAN MISLEADING. Every input must be a finite,
+    strictly positive real number; `bool`, None, strings, NaN, infinities,
+    zero and negatives raise `RiskInputError`. A silently computed drawdown
+    from a zero or garbage baseline is exactly the kind of number that either
+    disarms the breaker or halts it for no reason.
+
+    Raises:
+        RiskInputError: an input is unusable.
+    """
+    equity = _require_positive_finite(current_equity, "current_equity")
+    session = _require_positive_finite(session_start_equity,
+                                       "session_start_equity")
+    week = _require_positive_finite(week_start_equity, "week_start_equity")
+    peak = _require_positive_finite(peak_equity, "peak_equity")
+    return Drawdowns(
+        daily=min(0.0, (equity - session) / session),
+        weekly=min(0.0, (equity - week) / week),
+        peak=min(0.0, (equity - peak) / peak),
+    )
+
+
+class TripEvent(NamedTuple):
+    """
+    One latched transition into a HALTED status. Diagnostic; not authority.
+
+    `trip_seq` counts trips within this breaker's lifetime, so two events can
+    never be confused for one another.
+    """
+
+    trip_seq: int
+    status: "CircuitBreakerStatus"
+    daily_dd: float
+    weekly_dd: float
+    peak_dd: float
+    at: float
+
+
 class CircuitBreaker:
     """
     Six-state severity machine that escalates on drawdown breaches.
@@ -181,6 +276,15 @@ class CircuitBreaker:
         self.status: CircuitBreakerStatus = CircuitBreakerStatus.CLEAR
         self.was_hmm_wrong: bool = False
         self._history: list[dict] = []
+        # THREAD SAFETY (circuit-breaker L0). Two threads evaluate this
+        # object today -- the bar thread and the fill stream -- and a third,
+        # the risk-off worker, is coming. One re-entrant lock covers every
+        # read-modify-write of `status`, and the trip LATCH below is set
+        # inside the same critical section as the transition it describes,
+        # so two concurrent crossings of a threshold latch exactly one trip.
+        self._state_lock = threading.RLock()
+        self._pending_trip: Optional[TripEvent] = None
+        self._trip_count: int = 0
 
     # ------------------------------------------------------------------
 
@@ -196,7 +300,16 @@ class CircuitBreaker:
         daily_dd / weekly_dd / peak_dd are negative fractions (e.g. -0.03).
         Severity only escalates — never drops within the same period.
         """
+        with self._state_lock:
+            return self._evaluate_locked(daily_dd, weekly_dd, peak_dd,
+                                         regime_label)
+
+    def _evaluate_locked(self, daily_dd: float, weekly_dd: float,
+                         peak_dd: float,
+                         regime_label: str) -> CircuitBreakerStatus:
+        """The unchanged evaluation body. Caller holds `_state_lock`."""
         prev = self.status
+        was_halted = prev in _HALTED_STATUSES
 
         # Peak drawdown overrides everything
         if abs(peak_dd) >= self._peak_halt:
@@ -229,6 +342,19 @@ class CircuitBreaker:
             if regime_label.lower() in ("bull", "bullish", "uptrend"):
                 self.was_hmm_wrong = True
 
+        # THE LATCH: exactly one event per entry into HALTED. Escalation
+        # between halted statuses is the same trip, not a new one, and
+        # nothing here ever acts on the event -- it is only recorded for a
+        # single consumer (`consume_trip`). No broker action happens in this
+        # class, ever.
+        if (not was_halted and self.status in _HALTED_STATUSES
+                and self._pending_trip is None):
+            self._trip_count += 1
+            self._pending_trip = TripEvent(
+                trip_seq=self._trip_count, status=self.status,
+                daily_dd=daily_dd, weekly_dd=weekly_dd, peak_dd=peak_dd,
+                at=time.time())
+
         if self.status != prev:
             self._history.append({
                 "ts": time.time(),
@@ -248,11 +374,64 @@ class CircuitBreaker:
         return self.status
 
     def is_halted(self) -> bool:
-        return self.status in (
-            CircuitBreakerStatus.HALTED_DAILY,
-            CircuitBreakerStatus.HALTED_WEEKLY,
-            CircuitBreakerStatus.HALTED_PEAK,
-        )
+        with self._state_lock:
+            return self.status in _HALTED_STATUSES
+
+    def consume_trip(self) -> Optional[TripEvent]:
+        """
+        Take the latched trip event, if any. Exactly once per trip.
+
+        Returns None if no trip is pending. The first caller after a trip
+        receives the event and every later caller receives None, so a trip
+        cannot be acted on twice through this primitive.
+        """
+        with self._state_lock:
+            trip, self._pending_trip = self._pending_trip, None
+            return trip
+
+    def restore_halted_from_replay(
+            self, status: "CircuitBreakerStatus") -> None:
+        """
+        Restore a DURABLY ACCEPTED halt read back from the journal.
+
+        NOT A GENERAL SETTER. Only a HALTED status is accepted, and only
+        onto a breaker that is not already halted differently. It creates
+        no pending trip and leaves the trip counter alone: the durable
+        acceptance is already the authority, so there is nothing new to
+        consume, and a later halted evaluation latches nothing because the
+        breaker is already halted. Restoring the same status again is a
+        no-op. Nothing here ever clears a halt.
+
+        Raises:
+            ValueError: *status* is not a HALTED member, the breaker is
+                already halted with a different status, or an in-memory
+                trip is pending.
+        """
+        if not isinstance(status, CircuitBreakerStatus) \
+                or status not in _HALTED_STATUSES:
+            raise ValueError(
+                f"only a HALTED status can be restored, got {status!r}.")
+        with self._state_lock:
+            if self.status is status:
+                return
+            if self.status in _HALTED_STATUSES:
+                raise ValueError(
+                    f"breaker is already {self.status.value}; refusing to "
+                    f"restore a conflicting {status.value}.")
+            if self._pending_trip is not None:
+                raise ValueError(
+                    "an in-memory trip is pending; a replayed halt must "
+                    "not be restored over it.")
+            prev = self.status
+            self.status = status
+            logger.warning(
+                "CircuitBreaker: %s → %s restored from the durable journal",
+                prev.value, status.value)
+
+    def peek_trip(self) -> Optional[TripEvent]:
+        """The pending trip without consuming it. Diagnostic only."""
+        with self._state_lock:
+            return self._pending_trip
 
     def size_multiplier(self) -> float:
         """Return the position-size scaling factor for the current CB state."""
@@ -270,19 +449,21 @@ class CircuitBreaker:
 
     def reset_daily(self) -> None:
         """Clear daily-level CB states at market open."""
-        if self.status in (
-            CircuitBreakerStatus.REDUCED_DAILY,
-            CircuitBreakerStatus.HALTED_DAILY,
-        ):
-            self.status = CircuitBreakerStatus.CLEAR
+        with self._state_lock:
+            if self.status in (
+                CircuitBreakerStatus.REDUCED_DAILY,
+                CircuitBreakerStatus.HALTED_DAILY,
+            ):
+                self.status = CircuitBreakerStatus.CLEAR
 
     def reset_weekly(self) -> None:
         """Clear weekly-level CB states on Monday open."""
-        if self.status in (
-            CircuitBreakerStatus.REDUCED_WEEKLY,
-            CircuitBreakerStatus.HALTED_WEEKLY,
-        ):
-            self.status = CircuitBreakerStatus.CLEAR
+        with self._state_lock:
+            if self.status in (
+                CircuitBreakerStatus.REDUCED_WEEKLY,
+                CircuitBreakerStatus.HALTED_WEEKLY,
+            ):
+                self.status = CircuitBreakerStatus.CLEAR
 
     def get_history(self) -> list[dict]:
         return list(self._history)

@@ -275,6 +275,25 @@ class TestCancelCorruption:
             cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED,
                               prev=R.CancelJournalState.AMBIGUOUS)
 
+    def test_r15b_spliced_illegal_pair_fails_replay_closed(self):
+        """
+        L2-B REGRESSION ANCHOR. An illegal transition PAIR spliced past the
+        serializer -- prepared -> acknowledged, then acknowledged -> rejected,
+        with prev_state matching what replay holds -- fails replay before any
+        result exists. The record layer is the guard that refuses it, which
+        is why replay's own later legality check is unreachable here.
+        """
+        legal = cancel_transition(3, R.CancelJournalState.ACKNOWLEDGED)
+        spliced = dict(cancel_transition(
+            4, R.CancelJournalState.TARGET_RESOLVED,
+            prev=R.CancelJournalState.ACKNOWLEDGED))
+        spliced["state"] = R.CancelJournalState.REJECTED.value
+        assert R.CancelJournalState.REJECTED not in \
+            R.CANCEL_LEGAL_TRANSITIONS[R.CancelJournalState.ACKNOWLEDGED]
+        with pytest.raises(JournalIntegrityError,
+                           match="legal cancellation transition"):
+            replay([header(), cancel_prepared(2), legal, spliced])
+
     def test_r16_malformed_cancel_payload_fails(self):
         bad = cancel_prepared(2)
         bad["cancel_id"] = "not-a-uuid"
@@ -599,6 +618,11 @@ class TestIsolation:
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
+            # Circuit-breaker L0: ONE atomic-only method for the risk-baseline
+            # family. No exact-sequence twin, and no generic append.
+            "append_risk_baseline_at_next_seq",
+            # Circuit-breaker L2-B: ONE atomic-only accepted-trip append.
+            "append_risk_trip_accepted_at_next_seq",
             "append_transition", "append_transition_at_next_seq"], public
 
         # Checked as AST import NAMES, not substrings: `serialize_cancel_*`

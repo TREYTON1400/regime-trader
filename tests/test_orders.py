@@ -689,13 +689,26 @@ class TestCancelClose:
         assert result is True
         assert executor._order_log[trade_id].status == OrderStatus.CANCELLED
 
-    def test_close_all_positions_verifies_fills(self, executor, mock_client):
-        """close_all_positions() calls liquidate_all then polls until positions empty."""
-        mock_client.liquidate_all.return_value = [{"symbol": "SPY"}]
-        mock_client.get_positions.return_value = []   # already cleared
+    def test_close_all_positions_single_attempt_no_poll(self, executor,
+                                                        mock_client):
+        """
+        REPLACED BY CIRCUIT-BREAKER L1. close_all_positions used to poll
+        positions for up to 60 s on the calling thread and build an
+        OrderRecord per close. It is now one `liquidate_all` attempt that
+        returns the normalised per-position results: no poll, no sleep, no
+        `_order_log` entries.
+        """
+        from core.alpaca_client import ClosePositionResult, CloseOutcome
+        result = ClosePositionResult(
+            CloseOutcome.SUCCEEDED, "SPY", 200,
+            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d")
+        mock_client.liquidate_all.return_value = (result,)
+        before = dict(executor._order_log)
         results = executor.close_all_positions(reason="test")
-        mock_client.liquidate_all.assert_called_once()
-        assert isinstance(results, list)
+        mock_client.liquidate_all.assert_called_once_with()
+        assert results == (result,)
+        assert executor._order_log == before
+        mock_client.get_positions.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

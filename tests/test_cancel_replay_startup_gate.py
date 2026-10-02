@@ -562,6 +562,11 @@ class TestScopeGuards:
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
+            # Circuit-breaker L0: ONE atomic-only method for the risk-baseline
+            # family. No exact-sequence twin, and no generic append.
+            "append_risk_baseline_at_next_seq",
+            # Circuit-breaker L2-B: ONE atomic-only accepted-trip append.
+            "append_risk_trip_accepted_at_next_seq",
             "append_transition", "append_transition_at_next_seq"], public
 
         text = open(J.__file__).read()

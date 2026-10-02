@@ -1276,6 +1276,11 @@ class TestApiAndWiring:
                           "append_transition_at_next_seq",
                           "append_cancel_prepared_at_next_seq",
                           "append_cancel_transition_at_next_seq",
+                          # Circuit-breaker L0: one atomic baseline append.
+                          "append_risk_baseline_at_next_seq",
+                          # Circuit-breaker L2-B: one atomic accepted-trip
+                          # append, the durable halt.
+                          "append_risk_trip_accepted_at_next_seq",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 
@@ -1342,7 +1347,20 @@ class TestApiAndWiring:
         # the journal it opens; it never calls `create`.
         if tw.bootstrap_module_exists():
             expected.add(pathlib.Path(tw.BOOTSTRAP_MODULE).stem)
+        # A FIFTH, CIRCUIT-BREAKER L2-B. The trip coordinator imports the two
+        # PURE source-trip-key helpers -- the digest lives with the storage
+        # layer's other digests -- and nothing else from this module: not
+        # the writer class, not `create`. Pinned by name just below.
+        expected.add("risk_trip_coordinator")
         assert importers == expected, sorted(importers)
+        import ast
+        tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
+                          / "core" / "risk_trip_coordinator.py").read_text())
+        names = {a.name for n in ast.walk(tree)
+                 if isinstance(n, ast.ImportFrom)
+                 and n.module == "core.mutation_journal" for a in n.names}
+        assert names == {"risk_trip_source_key",
+                         "require_risk_trip_key_matches"}, names
 
     def test_75c_the_journal_layer_ends_in_a_leaf(self):
         """

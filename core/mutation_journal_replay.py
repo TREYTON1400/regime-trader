@@ -101,6 +101,7 @@ from core.mutation_journal import (
     account_fingerprint,
     canonical_bytes,
     payload_checksum,
+    require_risk_trip_key_matches,
     resolve_paths,
 )
 from core.mutation_journal_record import (
@@ -109,12 +110,19 @@ from core.mutation_journal_record import (
     CANCEL_LEGAL_TRANSITIONS,
     CancelJournalState,
     CancelPreparedRecord,
+    EMPTY_RISK_BASELINES,
     JournalState,
     PreparedRecord,
     JournalRecordError,
+    RiskBaselineState,
+    apply_risk_baseline,
     deserialize_cancel_prepared,
     deserialize_cancel_transition,
     deserialize_prepared,
+    deserialize_risk_baseline,
+    deserialize_risk_trip_accepted,
+    risk_trip_successor_error,
+    RiskTripAcceptedRecord,
     deserialize_transition,
     prepared_records_conflict,
 )
@@ -376,6 +384,19 @@ class ReplayResult(NamedTuple):
     #: `mutation_reconciliation_required` for the combined question, and the
     #: slice notes for why the gate does not consume this yet.
     cancel_reconciliation: Tuple[str, ...] = ()
+    #: The latest durable circuit-breaker risk baseline of each kind.
+    #:
+    #: NOT MUTATION DEBT, AND DELIBERATELY ABSENT FROM EVERY BLOCKING TUPLE.
+    #: A baseline describes a measurement reference, not a broker request,
+    #: so it can never make `mutation_reconciliation_required` true. Appended
+    #: with a default for the same backward-compatibility reason as
+    #: `cancel_states`.
+    risk_baselines: RiskBaselineState = EMPTY_RISK_BASELINES
+    #: The unresolved durably ACCEPTED circuit-breaker trip, if any. This is
+    #: the durable HALT. NOT MUTATION DEBT and absent from every blocking
+    #: tuple: it says the account is risk-halted, not that a broker request
+    #: is outstanding. Defaulted for the same compatibility reason as above.
+    accepted_risk_trip: Optional[RiskTripAcceptedRecord] = None
 
     @property
     def mutation_reconciliation_required(self) -> bool:
@@ -745,6 +766,76 @@ def _deserialize(deserializer, payload, offset: int, what: str):
         ) from exc
 
 
+def _fold_risk_baseline(baselines: list, payload: Mapping[str, Any],
+                        offset: int, *, header_fingerprint: str,
+                        header_mode_value: str) -> None:
+    """
+    Fold one `risk_baseline` record into the one-element *baselines* holder.
+
+    PROVENANCE FIRST, exactly as for `cancel_prepared`: the record repeats
+    the account fingerprint and mode so a spliced or foreign record is caught
+    by the first layer that holds both it and the header.
+
+    THE SUCCESSOR RULE IS THE RECORD LAYER'S `apply_risk_baseline`, the same
+    function the writer uses before appending. A session or week that does
+    not move forward, a peak that does not rise, or a second INITIAL is an
+    integrity failure, never "the newer record wins".
+    """
+    record = _deserialize(deserialize_risk_baseline, payload, offset,
+                          "risk_baseline")
+    if record.account_fingerprint != header_fingerprint:
+        raise JournalIntegrityError(
+            f"risk_baseline at offset {offset} carries an account "
+            f"fingerprint that does not match this journal's header. A "
+            f"baseline naming another account is refused.")
+    if record.mode.value != header_mode_value:
+        raise JournalIntegrityError(
+            f"risk_baseline at offset {offset} claims mode "
+            f"{record.mode.value!r}, but this journal's header is "
+            f"{header_mode_value!r}.")
+    try:
+        baselines[0] = apply_risk_baseline(baselines[0], record)
+    except JournalRecordError as exc:
+        raise JournalIntegrityError(
+            f"risk_baseline at offset {offset} cannot follow the history "
+            f"before it: {exc}") from exc
+
+
+def _fold_risk_trip_accepted(trips: list, payload: Mapping[str, Any],
+                             offset: int, *, header_fingerprint: str,
+                             header_mode_value: str) -> None:
+    """
+    Fold one `risk_trip_accepted` record into the one-element *trips* holder.
+
+    Provenance first, as for every per-record family. The successor rule is
+    the record layer's `risk_trip_successor_error`, the one the writer
+    applies: a second accepted trip -- duplicate or conflicting -- is an
+    integrity failure, never "the newer record wins".
+    """
+    record = _deserialize(deserialize_risk_trip_accepted, payload, offset,
+                          "risk_trip_accepted")
+    try:
+        require_risk_trip_key_matches(record)
+    except MutationJournalError as exc:
+        raise JournalIntegrityError(
+            f"risk_trip_accepted at offset {offset}: {exc}") from exc
+    if record.account_fingerprint != header_fingerprint:
+        raise JournalIntegrityError(
+            f"risk_trip_accepted at offset {offset} carries an account "
+            f"fingerprint that does not match this journal's header.")
+    if record.mode.value != header_mode_value:
+        raise JournalIntegrityError(
+            f"risk_trip_accepted at offset {offset} claims mode "
+            f"{record.mode.value!r}, but this journal's header is "
+            f"{header_mode_value!r}.")
+    error = risk_trip_successor_error(trips[0], record)
+    if error is not None:
+        raise JournalIntegrityError(
+            f"risk_trip_accepted at offset {offset} cannot follow the "
+            f"history before it: {error}")
+    trips[0] = record
+
+
 def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
                           offset: int, *, header_fingerprint: str,
                           header_mode_value: str) -> None:
@@ -865,7 +956,9 @@ def _fold_cancel_transition(cancels: dict, payload: Mapping[str, Any],
 def _fold_record(intents: dict, payload: Mapping[str, Any],
                  offset: int, *, cancels: dict,
                  header_fingerprint: str,
-                 header_mode_value: str) -> None:
+                 header_mode_value: str,
+                 baselines: Optional[list] = None,
+                 trips: Optional[list] = None) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -991,6 +1084,28 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
 
     if record_type == "cancel_transition":
         _fold_cancel_transition(cancels, payload, offset)
+        return
+
+    if record_type == "risk_baseline":
+        if baselines is None:
+            # A caller that did not ask for baselines must not have one
+            # silently dropped on the floor.
+            raise JournalIntegrityError(
+                f"risk_baseline at offset {offset} cannot be folded: no "
+                f"baseline accumulator was supplied.")
+        _fold_risk_baseline(baselines, payload, offset,
+                            header_fingerprint=header_fingerprint,
+                            header_mode_value=header_mode_value)
+        return
+
+    if record_type == "risk_trip_accepted":
+        if trips is None:
+            raise JournalIntegrityError(
+                f"risk_trip_accepted at offset {offset} cannot be folded: no "
+                f"accepted-trip accumulator was supplied.")
+        _fold_risk_trip_accepted(trips, payload, offset,
+                                 header_fingerprint=header_fingerprint,
+                                 header_mode_value=header_mode_value)
         return
 
     # UNCHANGED, AND STILL THE LAST WORD. Two known types were added above by
@@ -1252,6 +1367,11 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         #: the two families share the journal's ordering and must never leak
         #: into each other's map.
         cancels: dict = {}
+        #: Risk baselines: a one-element holder so the fold can replace the
+        #: immutable state in place. Same lifetime rules as `cancels`.
+        baselines: list = [EMPTY_RISK_BASELINES]
+        #: The accepted risk trip, if any: a one-element holder likewise.
+        trips: list = [None]
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1290,7 +1410,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                     _fold_record(
                         intents, payload, offset, cancels=cancels,
                         header_fingerprint=expected_fingerprint,
-                        header_mode_value=mode.value)
+                        header_mode_value=mode.value,
+                        baselines=baselines, trips=trips)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1342,6 +1463,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             cancel_reconciliation=tuple(sorted(
                 cid for cid, c in cancels.items()
                 if c.state in CANCEL_RECONCILIATION_STATES)),
+            risk_baselines=baselines[0],
+            accepted_risk_trip=trips[0],
         )
 
         if tail is not None:
@@ -1370,7 +1493,14 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             # fingerprint and the next sequence from the same result. Without
             # it a resumed process would not know a cancellation is already
             # PREPARED and could append a duplicate the next replay refuses.
-            cancel_states=result.cancel_states)
+            cancel_states=result.cancel_states,
+            # And the latest risk baselines, for the same reason: a writer
+            # that did not know the current peak would append a lower one
+            # the next replay refuses.
+            risk_baselines=result.risk_baselines,
+            # And the unresolved accepted risk trip, so a resumed writer
+            # refuses a second acceptance replay would refuse to read.
+            risk_trip=result.accepted_risk_trip)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

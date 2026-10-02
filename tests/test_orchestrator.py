@@ -203,6 +203,10 @@ def _safe_runtime_double():
     runtime = MagicMock()
     runtime.replay_verdict.eligibility = ReplayEligibility.SAFE_TO_MUTATE
     runtime.replay_verdict.blocking_client_order_ids = ()
+    # L2-B: the double's journal holds no durably accepted risk trip. Left
+    # as a MagicMock it would be a truthy non-record, which the trip
+    # coordinator correctly refuses to restore as a halt.
+    runtime.session.replay.accepted_risk_trip = None
     return runtime
 
 
@@ -474,19 +478,35 @@ class TestOnBar:
 
         mock_save.assert_called_once()
 
-    def test_circuit_breaker_halt_closes_positions(self, orchestrator):
+    def test_circuit_breaker_halt_is_observed_not_liquidated(self,
+                                                            orchestrator):
+        """
+        INVERTED BY CIRCUIT-BREAKER L1. A halt used to make the bar thread
+        call `close_all_positions` directly. That unprotected liquidation is
+        retired: the bar thread now only OBSERVES the halt -- alerting once
+        -- and neither evaluates the breaker, nor liquidates, nor consumes
+        the worker's trip latch.
+        """
         self._setup_bar_mocks(orchestrator)
         orchestrator._dry_run = False
-
-        # CB transitions from not-halted to halted during this bar
-        orchestrator.circuit_breaker.is_halted.side_effect = [False, True]
+        orchestrator.circuit_breaker.is_halted.return_value = True
+        orchestrator.circuit_breaker.is_halted.side_effect = None
+        orchestrator.circuit_breaker.get_history.return_value = [
+            {"peak_dd": -0.11}]
 
         with patch.object(orchestrator, "_save_snapshot"):
             with patch.object(orchestrator, "_check_weekly_retrain"):
                 with patch.object(orchestrator, "_update_trailing_stops"):
                     orchestrator._on_bar("SPY", pd.Series())
+                    orchestrator._on_bar("SPY", pd.Series())
 
-        orchestrator.order_executor.close_all_positions.assert_called_once()
+        orchestrator.order_executor.close_all_positions.assert_not_called()
+        orchestrator.circuit_breaker.evaluate.assert_not_called()
+        orchestrator.circuit_breaker.consume_trip.assert_not_called()
+        # Alerted exactly once across two halted bars.
+        assert orchestrator.alert_manager.circuit_breaker_triggered \
+            .call_count == 1
+        assert orchestrator._cb_events_this_session == 1
 
     def test_regime_distribution_tracked(self, orchestrator):
         self._setup_bar_mocks(orchestrator, regime_label="low_vol")
@@ -717,6 +737,198 @@ class TestShutdown:
                 orchestrator.shutdown()
 
         mock_save.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# L2-A: the mutation runtime never closes under a live risk-off worker
+# ---------------------------------------------------------------------------
+
+class _ControlledWorker:
+    """A risk-off worker double whose stop() answers are scripted."""
+
+    def __init__(self, results, events, *, start_exc=None):
+        self.results = list(results)
+        self.events = events
+        self.start_exc = start_exc
+        self.stop_timeouts = []
+
+    def start(self):
+        self.events.append("start")
+        if self.start_exc is not None:
+            raise self.start_exc
+
+    def stop(self, timeout):
+        self.events.append("stop")
+        self.stop_timeouts.append(timeout)
+        r = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+    def nudge(self):
+        return False
+
+
+def _runtime_recording(events):
+    runtime = _safe_runtime_double()
+    runtime.close.side_effect = lambda: events.append("close")
+    return runtime
+
+
+def _quiet_shutdown(orc):
+    orc.dashboard = None
+    orc.market_data = None
+    orc.tracker = None
+    orc.order_executor = MagicMock()
+    orc.order_executor.cancel_all_orders.return_value = 0
+
+
+class TestRiskWorkerRuntimeCloseBarrier:
+
+    def test_quiescent_worker_stops_before_runtime_closes(self, orchestrator):
+        from core.orchestrator import RISK_WORKER_STOP_TIMEOUT_SECONDS
+        from core.risk_off_worker import WorkerStopResult
+        events = []
+        orchestrator._risk_worker = _ControlledWorker(
+            [WorkerStopResult.QUIESCENT], events)
+        runtime = orchestrator._mutation_runtime = _runtime_recording(events)
+        _quiet_shutdown(orchestrator)
+        with patch.object(orchestrator, "_save_snapshot") as save, \
+                patch.object(orchestrator, "_print_session_summary"):
+            orchestrator.shutdown()
+        assert events == ["stop", "stop", "close"]
+        assert runtime.close.call_count == 1
+        assert orchestrator._mutation_runtime is None
+        assert orchestrator._risk_worker.stop_timeouts == [
+            RISK_WORKER_STOP_TIMEOUT_SECONDS] * 2
+        save.assert_called_once()
+
+    def test_not_quiescent_worker_fails_shutdown_and_keeps_runtime(
+            self, orchestrator, caplog):
+        from core.orchestrator import WorkerNotQuiescentError
+        from core.risk_off_worker import WorkerStopResult
+        events = []
+        orchestrator._risk_worker = _ControlledWorker(
+            [WorkerStopResult.NOT_QUIESCENT], events)
+        runtime = orchestrator._mutation_runtime = _runtime_recording(events)
+        _quiet_shutdown(orchestrator)
+        with patch.object(orchestrator, "_save_snapshot"), \
+                patch.object(orchestrator, "_print_session_summary"), \
+                caplog.at_level("WARNING"):
+            with pytest.raises(WorkerNotQuiescentError):
+                orchestrator.shutdown()
+        assert runtime.close.call_count == 0
+        assert "close" not in events
+        assert orchestrator._mutation_runtime is runtime
+        # the exposure-reducing cancel still ran while the journal was open
+        orchestrator.order_executor.cancel_all_orders.assert_called_once()
+        assert "System offline" not in caplog.text
+        assert any(r.levelname == "CRITICAL" for r in caplog.records)
+
+    @pytest.mark.parametrize("answer", [None, True, "quiescent", 1,
+                                        "NOT_QUIESCENT"])
+    def test_anything_but_quiescent_refuses_close(self, orchestrator,
+                                                  answer):
+        from core.orchestrator import WorkerNotQuiescentError
+        events = []
+        orchestrator._risk_worker = _ControlledWorker([answer], events)
+        runtime = orchestrator._mutation_runtime = _runtime_recording(events)
+        with pytest.raises(WorkerNotQuiescentError):
+            orchestrator._release_mutation_runtime()
+        assert runtime.close.call_count == 0
+
+    def test_failing_stop_refuses_close(self, orchestrator):
+        from core.orchestrator import WorkerNotQuiescentError
+        events = []
+        orchestrator._risk_worker = _ControlledWorker(
+            [OSError("stop blew up")], events)
+        runtime = orchestrator._mutation_runtime = _runtime_recording(events)
+        with pytest.raises(WorkerNotQuiescentError):
+            orchestrator._release_mutation_runtime()
+        assert runtime.close.call_count == 0
+
+    def test_close_proceeds_once_the_worker_becomes_quiescent(
+            self, orchestrator):
+        from core.orchestrator import WorkerNotQuiescentError
+        from core.risk_off_worker import WorkerStopResult
+        events = []
+        orchestrator._risk_worker = _ControlledWorker(
+            [WorkerStopResult.NOT_QUIESCENT, WorkerStopResult.QUIESCENT],
+            events)
+        runtime = orchestrator._mutation_runtime = _runtime_recording(events)
+        with pytest.raises(WorkerNotQuiescentError):
+            orchestrator._release_mutation_runtime()
+        assert runtime.close.call_count == 0
+        orchestrator._release_mutation_runtime()
+        assert events == ["stop", "stop", "close"]
+        assert runtime.close.call_count == 1
+
+    def test_no_worker_releases_normally(self, orchestrator):
+        events = []
+        orchestrator._risk_worker = None
+        runtime = orchestrator._mutation_runtime = _runtime_recording(events)
+        orchestrator._release_mutation_runtime()
+        assert runtime.close.call_count == 1
+
+
+class TestRiskWorkerStartupCleanup:
+    """Startup-failure paths run through the real `_startup`."""
+
+    def _run(self, orchestrator, worker, runtime, **patches):
+        stack = TestStartup()._patch_startup(orchestrator)
+        with stack, patch("core.orchestrator.bootstrap_mutation_runtime",
+                          return_value=runtime), \
+                patch("core.risk_off_worker.RiskOffWorker",
+                      lambda **_kw: worker):
+            orchestrator._startup()
+
+    def test_start_failure_before_alive_closes_after_stop(self,
+                                                          orchestrator):
+        from core.risk_off_worker import WorkerStopResult
+        orchestrator._dry_run = True
+        events = []
+        worker = _ControlledWorker([WorkerStopResult.QUIESCENT], events,
+                                   start_exc=OSError("no thread"))
+        runtime = _runtime_recording(events)
+        with pytest.raises(RuntimeError, match="risk-off worker failed"):
+            self._run(orchestrator, worker, runtime)
+        assert events == ["start", "stop", "close"]
+        assert runtime.close.call_count == 1
+        assert orchestrator._mutation_runtime is None
+
+    def test_start_failure_with_live_thread_keeps_runtime_open(
+            self, orchestrator):
+        from core.orchestrator import WorkerNotQuiescentError
+        from core.risk_off_worker import WorkerStopResult
+        orchestrator._dry_run = True
+        events = []
+        worker = _ControlledWorker([WorkerStopResult.NOT_QUIESCENT], events,
+                                   start_exc=OSError("half started"))
+        runtime = _runtime_recording(events)
+        with pytest.raises(WorkerNotQuiescentError) as info:
+            self._run(orchestrator, worker, runtime)
+        assert runtime.close.call_count == 0
+        assert orchestrator._mutation_runtime is runtime
+        # the original startup failure is preserved, not replaced silently
+        assert isinstance(info.value.__context__, RuntimeError)
+        assert "risk-off worker failed" in str(info.value.__context__)
+
+    def test_failure_before_worker_start_closes_normally(self, orchestrator):
+        """Partial startup: the real worker was built but never started."""
+        orchestrator._dry_run = True
+        events = []
+        runtime = _runtime_recording(events)
+        stack = TestStartup()._patch_startup(orchestrator)
+        with stack, patch("core.orchestrator.bootstrap_mutation_runtime",
+                          return_value=runtime), \
+                patch.object(orchestrator, "_restore_snapshot",
+                             side_effect=ValueError("bad snapshot")):
+            with pytest.raises(ValueError, match="bad snapshot"):
+                orchestrator._startup()
+        assert runtime.close.call_count == 1
+        worker = orchestrator._risk_worker
+        assert worker is not None and worker._thread is None
+        assert worker.nudge() is False
 
 
 # ---------------------------------------------------------------------------

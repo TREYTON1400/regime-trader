@@ -579,12 +579,18 @@ class TestExecutionPaths:
         assert "quote" not in code.lower()
 
     def test_30_circuit_breaker_close_path_bypasses_the_gate(self):
+        """
+        INVERTED BY CIRCUIT-BREAKER L1. The bar thread used to call
+        `close_all_positions` directly on a breaker trip. That unprotected
+        liquidation was retired: `_on_bar` now only OBSERVES the halt, and
+        neither evaluates the breaker nor liquidates.
+        """
         from core.orchestrator import Orchestrator
         code = _code_only(Orchestrator._on_bar)
-        assert "close_all_positions" in code
-        pre = code.split("close_all_positions")[0].rsplit(
-            "circuit_breaker.is_halted()", 1)[-1]
-        assert "validate_signal" not in pre
+        assert "close_all_positions" not in code
+        assert "liquidate_all" not in code
+        assert ".evaluate(" not in code
+        assert "circuit_breaker.is_halted()" in code
 
         executor = _code_only(_read("core/order_executor.py"))
         for name in ("def close_position", "def close_all_positions",

@@ -827,6 +827,11 @@ class TestScope:
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
+            # Circuit-breaker L0: ONE atomic-only method for the risk-baseline
+            # family. No exact-sequence twin, and no generic append.
+            "append_risk_baseline_at_next_seq",
+            # Circuit-breaker L2-B: ONE atomic-only accepted-trip append.
+            "append_risk_trip_accepted_at_next_seq",
             "append_transition", "append_transition_at_next_seq"]
 
     def test_there_is_no_generic_public_append(self):
@@ -890,6 +895,10 @@ class TestScope:
         # above, so only the boundary can still open one.
         "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
                                                  "cancel_reconciler.py"},
+        # Circuit-breaker L0: the risk-off worker's durable baseline store
+        # is the ONE caller of the baseline append. It is not a mutation
+        # boundary and gains none of the four methods above.
+        "append_risk_baseline_at_next_seq": {"risk_off_worker.py"},
     }
 
     def test_only_the_cancel_boundary_calls_the_cancel_append_api(self):
@@ -952,10 +961,12 @@ class TestScope:
             "append_cancel_prepared_at_next_seq": {"cancel_boundary.py"},
             "append_cancel_transition_at_next_seq": {"cancel_boundary.py",
                                                      "cancel_reconciler.py"},
+            "append_risk_baseline_at_next_seq": {"risk_off_worker.py"},
         }
         singles = ("append_prepared_at_next_seq",
                    "append_transition_at_next_seq",
-                   "append_cancel_prepared_at_next_seq")
+                   "append_cancel_prepared_at_next_seq",
+                   "append_risk_baseline_at_next_seq")
         for method in singles:
             assert len(self.ATOMIC_CALLERS[method]) == 1, method
         assert len(
