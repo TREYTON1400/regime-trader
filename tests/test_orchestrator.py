@@ -871,6 +871,93 @@ class TestRiskWorkerRuntimeCloseBarrier:
         assert runtime.close.call_count == 1
 
 
+class TestLiquidationPolicyDeclarationFailure:
+    """
+    CIRCUIT-BREAKER L2-C: a failing liquidation-policy declaration fails
+    startup closed, through the SAME cleanup every startup failure uses.
+    """
+
+    @staticmethod
+    def _refusal():
+        from core.liquidation_permit import (
+            LiquidationAuthorizationError, LiquidationRefusal)
+        return LiquidationAuthorizationError(
+            "pre-declared by another holder",
+            refusal=LiquidationRefusal.POLICY_ALREADY_DECLARED)
+
+    def _run(self, orchestrator, runtime, components):
+        stack = TestStartup()._patch_startup(orchestrator)
+        with stack, patch("core.orchestrator.bootstrap_mutation_runtime",
+                          return_value=runtime), \
+                patch.object(orchestrator, "_startup_components",
+                             components):
+            orchestrator._startup()
+
+    def test_declaration_failure_fails_closed_and_releases(self,
+                                                          orchestrator):
+        events = []
+        exc = self._refusal()
+        runtime = _runtime_recording(events)
+        runtime.liquidation_authorizer.declare_execution_policy \
+            .side_effect = exc
+        components = MagicMock(
+            side_effect=AssertionError("components must not start"))
+        with pytest.raises(type(exc)) as info:
+            self._run(orchestrator, runtime, components)
+        assert info.value is exc, "the declaration failure is the one raised"
+        components.assert_not_called()
+        assert orchestrator._components_initialized is False
+        assert events == ["close"]
+        assert runtime.close.call_count == 1
+        assert orchestrator._mutation_runtime is None
+        runtime.liquidation_authorizer.declare_execution_policy \
+            .assert_called_once_with(dry_run=orchestrator._dry_run)
+
+    def test_non_quiescent_worker_still_blocks_the_release(self,
+                                                           orchestrator):
+        from core.orchestrator import WorkerNotQuiescentError
+        from core.risk_off_worker import WorkerStopResult
+        events = []
+        exc = self._refusal()
+        runtime = _runtime_recording(events)
+        runtime.liquidation_authorizer.declare_execution_policy \
+            .side_effect = exc
+        orchestrator._risk_worker = _ControlledWorker(
+            [WorkerStopResult.NOT_QUIESCENT], events)
+        components = MagicMock()
+        with pytest.raises(WorkerNotQuiescentError) as info:
+            self._run(orchestrator, runtime, components)
+        components.assert_not_called()
+        assert events == ["stop"], "the runtime must NOT be closed"
+        assert runtime.close.call_count == 0
+        assert orchestrator._mutation_runtime is runtime
+        assert info.value.__context__ is exc, \
+            "the declaration failure rides along, not replaced"
+
+    def test_a_real_predeclared_runtime_refuses_startup(self, orchestrator,
+                                                        tmp_path):
+        from core.liquidation_permit import (
+            LiquidationAuthorizationError, LiquidationRefusal)
+        from core.mutation_journal import JournalMode
+        from core.mutation_journal_session import open_journal_session
+        from core.mutation_runtime import MutationRuntime
+        session = open_journal_session(
+            mode=JournalMode.PAPER, account_id="acct-orc-l2c",
+            base=str(tmp_path), path=str(tmp_path / "mj" / "j.jsonl"),
+            allow_create=True)
+        runtime = MutationRuntime(session=session)
+        runtime.liquidation_authorizer.declare_execution_policy(dry_run=False)
+        orchestrator._dry_run = True
+        components = MagicMock()
+        with pytest.raises(LiquidationAuthorizationError) as info:
+            self._run(orchestrator, runtime, components)
+        assert info.value.refusal is LiquidationRefusal.POLICY_ALREADY_DECLARED
+        components.assert_not_called()
+        assert orchestrator._mutation_runtime is None
+        assert runtime.liquidation_authorizer.closed is True
+        assert session.writer.state.value == "closed"
+
+
 class TestRiskWorkerStartupCleanup:
     """Startup-failure paths run through the real `_startup`."""
 

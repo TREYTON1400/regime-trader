@@ -54,6 +54,7 @@ from typing import Optional
 
 from core.cancel_boundary import CancelBoundary
 from core.cancel_permit import CancelPermitRegistry
+from core.liquidation_permit import LiquidationAuthorizer
 from core.mutation_authority import MutationAuthority
 from core.mutation_journal_session import JournalSession
 from core.mutation_lease import MutationLeaseManager
@@ -181,7 +182,18 @@ class MutationRuntime:
         self._mutation_authority: Optional[MutationAuthority] = authority
         self._mutation_lease_manager: Optional[MutationLeaseManager] = (
             lease_manager)
+        self._liquidation_authorizer: Optional[LiquidationAuthorizer] = None
         self._closed: bool = False
+
+        # CIRCUIT-BREAKER L2-C. Liquidation authorisation exists iff the
+        # lease manager does, and it is composed from THIS runtime: it is
+        # handed `self` and reads the session, authority and lease manager
+        # from the fields just assigned, so no other pair can be supplied.
+        # Built last, after every other object; it reaches no venue, starts
+        # with its execution policy UNDECLARED (refusing everything), and
+        # nothing calls it yet.
+        if lease_manager is not None:
+            self._liquidation_authorizer = LiquidationAuthorizer(owner=self)
 
     # -- composed objects, read-only -------------------------------------
 
@@ -261,6 +273,18 @@ class MutationRuntime:
         """
         return self._mutation_lease_manager
 
+    @property
+    def liquidation_authorizer(self) -> Optional[LiquidationAuthorizer]:
+        """
+        This runtime's liquidation authorisation, or None with no authority.
+
+        It issues a capability and single-use permits bound to this
+        runtime, its lease and the journal's durably accepted trip, and
+        nothing else: no broker, no record, no re-arm. Closing the runtime
+        invalidates everything it issued.
+        """
+        return self._liquidation_authorizer
+
     # -- lifetime ---------------------------------------------------------
 
     def close(self) -> None:
@@ -286,4 +310,8 @@ class MutationRuntime:
         if self._closed:
             return
         self._closed = True
+        # Invalidated BEFORE the journal is released, so no permit is ever
+        # usable over a closed session. `close()` there cannot fail.
+        if self._liquidation_authorizer is not None:
+            self._liquidation_authorizer.close()
         self._session.close()

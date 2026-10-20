@@ -1781,10 +1781,21 @@ class _Session:
         self.writer = object()
 
 
+class _LiquidationAuthorizer:
+    """A real SAFE runtime always carries one (circuit-breaker L2-C)."""
+
+    def __init__(self):
+        self.declared = []
+
+    def declare_execution_policy(self, *, dry_run):
+        self.declared.append(dry_run)
+
+
 class _Runtime:
     def __init__(self, verdict):
         self.replay_verdict = verdict
         self.session = _Session()
+        self.liquidation_authorizer = _LiquidationAuthorizer()
 
 
 class TestStartupLoopBehaviour:

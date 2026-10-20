@@ -510,10 +510,36 @@ class Orchestrator:
         # make the next start refuse with a lock conflict that describes
         # nothing about what actually went wrong.
         try:
+            self._declare_liquidation_policy()
             self._startup_components()
         except BaseException:
             self._release_mutation_runtime()
             raise
+
+    def _declare_liquidation_policy(self) -> None:
+        """
+        CIRCUIT-BREAKER L2-C: declare, once, whether this process may ever
+        authorise liquidation. A dry run may not -- not even for a durably
+        accepted trip replayed from the journal.
+
+        The runtime has no dry-run notion (bootstrap takes only the client),
+        so the lifecycle owner, which holds `_dry_run`, declares it here,
+        before any component exists and before anything else can reach the
+        authoriser. The authoriser refuses everything until this call, and
+        refuses a second declaration, so the decision can be neither skipped
+        nor overridden later. No broker is contacted and nothing is written.
+
+        Raises:
+            RuntimeError: a SAFE runtime exposes no liquidation authoriser.
+        """
+        runtime = self._mutation_runtime
+        authorizer = runtime.liquidation_authorizer
+        if authorizer is None:
+            raise RuntimeError(
+                "refusing to start: the mutation runtime reported "
+                "SAFE_TO_MUTATE but exposes no liquidation authoriser, so "
+                "its dry-run policy cannot be declared.")
+        authorizer.declare_execution_policy(dry_run=self._dry_run)
 
     def _startup_components(self) -> None:
         """

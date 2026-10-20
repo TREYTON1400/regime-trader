@@ -599,6 +599,7 @@ class TestSurface:
         assert public == [
             "cancel_boundary",
             "close",
+            "liquidation_authorizer",
             "mutation_authority",
             "mutation_lease_manager",
             "permit_registry",
@@ -736,6 +737,7 @@ class TestStructure:
         assert core_imports == [
             "core.cancel_boundary",
             "core.cancel_permit",
+            "core.liquidation_permit",
             "core.mutation_authority",
             "core.mutation_journal_session",
             "core.mutation_lease",
@@ -811,6 +813,10 @@ class TestStructure:
         sanctioned = {"mutation_runtime.py"}
         if tw.bootstrap_module_exists():
             sanctioned.add(tw.BOOTSTRAP_MODULE)
+        # CIRCUIT-BREAKER L2-C: the owner-type check in `liquidation_permit`
+        # (one lazy import, no construction, no call). See test_67 in
+        # tests/test_mutation_authority.py for the same admission.
+        sanctioned.add("liquidation_permit.py")
         for path in paths:
             if not path.exists() or path.name in sanctioned:
                 continue

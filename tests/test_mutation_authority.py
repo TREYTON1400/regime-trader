@@ -1561,9 +1561,15 @@ class TestCompositionRoot:
     #: other module -- `FORBIDDEN_PROJECT_MODULES` below still names every
     #: broker-facing and wiring module individually, and the cancellation
     #: boundary still has no production caller.
+    #:
+    #: THE LIQUIDATION AUTHORISER JOINED IT IN CIRCUIT-BREAKER L2-C, on the
+    #: same terms: the root owns one per runtime, built over its own session
+    #: and lease manager iff authority exists. It reaches no venue and has
+    #: no production caller; `tests/test_liquidation_permit.py` pins that.
     ALLOWED_PROJECT_IMPORTS = frozenset({
         "core.cancel_boundary",
         "core.cancel_permit",
+        "core.liquidation_permit",
         "core.mutation_authority",
         "core.mutation_journal_session",
         "core.mutation_lease",
@@ -1927,6 +1933,13 @@ class TestCompositionRoot:
         allowed = {tw.COMPOSITION_ROOT}
         if tw.bootstrap_module_exists():
             allowed.add(tw.BOOTSTRAP_MODULE)
+        # CIRCUIT-BREAKER L2-C: `liquidation_permit` names `MutationRuntime`
+        # ONLY to require that its owner is exactly one -- one lazy import
+        # inside `_runtime_type`, never a construction, never a call into
+        # the runtime's lifecycle. The runtime is its sole constructor and
+        # passes itself. Pinned in tests/test_liquidation_permit.py
+        # (test_91, test_95), and `test_68` still forbids construction.
+        allowed.add("liquidation_permit.py")
         importers = tw.offending_importers("mutation_runtime", allowed)
         assert importers == [], importers
         namers = tw.offending_references(allowed, "MutationRuntime")
@@ -2093,6 +2106,7 @@ class TestCompositionRoot:
         assert self.ALLOWED_PROJECT_IMPORTS == frozenset({
             "core.cancel_boundary",
             "core.cancel_permit",
+            "core.liquidation_permit",
             "core.mutation_authority",
             "core.mutation_journal_session",
             "core.mutation_lease",

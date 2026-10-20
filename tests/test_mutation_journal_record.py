@@ -1586,10 +1586,17 @@ class TestNotWired:
         # injected callable and cannot reach a broker mutator.
         # CIRCUIT-BREAKER L2-B ADDS THE TRIP COORDINATOR, THE EIGHTH. It
         # builds accepted-risk-trip records only and holds no client.
+        # CIRCUIT-BREAKER L2-C ADDS `liquidation_permit`, THE NINTH, AND IT
+        # BUILDS NO RECORD AT ALL. It names three vocabulary types --
+        # `JournalMode`, `RiskTripAcceptedRecord`, `RiskTripStatus` -- to
+        # type-check the durable accepted trip it reads from the writer.
+        # tests/test_liquidation_permit.py pins those three names, no
+        # serializer and no record construction.
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
                           "cancel_boundary", "cancel_reconciler",
-                          "risk_off_worker", "risk_trip_coordinator"}, (
+                          "risk_off_worker", "risk_trip_coordinator",
+                          "liquidation_permit"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

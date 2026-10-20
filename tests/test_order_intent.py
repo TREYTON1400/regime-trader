@@ -986,6 +986,13 @@ class TestNotWired:
             expected.add(pathlib.Path(tw.PROVISIONING_MODULE).stem)
         if tw.bootstrap_module_exists():
             expected.add(pathlib.Path(tw.BOOTSTRAP_MODULE).stem)
+        # CIRCUIT-BREAKER L2-C ADDS `liquidation_permit`. It imports the
+        # session module only to require `type(session) is JournalSession`
+        # on the session it reads FROM its owning runtime, and it only READS
+        # the writer (mode, fingerprint, accepted_risk_trip) -- never appends
+        # or closes, pinned in tests/test_liquidation_permit.py. It imports
+        # `core.mutation_journal` not at all. Unconditional: it exists.
+        expected.add("liquidation_permit")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

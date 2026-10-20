@@ -1053,7 +1053,15 @@ class TestNoWiring:
     #: has zero production callers, and it imports `core.mutation_journal`
     #: not at all -- `JournalMode` comes from the record module, so this
     #: entry cannot become a route into the writer module.
+    #: `liquidation_permit` is the fifth (circuit-breaker L2-C). It retains
+    #: the writer to READ the journal's mode, fingerprint and durably
+    #: accepted risk trip -- the provenance a liquidation permit is bound
+    #: to by identity -- and exact-type-checks the session itself. It never
+    #: appends or closes through the writer, which
+    #: `tests/test_liquidation_permit.py` pins structurally, and it is
+    #: constructed only by the composition root with no production caller.
     SESSION_IMPORTERS = ("cancel_boundary.py",
+                         "liquidation_permit.py",
                          "mutation_replay_gate.py",
                          "order_executor.py",
                          "submission_boundary.py")
@@ -1112,6 +1120,7 @@ class TestNoWiring:
         what makes `test_55` a statement about a reviewed set.
         """
         assert self.SESSION_IMPORTERS == ("cancel_boundary.py",
+                                          "liquidation_permit.py",
                                           "mutation_replay_gate.py",
                                           "order_executor.py",
                                           "submission_boundary.py"), \

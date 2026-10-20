@@ -1301,6 +1301,13 @@ class TestNoWiring:
             expected.append(tw.PROVISIONING_MODULE)
         if tw.bootstrap_module_exists():
             expected.append(tw.BOOTSTRAP_MODULE)
+        # CIRCUIT-BREAKER L2-C ADDS `liquidation_permit`. It imports the
+        # session module only to require `type(session) is JournalSession`
+        # on the session it reads FROM its owning runtime, and it only READS
+        # the writer (mode, fingerprint, accepted_risk_trip) -- never appends
+        # or closes, pinned in tests/test_liquidation_permit.py. It imports
+        # `core.mutation_journal` not at all. Unconditional: it exists.
+        expected.append("liquidation_permit.py")
         assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):

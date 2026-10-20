@@ -2724,8 +2724,16 @@ class TestCancelArchitectureIsPinned:
          "3886fcfbeb4cb565ba29d3205882d693de63d1a13124b451b7154a905ebce3b6"),
         ("core/cancel_permit.py",
          "1f01a590bbbb610494ee84e989b4c3de38af6ca1f331321d38528a5ecc5e694c"),
+        # RE-PINNED BY CIRCUIT-BREAKER L2-C, under explicit owner
+        # authorisation and pending independent re-review. The previous
+        # digest, b459bac7d24b136a2386ac0637b50020c4c85010e5857ee3ab922def6ba6326b,
+        # is the blob at 46bd2c9. The L2-C diff is additive only (+28/-0):
+        # one import, one Optional field, one `LiquidationAuthorizer(owner=
+        # self)` construction iff a lease manager exists, one read-only
+        # property, and one `close()` call before the session is released.
+        # The submission and cancellation composition is byte-unchanged.
         ("core/mutation_runtime.py",
-         "b459bac7d24b136a2386ac0637b50020c4c85010e5857ee3ab922def6ba6326b"),
+         "b2b91cd545a23643717e11aab8feb3755e6878411e155bce24c949ca917e206e"),
     ])
     def test_s16_s17_s18_the_closed_primitives_are_byte_identical(
             self, rel, digest):

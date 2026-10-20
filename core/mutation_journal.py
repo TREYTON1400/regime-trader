@@ -595,6 +595,26 @@ class MutationJournalWriter:
     def next_seq(self) -> int:
         return self._next_seq
 
+    @property
+    def accepted_risk_trip(self) -> Optional[RiskTripAcceptedRecord]:
+        """
+        The durably accepted risk trip this journal holds, or None.
+
+        READ-ONLY, AND THE ONLY SOURCE OF THAT ANSWER. The value is set in
+        exactly two places: from the verified replay at resume, and after
+        `append_risk_trip_accepted_at_next_seq` made a record durable. So
+        the object returned here is either the replayed record or the
+        record this writer itself appended. Liquidation authorisation
+        (circuit-breaker L2-C) checks provenance by IDENTITY against this
+        value, so a record a caller built from the same facts is refused.
+
+        Read under the append lock so it never observes a half-finished
+        append. It grants nothing: no append, no broker and no permit
+        follows from reading it.
+        """
+        with self._lock:
+            return self._risk_trip
+
     # -- construction --------------------------------------------------
 
     @classmethod
