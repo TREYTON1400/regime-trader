@@ -510,7 +510,12 @@ class TestMutationSurfaceHasNotDrifted:
         # naming `liquidate_all` (it refuses unconditionally; bulk
         # liquidation goes only through the protected boundary). Pinned by
         # name so a restored raw call fails here.
-        assert len(derived) >= 10, f"detector found only {len(derived)} boundaries"
+        # EIGHT SINCE F17 RAW-CANCEL CONTAINMENT: `cancel_order` and
+        # `cancel_order_by_id` refuse unconditionally and no longer name a
+        # raw DELETE. Pinned by name so a restored raw cancel fails here.
+        assert len(derived) >= 8, f"detector found only {len(derived)} boundaries"
+        assert "cancel_order" not in derived, sorted(derived)
+        assert "cancel_order_by_id" not in derived, sorted(derived)
         assert "modify_stop" not in derived, sorted(derived)
         assert "close_all_positions" not in derived, sorted(derived)
         # F17 Slice B: the protected cancellation is a broker mutator site

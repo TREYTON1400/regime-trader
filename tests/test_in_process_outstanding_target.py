@@ -1004,8 +1004,10 @@ class TestMutationPathCensus:
             ("orchestrator.py", "_on_crypto_bar", "submit_order"),
             # latent -- zero production callers
             ("order_executor.py", "cancel_all", "cancel_all_orders"),
-            ("order_executor.py", "cancel_order", "cancel_order_by_id"),
-            ("order_executor.py", "cancel_order_by_id", "cancel_order_by_id"),
+            # F17 RAW-CANCEL CONTAINMENT REMOVED TWO SITES HERE:
+            # `cancel_order` and `cancel_order_by_id` no longer name
+            # `_trading.cancel_order_by_id` -- both refuse unconditionally.
+            # A restored raw DELETE in either reappears here and fails.
             ("order_executor.py", "close_position", "_mutate_once"),
             ("order_executor.py", "execute_rebalance", "_mutate_once"),
             ("order_executor.py", "submit_bracket_order", "_mutate_once"),

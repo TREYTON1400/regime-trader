@@ -129,6 +129,15 @@ class LegacyLiquidationRefused(RuntimeError):
     """
 
 
+class LegacyCancellationRefused(RuntimeError):
+    """
+    A retired raw individual-cancellation route was called. Nothing was
+    sent: an individual cancellation goes only through the protected
+    exact-target `CancelBoundary`, which needs a provenance and identity
+    contract these routes never received.
+    """
+
+
 class ProtectedSubmissionError(RuntimeError):
     """
     The protected submission path refused, or could not be trusted (F17-6).
@@ -2167,42 +2176,28 @@ class OrderExecutor:
 
     def cancel_order(self, trade_id: str) -> bool:
         """
-        Cancel a single order identified by our internal trade_id.
+        RETIRED (F17 raw-cancel containment): refuses unconditionally, at entry.
 
-        Args:
-            trade_id: Internal UUID assigned at submission time.
+        This was an unjournalled `DELETE /orders/{id}` keyed on a local
+        trade id, with no durable PREPARED, no exact-target lookup, no lease
+        and no permit -- and it reported success on the mere absence of an
+        exception. An individual cancellation now has exactly one route: the
+        protected `CancelBoundary`, reached through `_protected_cancel`. It
+        is NOT routed there automatically: that path requires an exact
+        broker target and a provenance contract this caller never supplied.
 
-        Returns:
-            True if cancellation was submitted, False if not found / already terminal.
+        Refuses in EVERY mode -- dry-run, PAPER and LIVE -- before reading
+        the order log or touching the client, the SDK, any lookup or the
+        journal. There is no fallback and no retry, and nothing is marked
+        cancelled.
+
+        Raises:
+            LegacyCancellationRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("cancel_order", f"trade_id={trade_id}")
-
-        record = self._order_log.get(trade_id)
-        if record is None:
-            return False
-
-        if record.status in (
-            OrderStatus.FILLED,
-            OrderStatus.CANCELLED,
-            OrderStatus.EXPIRED,
-            OrderStatus.FAILED,
-        ):
-            return False
-
-        if record.alpaca_order_id is None:
-            return False
-
-        try:
-            self._client._trading.cancel_order_by_id(record.alpaca_order_id)
-        except Exception as exc:
-            if self._logger:
-                self._logger.log_error(
-                    f"cancel_order failed for trade_id={trade_id}: {exc}"
-                )
-            return False
-
-        record.status = OrderStatus.CANCELLED
-        return True
+        raise LegacyCancellationRefused(
+            "OrderExecutor.cancel_order is retired; an individual "
+            "cancellation goes only through the protected exact-target "
+            "CancelBoundary. Nothing was sent.")
 
     def cancel_all_orders(self) -> int:
         """
@@ -4111,25 +4106,26 @@ class OrderExecutor:
 
     def cancel_order_by_id(self, order_id: str) -> bool:
         """
-        Cancel a specific open order by Alpaca order ID (backward-compat).
+        RETIRED (F17 raw-cancel containment): refuses unconditionally, at entry.
 
-        Args:
-            order_id: Alpaca order UUID.
+        This was the backward-compat raw `DELETE /orders/{id}`: no durable
+        PREPARED, no exact-target lookup, no lease and no permit, and success
+        was reported on the absence of an exception. It is NOT routed to
+        `_protected_cancel`: that path requires the provenance and identity
+        contract the protected `CancelBoundary` enforces, which a bare order
+        id from this caller does not carry.
 
-        Returns:
-            True if successfully cancelled, False otherwise.
+        Refuses in EVERY mode -- dry-run, PAPER and LIVE -- before touching
+        the client, the SDK, any lookup, the order log or the journal. There
+        is no fallback and no retry.
+
+        Raises:
+            LegacyCancellationRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("cancel_order_by_id", f"order_id={order_id}")
-
-        try:
-            self._client._trading.cancel_order_by_id(order_id)
-            # Also mark any matching record in the log
-            for record in self._order_log.values():
-                if record.alpaca_order_id == order_id:
-                    record.status = OrderStatus.CANCELLED
-            return True
-        except Exception:
-            return False
+        raise LegacyCancellationRefused(
+            "OrderExecutor.cancel_order_by_id is retired; an individual "
+            "cancellation goes only through the protected exact-target "
+            "CancelBoundary. Nothing was sent.")
 
     def cancel_all(self) -> int:
         """

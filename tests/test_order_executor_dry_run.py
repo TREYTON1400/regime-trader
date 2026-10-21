@@ -84,8 +84,11 @@ MUTATION_BOUNDARIES = (
     # F17 Slice B: the one protected cancellation path. This is where the
     # public client DELETE is named, under the mutation lease.
     "_protected_cancel",
-    "cancel_order",
-    "cancel_order_by_id",
+    # `cancel_order` AND `cancel_order_by_id` LEFT THIS INVENTORY IN F17
+    # RAW-CANCEL CONTAINMENT, for the reason `close_all_positions` did: they
+    # no longer cause a broker mutation in ANY mode -- each refuses with
+    # `LegacyCancellationRefused` before touching anything, so they are not
+    # dry-run-gated boundaries but retired ones. Pinned separately below.
     "close_position",
     # `close_all_positions` LEFT THIS INVENTORY IN CIRCUIT-BREAKER L2-D2B: it
     # no longer causes a broker mutation in ANY mode -- it refuses with
@@ -454,13 +457,39 @@ class TestRefusalPrecedesPreparatoryReads:
         )
 
     def test_cancel_order_refuses_before_touching_the_order_log(self):
-        ex = _executor(dry_run=True)
-        ex._order_log["t1"] = _record()
-        with pytest.raises(DryRunMutationError):
-            ex.cancel_order("t1")
-        assert ex._order_log["t1"].status == OrderStatus.SUBMITTED, (
-            "local state was mutated despite refusal"
-        )
+        """
+        RETIRED (F17 raw-cancel containment): the refusal is no longer the
+        dry-run gate but an unconditional one, and it still precedes every
+        read of the order log and every client or SDK contact.
+        """
+        from core.order_executor import LegacyCancellationRefused
+        for dry_run in (True, False):
+            client = _broker_client()
+            ex = _executor(dry_run=dry_run, client=client)
+            ex._order_log["t1"] = _record()
+            with pytest.raises(LegacyCancellationRefused):
+                ex.cancel_order("t1")
+            assert ex._order_log["t1"].status == OrderStatus.SUBMITTED, (
+                "local state was mutated despite refusal")
+            assert _mutation_calls(client) == []
+            assert not client._trading.cancel_order_by_id.called
+            assert not client.cancel_order.called
+
+    def test_cancel_order_by_id_refuses_before_any_contact(self):
+        """RETIRED (F17 raw-cancel containment), in both modes."""
+        from core.order_executor import LegacyCancellationRefused
+        oid = "33333333-4444-4555-8666-777777777777"
+        for dry_run in (True, False):
+            client = _broker_client()
+            ex = _executor(dry_run=dry_run, client=client)
+            ex._order_log["t1"] = _record()
+            ex._order_log["t1"].alpaca_order_id = oid
+            with pytest.raises(LegacyCancellationRefused):
+                ex.cancel_order_by_id(oid)
+            assert ex._order_log["t1"].status == OrderStatus.SUBMITTED
+            assert _mutation_calls(client) == []
+            assert not client._trading.cancel_order_by_id.called
+            assert not client.cancel_order.called
 
     def test_cancel_all_orders_does_not_mark_records_cancelled(self):
         ex = _executor(dry_run=True)
@@ -738,6 +767,27 @@ class TestLiveModeUnaffected:
         with pytest.raises(LegacyLiquidationRefused):
             ex.close_all_positions(reason="circuit_breaker")
         assert not client.liquidate_all.called
+
+    @pytest.mark.parametrize("method,arg", [
+        ("cancel_order", "t1"),
+        ("cancel_order_by_id", "33333333-4444-4555-8666-777777777777")])
+    def test_live_raw_individual_cancel_no_longer_reaches_broker(self, method,
+                                                                arg):
+        """
+        INVERTED, NOT DELETED (F17 raw-cancel containment). These were the
+        live positive controls for an unjournalled DELETE; outside dry-run
+        they now refuse too, with zero client or SDK contact. The one
+        individual cancellation left is the protected `_protected_cancel`.
+        """
+        from core.order_executor import LegacyCancellationRefused
+        client = _broker_client()
+        ex = _executor(dry_run=False, client=client)
+        ex._order_log["t1"] = _record()
+        with pytest.raises(LegacyCancellationRefused):
+            getattr(ex, method)(arg)
+        assert not client._trading.cancel_order_by_id.called
+        assert not client.cancel_order.called
+        assert _mutation_calls(client) == []
 
     def test_live_shutdown_cancel_all_orders_reaches_broker(self):
         client = _broker_client()
@@ -1091,7 +1141,16 @@ class TestSurfaceIsComplete:
         # naming `liquidate_all`: it refuses unconditionally, and bulk
         # liquidation reaches the broker only through the protected
         # boundary. Pinned below so a restored raw call fails here.
-        assert len(derived) == 10, f"detector found {len(derived)} boundaries"
+        # EIGHT SINCE F17 RAW-CANCEL CONTAINMENT. `cancel_order` and
+        # `cancel_order_by_id` stopped naming `_trading.cancel_order_by_id`:
+        # both refuse unconditionally, and an individual cancellation
+        # reaches the broker only through `_protected_cancel`. Pinned below
+        # so a restored raw DELETE fails here.
+        assert len(derived) == 8, f"detector found {len(derived)} boundaries"
+        for retired in ("cancel_order", "cancel_order_by_id"):
+            assert retired not in derived, (
+                f"{retired} names a broker mutator again -- the retired "
+                f"unjournalled individual cancellation has come back")
         assert "close_all_positions" not in derived, (
             "close_all_positions names a broker mutator again -- the retired "
             "unjournalled bulk liquidation has come back")

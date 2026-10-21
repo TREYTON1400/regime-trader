@@ -985,17 +985,54 @@ class TestRiskReductionUnblocked:
         assert not client._trading.replace_order_by_id.called
 
     def test_33_cancel_order_available(self):
+        """
+        MOVED (F17 raw-cancel containment), as test_37 moved for bulk
+        liquidation. The raw `cancel_order` wrapper is retired and refuses
+        with zero client contact. Individual cancellation's only route is
+        the protected `_protected_cancel` -- whose availability under stale
+        provenance is what this class cares about, pinned in test_34.
+        """
+        from core.order_executor import LegacyCancellationRefused
         client = _broker_client()
         ex = _executor(client)
         ex._order_log["t1"] = _record()
-        ex.cancel_order("t1")
-        assert client._trading.cancel_order_by_id.called
+        with pytest.raises(LegacyCancellationRefused):
+            ex.cancel_order("t1")
+        assert not client._trading.cancel_order_by_id.called
+        assert not client.cancel_order.called
 
     def test_34_cancel_order_by_id_available(self):
+        """
+        MOVED (F17 raw-cancel containment). The raw `cancel_order_by_id`
+        refuses with zero client contact. THE INTENT IS KEPT ON THE
+        PROTECTED ROUTE: stale market data must never block an individual
+        cancellation, so `_protected_cancel` must consult no provenance,
+        freshness or quote gate -- pinned structurally, the way test_38 pins
+        it for bulk liquidation.
+        """
+        from core.order_executor import LegacyCancellationRefused
         client = _broker_client()
         ex = _executor(client)
-        ex.cancel_order_by_id("33333333-4444-4555-8666-777777777777")
-        assert client._trading.cancel_order_by_id.called
+        with pytest.raises(LegacyCancellationRefused):
+            ex.cancel_order_by_id("33333333-4444-4555-8666-777777777777")
+        assert not client._trading.cancel_order_by_id.called
+        assert not client.cancel_order.called
+
+        import ast
+        import core.order_executor as mod
+        tree = ast.parse(inspect.getsource(mod))
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                  and f.name == "_protected_cancel")
+        names = ({n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+                 | {n.attr for n in ast.walk(fn)
+                    if isinstance(n, ast.Attribute)})
+        for forbidden in ("_refuse_if_stale_for_new_exposure",
+                          "require_fresh", "is_stale", "get_latest_quote",
+                          "quote_fetcher", "market_data_asof",
+                          "regime_asof"):
+            assert forbidden not in names, forbidden
 
     def test_35_cancel_all_orders_available(self):
         client = _broker_client()
@@ -1224,8 +1261,13 @@ class TestDryRunInteraction:
         # SIXTEEN SINCE CIRCUIT-BREAKER L2-D2B: `close_all_positions` left
         # the ring because it no longer reaches the broker in ANY mode -- it
         # refuses unconditionally, which is stronger than a dry-run gate.
-        assert len(gated) == 16, sorted(gated)
+        # FOURTEEN SINCE F17 RAW-CANCEL CONTAINMENT: `cancel_order` and
+        # `cancel_order_by_id` left the ring for the same reason -- they
+        # refuse unconditionally, in every mode, before any contact.
+        assert len(gated) == 14, sorted(gated)
         assert "close_all_positions" not in gated, sorted(gated)
+        assert "cancel_order" not in gated, sorted(gated)
+        assert "cancel_order_by_id" not in gated, sorted(gated)
         for name in ("_protected_initial_submit", "_protected_submit",
                      "_protected_cancel",
                      "_submit_bounded_retry", "_submit_market_retry"):

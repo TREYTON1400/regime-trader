@@ -671,7 +671,15 @@ class TestModifyStop:
 class TestCancelClose:
 
     def test_cancel_order_updates_record(self, executor, mock_client):
-        """cancel_order(trade_id) → OrderRecord.status = CANCELLED."""
+        """
+        INVERTED, NOT DELETED (F17 raw-cancel containment). This was the
+        positive control for an unjournalled DELETE that marked the record
+        CANCELLED on the absence of an exception. `cancel_order` now refuses
+        at entry: no DELETE, and the record is NOT marked cancelled -- a
+        local CANCELLED with no broker evidence was exactly the false
+        success the retirement removes.
+        """
+        from core.order_executor import LegacyCancellationRefused
         trade_id = executor._generate_trade_id()
         rec = OrderRecord(
             trade_id=trade_id, symbol="SPY", side="buy",
@@ -685,9 +693,10 @@ class TestCancelClose:
         )
         executor._order_log[trade_id] = rec
         mock_client._trading.cancel_order_by_id.return_value = MagicMock()
-        result = executor.cancel_order(trade_id)
-        assert result is True
-        assert executor._order_log[trade_id].status == OrderStatus.CANCELLED
+        with pytest.raises(LegacyCancellationRefused, match="retired"):
+            executor.cancel_order(trade_id)
+        assert not mock_client._trading.cancel_order_by_id.called
+        assert executor._order_log[trade_id].status == OrderStatus.SUBMITTED
 
     def test_close_all_positions_single_attempt_no_poll(self, executor,
                                                         mock_client):
