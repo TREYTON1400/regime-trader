@@ -121,14 +121,18 @@ from core.mutation_journal_record import (
     deserialize_cancel_transition,
     deserialize_liquidation_outcome,
     deserialize_liquidation_prepared,
+    deserialize_liquidation_recovery,
     deserialize_prepared,
     deserialize_risk_baseline,
     deserialize_risk_trip_accepted,
     risk_trip_successor_error,
     liquidation_outcome_error,
     liquidation_prepared_error,
+    liquidation_recovery_error,
+    apply_liquidation_recovery,
     LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
+    LiquidationRecoveryObservationRecord,
     RiskTripAcceptedRecord,
     deserialize_transition,
     prepared_records_conflict,
@@ -420,6 +424,15 @@ class ReplayResult(NamedTuple):
     #: from `liquidation_reconciliation` -- ACKNOWLEDGED (even empty or
     #: partial), REJECTED and AMBIGUOUS all leave it outstanding.
     liquidation_outcome: Optional[LiquidationOutcomeRecord] = None
+    #: The LATEST durable recovery observation per attributed close order,
+    #: sorted by order id. Latest by SEQUENCE, never by status; earlier
+    #: reads stay on disk and are not copied here, so this is bounded by the
+    #: outcome's SUCCEEDED entries (at most `MAX_LIQUIDATION_OBSERVATIONS`).
+    #: EVIDENCE ONLY: reported beside the attempt, it never removes it from
+    #: `liquidation_reconciliation` -- not even when every attributed order
+    #: was observed terminal. Defaulted for the same compatibility reason.
+    liquidation_recovery_observations: Tuple[
+        LiquidationRecoveryObservationRecord, ...] = ()
 
     @property
     def mutation_reconciliation_required(self) -> bool:
@@ -926,6 +939,37 @@ def _fold_liquidation_outcome(outcomes: list, attempts: list,
     outcomes[0] = record
 
 
+def _fold_liquidation_recovery(recoveries: list, attempts: list,
+                               outcomes: list, payload: Mapping[str, Any],
+                               offset: int, *, header_fingerprint: str,
+                               header_mode_value: str) -> None:
+    """
+    Fold one `liquidation_recovery_observation` against the PREPARED and
+    outcome already folded, using the writer's own rule
+    (`liquidation_recovery_error`): both must precede it, and the order
+    must be one SUCCEEDED entry of that outcome. Repeated observations of
+    one order are legal history; the holder keeps only the latest per
+    order, and nothing folded here touches debt.
+    """
+    record = _deserialize(deserialize_liquidation_recovery, payload, offset,
+                          "liquidation_recovery_observation")
+    if record.account_fingerprint != header_fingerprint:
+        raise JournalIntegrityError(
+            f"liquidation_recovery_observation at offset {offset} carries an "
+            f"account fingerprint that does not match this journal's header.")
+    if record.mode.value != header_mode_value:
+        raise JournalIntegrityError(
+            f"liquidation_recovery_observation at offset {offset} claims "
+            f"mode {record.mode.value!r}, but this journal's header is "
+            f"{header_mode_value!r}.")
+    error = liquidation_recovery_error(attempts[0], outcomes[0], record)
+    if error is not None:
+        raise JournalIntegrityError(
+            f"liquidation_recovery_observation at offset {offset} cannot "
+            f"follow the history before it: {error}")
+    recoveries[0] = apply_liquidation_recovery(recoveries[0], record)
+
+
 def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
                           offset: int, *, header_fingerprint: str,
                           header_mode_value: str) -> None:
@@ -1050,7 +1094,8 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                  baselines: Optional[list] = None,
                  trips: Optional[list] = None,
                  attempts: Optional[list] = None,
-                 outcomes: Optional[list] = None) -> None:
+                 outcomes: Optional[list] = None,
+                 recoveries: Optional[list] = None) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -1218,6 +1263,18 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
         _fold_liquidation_outcome(outcomes, attempts, payload, offset,
                                   header_fingerprint=header_fingerprint,
                                   header_mode_value=header_mode_value)
+        return
+
+    if record_type == "liquidation_recovery_observation":
+        if attempts is None or outcomes is None or recoveries is None:
+            raise JournalIntegrityError(
+                f"liquidation_recovery_observation at offset {offset} cannot "
+                f"be folded: no attempt, outcome or recovery accumulator was "
+                f"supplied.")
+        _fold_liquidation_recovery(recoveries, attempts, outcomes, payload,
+                                   offset,
+                                   header_fingerprint=header_fingerprint,
+                                   header_mode_value=header_mode_value)
         return
 
     # UNCHANGED, AND STILL THE LAST WORD. Two known types were added above by
@@ -1486,6 +1543,7 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         trips: list = [None]
         attempts: list = [None]
         outcomes: list = [None]
+        recoveries: list = [()]
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1526,7 +1584,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                         header_fingerprint=expected_fingerprint,
                         header_mode_value=mode.value,
                         baselines=baselines, trips=trips,
-                        attempts=attempts, outcomes=outcomes)
+                        attempts=attempts, outcomes=outcomes,
+                        recoveries=recoveries)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1584,6 +1643,7 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             liquidation_reconciliation=(
                 () if attempts[0] is None else (attempts[0].attempt_id,)),
             liquidation_outcome=outcomes[0],
+            liquidation_recovery_observations=recoveries[0],
         )
 
         if tail is not None:
@@ -1624,7 +1684,10 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             # refuses a second PREPARED for the same trip.
             liquidation_attempt=result.liquidation_attempt,
             # And its recorded outcome, so a resumed writer refuses another.
-            liquidation_outcome=result.liquidation_outcome)
+            liquidation_outcome=result.liquidation_outcome,
+            # And the latest recovery evidence, so the resumed writer's view
+            # equals this replay's. Evidence only; it enforces nothing.
+            liquidation_recovery=result.liquidation_recovery_observations)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

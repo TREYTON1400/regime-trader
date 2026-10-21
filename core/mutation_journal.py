@@ -54,7 +54,7 @@ import os
 import platform
 import threading
 from enum import Enum
-from typing import Any, Dict, Mapping, NamedTuple, Optional
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
 from core.mutation_journal_record import (
     CANCEL_LEGAL_TRANSITIONS,
@@ -66,20 +66,24 @@ from core.mutation_journal_record import (
     EMPTY_RISK_BASELINES,
     LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
+    LiquidationRecoveryObservationRecord,
     PreparedRecord,
     RiskBaselineRecord,
     RiskTripAcceptedRecord,
     TransitionRecord,
+    apply_liquidation_recovery,
     apply_risk_baseline,
     liquidation_attempt_key_material,
     liquidation_outcome_error,
     liquidation_prepared_error,
+    liquidation_recovery_error,
     risk_baseline_successor_error,
     risk_trip_successor_error,
     serialize_cancel_prepared,
     serialize_cancel_transition,
     serialize_liquidation_outcome,
     serialize_liquidation_prepared,
+    serialize_liquidation_recovery,
     serialize_prepared,
     serialize_risk_baseline,
     serialize_risk_trip_accepted,
@@ -577,7 +581,10 @@ class MutationJournalWriter:
                  liquidation_attempt: Optional[LiquidationPreparedRecord]
                  = None,
                  liquidation_outcome: Optional[LiquidationOutcomeRecord]
-                 = None) -> None:
+                 = None,
+                 liquidation_recovery: Tuple[
+                     LiquidationRecoveryObservationRecord, ...] = ()
+                 ) -> None:
         self._path = path
         self._mode = mode
         self._fingerprint = fingerprint
@@ -620,6 +627,15 @@ class MutationJournalWriter:
         # resumed writer refuses a second outcome replay would refuse.
         self._liquidation_outcome: Optional[LiquidationOutcomeRecord] = (
             liquidation_outcome)
+        # THE LATEST RECOVERY OBSERVATION PER ATTRIBUTED CLOSE ORDER --
+        # hydrated the same way, so this writer's view always equals what
+        # replay of its own file would reconstruct. An immutable tuple of
+        # immutable records, so holding it is not aliasing. Not needed to
+        # enforce the append rule (that reads the PREPARED and outcome) and
+        # never consulted for debt: it is evidence, nothing more.
+        self._liquidation_recovery: Tuple[
+            LiquidationRecoveryObservationRecord, ...] = tuple(
+                liquidation_recovery)
 
     # -- introspection -------------------------------------------------
 
@@ -686,6 +702,21 @@ class MutationJournalWriter:
         """
         with self._lock:
             return self._liquidation_outcome
+
+    @property
+    def liquidation_recovery_observations(
+            self) -> Tuple[LiquidationRecoveryObservationRecord, ...]:
+        """
+        The latest durable recovery observation per attributed close order.
+
+        READ-ONLY EVIDENCE. Set only from verified replay at resume, or
+        after `append_liquidation_recovery_observation_at_next_seq` made a
+        record durable. Latest by SEQUENCE, never by status. No member --
+        not even every order observed `filled` -- clears the attempt's
+        debt, restores authority, releases the reservation or re-arms.
+        """
+        with self._lock:
+            return self._liquidation_recovery
 
     # -- construction --------------------------------------------------
 
@@ -792,7 +823,9 @@ class MutationJournalWriter:
                risk_baselines: Any = None,
                risk_trip: Optional[RiskTripAcceptedRecord] = None,
                liquidation_attempt: Optional[LiquidationPreparedRecord] = None,
-               liquidation_outcome: Optional[LiquidationOutcomeRecord] = None
+               liquidation_outcome: Optional[LiquidationOutcomeRecord] = None,
+               liquidation_recovery: Tuple[
+                   LiquidationRecoveryObservationRecord, ...] = ()
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -834,7 +867,8 @@ class MutationJournalWriter:
                    next_seq=next_seq, cancel_states=cancel_states,
                    risk_baselines=risk_baselines, risk_trip=risk_trip,
                    liquidation_attempt=liquidation_attempt,
-                   liquidation_outcome=liquidation_outcome)
+                   liquidation_outcome=liquidation_outcome,
+                   liquidation_recovery=liquidation_recovery)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1685,6 +1719,73 @@ class MutationJournalWriter:
                 # not leave this writer READY to accept another.
                 if self._next_seq != record.seq \
                         and self._liquidation_outcome is not record:
+                    self._poison()
+                raise
+            return record
+
+    def append_liquidation_recovery_observation_at_next_seq(
+            self, record: LiquidationRecoveryObservationRecord
+            ) -> LiquidationRecoveryObservationRecord:
+        """
+        Durably record ONE read-only lookup of ONE attributed close order.
+
+        ATOMIC, UNDER THE ONE APPEND LOCK, against THIS writer's state:
+
+            READY -> next seq assigned -> full record validation (PAPER
+            only) -> journal account and mode -> bound to THIS writer's
+            durable PREPARED and its durable ACKNOWLEDGED outcome -> the
+            order is exactly one SUCCEEDED entry of that outcome (and, on
+            FOUND, the same symbol) -> not timestamped before the outcome ->
+            append + barrier -> publish the latest-per-order summary
+
+        REPEATABLE, NEVER RESOLVING. A later read of the same order is new
+        evidence at a new sequence; nothing is deduplicated, overwritten on
+        disk or assumed monotonic. No observation -- whatever the status --
+        clears debt, restores authority, releases the reservation, changes
+        HALT or makes a new attempt eligible.
+
+        Pre-write refusal writes nothing, consumes no sequence, publishes
+        nothing and leaves the writer READY. Once a write may have begun,
+        the shared helper poisons on any failure before the sequence
+        advances; and a failure after durability but before publication
+        poisons here, so no READY writer holds a stale summary after an
+        append that may be durable.
+
+        Raises:
+            JournalRecordError: malformed record, from the serializer.
+            MutationJournalError: writer not READY, wrong journal context,
+                no or mismatched PREPARED or outcome, or an order the
+                outcome does not attribute. Journal untouched.
+            JournalDurabilityError: write or barrier failed; writer POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_liquidation_recovery(record)
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="liquidation recovery observation",
+            )
+            error = liquidation_recovery_error(
+                self._liquidation_attempt, self._liquidation_outcome, record)
+            if error is not None:
+                raise MutationJournalError(
+                    f"liquidation recovery observation refused before any "
+                    f"byte was written: {error}")
+            published = apply_liquidation_recovery(
+                self._liquidation_recovery, record)
+            try:
+                self._append_payload_locked(payload, record.seq)
+                # Durable first, then published.
+                self._liquidation_recovery = published
+            except BaseException:
+                # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION, as for the
+                # outcome: an advanced sequence means the observation may be
+                # durable, and a READY writer must never hold a summary that
+                # replay of its own file would contradict.
+                if self._next_seq != record.seq \
+                        and self._liquidation_recovery is not published:
                     self._poison()
                 raise
             return record

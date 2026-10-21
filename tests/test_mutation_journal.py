@@ -1293,6 +1293,11 @@ class TestApiAndWiring:
                           # and the read-only durable outcome.
                           "append_liquidation_outcome_at_next_seq",
                           "liquidation_outcome",
+                          # Circuit-breaker L2-R1: one non-resolving recovery
+                          # observation append and its read-only latest-per-
+                          # order evidence. Grants and clears nothing.
+                          "append_liquidation_recovery_observation_at_next_seq",
+                          "liquidation_recovery_observations",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 

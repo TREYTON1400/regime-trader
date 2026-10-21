@@ -210,6 +210,15 @@ __all__ = [
     "liquidation_outcome_error",
     "serialize_liquidation_outcome",
     "deserialize_liquidation_outcome",
+    # -- liquidation recovery observation (circuit-breaker L2-R1) ------------
+    "LiquidationLookupDisposition",
+    "LiquidationOrderStatus",
+    "LIQUIDATION_RECOVERY_KEYS",
+    "LiquidationRecoveryObservationRecord",
+    "liquidation_recovery_error",
+    "apply_liquidation_recovery",
+    "serialize_liquidation_recovery",
+    "deserialize_liquidation_recovery",
 ]
 
 
@@ -3409,4 +3418,353 @@ def deserialize_liquidation_outcome(
         seq=_require_positive_int(mapping["seq"], "seq"),
     )
     _validate_liquidation_outcome(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Liquidation recovery observation (circuit-breaker L2-R1)
+# ---------------------------------------------------------------------------
+#
+# EVIDENCE, NEVER RESOLUTION. A `liquidation_recovery_observation` row records
+# what ONE read-only lookup of ONE close order established, some time after
+# the attempt's outcome. Every member below is NON-RESOLVING: replay keeps the
+# attempt in the liquidation-debt tuple, the PREPARED reservation is never
+# released, no authority is restored, HALT is untouched and no new attempt
+# becomes eligible -- whatever the observed status, and however many orders
+# were observed.
+#
+# A TERMINAL CLOSE ORDER IS A FACT ABOUT THAT ORDER ONLY. It does not
+# establish that the account is flat, that open orders were cancelled, that
+# no broker effect is pending, or that the bulk operation's own uncertainty
+# is resolved. So there is deliberately no terminality, flatness, inventory,
+# resolution or operator-override field here, and none is derived.
+#
+# ATTRIBUTION IS THE JOURNAL'S, NEVER THE CALLER'S. The only order a record
+# may name is one the authoritative ACKNOWLEDGED outcome already holds as a
+# SUCCEEDED entry, exactly once. A PREPARED alone, an outcome with no such
+# entry, a REJECTED or AMBIGUOUS outcome, or an id the outcome does not hold
+# yields no observation at all: those attempts stay blocking without invented
+# per-order evidence.
+#
+# NO IDENTITY BEYOND THE SEQUENCE. Two reads of one order are two pieces of
+# evidence, appended at two sequences. Nothing deduplicates them, nothing
+# infers that a status only moves forward, and nothing here is a broker
+# idempotency key.
+
+
+class LiquidationLookupDisposition(Enum):
+    """
+    What one exact close-order lookup established. MIRRORS, by VALUE, the
+    client's `OrderLookupOutcome` (a test pins the two together); defined
+    here because the record layer must not import the broker client.
+
+    NONE OF THESE IS RESOLUTION. FOUND does not mean the order is dead,
+    ABSENT is not terminality, and neither INCONCLUSIVE nor
+    PERMANENT_FAILURE says anything about whether the order exists.
+    """
+
+    FOUND = "found"
+    ABSENT = "absent"
+    INCONCLUSIVE = "inconclusive"
+    PERMANENT_FAILURE = "permanent_failure"
+
+
+class LiquidationOrderStatus(Enum):
+    """
+    The observed status of a FOUND close order, in a CLOSED vocabulary.
+
+    The named members are exactly this build's recognised order statuses
+    -- `order_executor._FILLED_STATUSES`, `_TERMINAL_DEAD_STATUSES` and
+    `cancel_reconciler._KNOWN_LIVE_STATUSES`, pinned by a test -- so the
+    record cannot quietly know more or fewer statuses than the code that
+    will one day read it. Anything else -- missing, empty, non-string or a
+    value this build has never seen -- is UNRECOGNIZED, never free text and
+    never a guess.
+
+    A STATUS IS NOT A CONCLUSION. Even `filled` or `canceled` here describes
+    that one order at that one read; this record never says so, and replay
+    never treats it as clearing anything.
+    """
+
+    NEW = "new"
+    ACCEPTED = "accepted"
+    PARTIALLY_FILLED = "partially_filled"
+    PENDING_CANCEL = "pending_cancel"
+    PENDING_REPLACE = "pending_replace"
+    REPLACED = "replaced"
+    SUSPENDED = "suspended"
+    STOPPED = "stopped"
+    DONE_FOR_DAY = "done_for_day"
+    FILLED = "filled"
+    CANCELED = "canceled"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+    #: Missing, empty, non-string or unknown. Establishes nothing.
+    UNRECOGNIZED = "unrecognized"
+
+
+#: The venue's structured "order not found" code. The NECESSARY shape of an
+#: ABSENT observation, mirrored from `alpaca_client.ORDER_NOT_FOUND_BROKER_CODE`
+#: (a test pins the two) because the record layer must not import the client.
+#: Necessary, not sufficient: ABSENT is still not terminality.
+_ORDER_NOT_FOUND_BROKER_CODE: int = 40410000
+
+LIQUIDATION_RECOVERY_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "attempt_id", "prepared_seq",
+    "outcome_seq", "source_trip_key", "trip_record_seq", "status",
+    "account_fingerprint", "mode", "order_id", "disposition", "order_symbol",
+    "order_status", "evidence", "observed_at", "seq",
+})
+
+
+class LiquidationRecoveryObservationRecord(NamedTuple):
+    """
+    One read-only lookup of one attributed close order. NON-RESOLVING.
+
+    CARRIED, AND REQUIRED TO EQUAL THE PREPARED: `attempt_id`,
+    `prepared_seq`, `source_trip_key`, `trip_record_seq`, `status` (exact
+    HALT), `account_fingerprint`, `mode`. REQUIRED TO EQUAL THE OUTCOME:
+    `outcome_seq`. `order_id` must be one SUCCEEDED entry of that outcome.
+
+    FOUND carries `order_symbol` (which must equal the outcome entry's) and
+    `order_status`; every other disposition carries neither. `evidence` is
+    the lookup's bounded diagnostics -- never on FOUND, required on ABSENT
+    with HTTP 404 and the not-found code. `observed_at` is when the lookup
+    answered, no earlier than the outcome it follows.
+    """
+
+    journal_schema: int
+    attempt_id: str
+    prepared_seq: int
+    outcome_seq: int
+    source_trip_key: str
+    trip_record_seq: int
+    status: RiskTripStatus
+    account_fingerprint: str
+    mode: "JournalMode"
+    order_id: str
+    disposition: LiquidationLookupDisposition
+    order_symbol: Optional[str]
+    order_status: Optional[LiquidationOrderStatus]
+    evidence: Optional[LiquidationEvidence]
+    observed_at: _datetime.datetime
+    seq: int
+
+
+def _validate_liquidation_recovery(
+        record: "LiquidationRecoveryObservationRecord") -> None:
+    """Validate every field. Shape and consistency only; never meaning."""
+    if type(record) is not LiquidationRecoveryObservationRecord:
+        raise JournalRecordError(
+            f"record must be exactly a LiquidationRecoveryObservationRecord, "
+            f"got {type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_hex_key(record.attempt_id, "attempt_id",
+                     _LIQUIDATION_ATTEMPT_ID_HEX_LENGTH)
+    _require_positive_int(record.prepared_seq, "prepared_seq")
+    _require_positive_int(record.outcome_seq, "outcome_seq")
+    _require_hex_key(record.source_trip_key, "source_trip_key",
+                     _SOURCE_TRIP_KEY_HEX_LENGTH)
+    _require_positive_int(record.trip_record_seq, "trip_record_seq")
+    _require_member(record.status, RiskTripStatus, "status")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_canonical_uuid(record.order_id, "order_id")
+    _require_member(record.disposition, LiquidationLookupDisposition,
+                    "disposition")
+    _require_utc(record.observed_at, "observed_at")
+    _require_positive_int(record.seq, "seq")
+    if not (record.trip_record_seq < record.prepared_seq
+            < record.outcome_seq < record.seq):
+        raise JournalRecordError(
+            f"a recovery observation (seq {record.seq}) must follow its "
+            f"outcome (seq {record.outcome_seq}), which must follow its "
+            f"PREPARED (seq {record.prepared_seq}) and trip (seq "
+            f"{record.trip_record_seq}).")
+    evidence = _validate_liquidation_evidence(record.evidence)
+    if record.disposition is LiquidationLookupDisposition.FOUND:
+        _require_symbol_text(record.order_symbol, required=True)
+        _require_member(record.order_status, LiquidationOrderStatus,
+                        "order_status")
+        if evidence is not None:
+            raise JournalRecordError(
+                "a FOUND observation carries the order's identity and "
+                "status, not lookup-failure evidence.")
+        return
+    if record.order_symbol is not None or record.order_status is not None:
+        raise JournalRecordError(
+            f"a {record.disposition.value.upper()} observation returned no "
+            f"order, so it carries no order_symbol and no order_status.")
+    if record.disposition is LiquidationLookupDisposition.ABSENT:
+        if evidence is None or evidence.http_status != 404 \
+                or evidence.broker_code != _ORDER_NOT_FOUND_BROKER_CODE:
+            raise JournalRecordError(
+                f"an ABSENT observation must carry evidence with HTTP 404 "
+                f"and broker code {_ORDER_NOT_FOUND_BROKER_CODE}. That shape "
+                f"is necessary, not sufficient -- and ABSENT is still not "
+                f"terminality.")
+
+
+def liquidation_recovery_error(
+        attempt: Optional["LiquidationPreparedRecord"],
+        outcome: Optional["LiquidationOutcomeRecord"],
+        record: "LiquidationRecoveryObservationRecord") -> Optional[str]:
+    """
+    Why *record* cannot be appended now, or None if it can. PURE.
+
+    Shared verbatim by the writer and by replay. Unlike the outcome rule,
+    there is NO "already recorded" refusal: a later read of the same order
+    is new evidence, and nothing here assumes a status only moves forward.
+    """
+    if attempt is None:
+        return "no durable liquidation PREPARED exists for this observation."
+    if outcome is None:
+        return ("the attempt has no durable outcome, so no close order is "
+                "attributable to it; a PREPARED-only attempt stays blocking "
+                "without per-order observations.")
+    if record.attempt_id != attempt.attempt_id:
+        return "the observation names a different attempt than the PREPARED."
+    if record.prepared_seq != attempt.seq:
+        return (f"the observation binds PREPARED seq {record.prepared_seq}, "
+                f"but the PREPARED is at seq {attempt.seq}.")
+    if record.source_trip_key != attempt.source_trip_key:
+        return ("the observation names a different source trip than the "
+                "PREPARED.")
+    if record.trip_record_seq != attempt.trip_record_seq:
+        return ("the observation binds a different trip sequence than the "
+                "PREPARED.")
+    if record.status is not attempt.status:
+        return (f"the observation claims HALT status "
+                f"{record.status.value!r}, but the PREPARED is "
+                f"{attempt.status.value!r}.")
+    if record.account_fingerprint != attempt.account_fingerprint:
+        return ("the observation belongs to a different account than the "
+                "PREPARED.")
+    if record.mode is not attempt.mode:
+        return ("the observation belongs to a different mode than the "
+                "PREPARED.")
+    if record.outcome_seq != outcome.seq:
+        return (f"the observation binds outcome seq {record.outcome_seq}, but "
+                f"the outcome is at seq {outcome.seq}.")
+    if outcome.outcome is not LiquidationOutcomeState.ACKNOWLEDGED:
+        return (f"the outcome is {outcome.outcome.value!r}, which attributes "
+                f"no close order; the attempt stays blocking without "
+                f"per-order observations.")
+    entries = [o for o in outcome.observations
+               if o.result is LiquidationPositionResult.SUCCEEDED
+               and o.order_id == record.order_id]
+    if not entries:
+        return ("the order id is not a SUCCEEDED close order in the "
+                "attempt's outcome; a caller cannot attribute an order to "
+                "the attempt.")
+    if len(entries) > 1:
+        return ("the order id appears in more than one SUCCEEDED outcome "
+                "entry, so which position it closes is ambiguous; no "
+                "observation is attributed.")
+    if record.disposition is LiquidationLookupDisposition.FOUND \
+            and record.order_symbol != entries[0].symbol:
+        return ("the FOUND order's symbol does not match the outcome entry "
+                "that attributes this order id; the identity is refused.")
+    if record.observed_at < outcome.observed_at:
+        return ("the observation is timestamped before the outcome it "
+                "follows.")
+    return None
+
+
+def apply_liquidation_recovery(
+        latest: Tuple["LiquidationRecoveryObservationRecord", ...],
+        record: "LiquidationRecoveryObservationRecord"
+        ) -> Tuple["LiquidationRecoveryObservationRecord", ...]:
+    """
+    The LATEST observation per attributed order, after *record*. PURE.
+
+    LATEST BY SEQUENCE, NOT BY STATUS. Nothing here compares statuses or
+    keeps the "best" one; a later read simply replaces an earlier one in
+    this summary. Earlier reads stay on disk as history -- this is a bounded
+    view (at most one per SUCCEEDED outcome entry, so at most
+    `MAX_LIQUIDATION_OBSERVATIONS`), not a copy of it. Sorted by order id so
+    the writer and replay build byte-identical tuples.
+    """
+    kept = tuple(o for o in latest if o.order_id != record.order_id)
+    return tuple(sorted(kept + (record,), key=lambda o: o.order_id))
+
+
+def serialize_liquidation_recovery(
+        record: "LiquidationRecoveryObservationRecord") -> dict:
+    """Render a recovery observation as JSON-compatible primitives."""
+    _validate_liquidation_recovery(record)
+    evidence = record.evidence
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "liquidation_recovery_observation",
+        "attempt_id": record.attempt_id,
+        "prepared_seq": record.prepared_seq,
+        "outcome_seq": record.outcome_seq,
+        "source_trip_key": record.source_trip_key,
+        "trip_record_seq": record.trip_record_seq,
+        "status": record.status.value,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "order_id": record.order_id,
+        "disposition": record.disposition.value,
+        "order_symbol": record.order_symbol,
+        "order_status": (None if record.order_status is None
+                         else record.order_status.value),
+        "evidence": None if evidence is None else {
+            "http_status": evidence.http_status,
+            "broker_code": evidence.broker_code,
+            "exception_type": evidence.exception_type,
+        },
+        "observed_at": record.observed_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_liquidation_recovery(
+        mapping: Mapping[str, Any]) -> "LiquidationRecoveryObservationRecord":
+    """Rebuild a `LiquidationRecoveryObservationRecord` from primitives."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored liquidation_recovery_observation record must be a "
+            f"mapping, got {type(mapping).__name__}.")
+    if mapping.get("record_type") != "liquidation_recovery_observation":
+        raise JournalRecordError(
+            f"record_type must be 'liquidation_recovery_observation', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, LIQUIDATION_RECOVERY_KEYS,
+                        "liquidation_recovery_observation")
+    order_status = mapping["order_status"]
+    record = LiquidationRecoveryObservationRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        attempt_id=_require_hex_key(
+            mapping["attempt_id"], "attempt_id",
+            _LIQUIDATION_ATTEMPT_ID_HEX_LENGTH),
+        prepared_seq=_require_positive_int(
+            mapping["prepared_seq"], "prepared_seq"),
+        outcome_seq=_require_positive_int(
+            mapping["outcome_seq"], "outcome_seq"),
+        source_trip_key=_require_hex_key(
+            mapping["source_trip_key"], "source_trip_key",
+            _SOURCE_TRIP_KEY_HEX_LENGTH),
+        trip_record_seq=_require_positive_int(
+            mapping["trip_record_seq"], "trip_record_seq"),
+        status=_enum_from_value(mapping["status"], RiskTripStatus, "status"),
+        account_fingerprint=_require_account_fingerprint(
+            mapping["account_fingerprint"]),
+        mode=_require_paper_mode(
+            _enum_from_value(mapping["mode"], JournalMode, "mode")),
+        order_id=_require_canonical_uuid(mapping["order_id"], "order_id"),
+        disposition=_enum_from_value(
+            mapping["disposition"], LiquidationLookupDisposition,
+            "disposition"),
+        order_symbol=mapping["order_symbol"],
+        order_status=(None if order_status is None else _enum_from_value(
+            order_status, LiquidationOrderStatus, "order_status")),
+        evidence=_liquidation_evidence_from_raw(mapping["evidence"]),
+        observed_at=_parse_utc(mapping["observed_at"], "observed_at"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+    )
+    _validate_liquidation_recovery(record)
     return record
