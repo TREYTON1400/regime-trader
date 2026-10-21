@@ -1773,6 +1773,9 @@ class _Verdict:
         self.eligibility = eligibility
         self.blocking_cancel_ids = tuple(cancel_ids)
         self.blocking_client_order_ids = tuple(submit_ids)
+        # The real verdict always carries the liquidation family (L2-D1),
+        # defaulting to empty; the refusal message reads it directly.
+        self.blocking_liquidation_attempt_ids = ()
 
 
 class _Session:

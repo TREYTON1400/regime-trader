@@ -952,6 +952,13 @@ class Orchestrator:
         """
         submits = tuple(verdict.blocking_client_order_ids)
         cancels = tuple(verdict.blocking_cancel_ids)
+        # CIRCUIT-BREAKER L2-D1: THE THIRD FAMILY, read directly like the
+        # other two -- a verdict that cannot answer raises here rather than
+        # being reported as "none". A liquidation-only refusal used to read
+        # "0 unfinished broker mutation(s)", the exact failure described
+        # above. An attempt id is journal-local correlation, like a
+        # cancel_id, so it gets its own heading and is never pooled.
+        liquidations = tuple(verdict.blocking_liquidation_attempt_ids)
 
         def _family(identities):
             """One family's bounded sample, with its own omission notice."""
@@ -971,11 +978,12 @@ class Orchestrator:
         # `cancel_id` is journal-local and a `client_order_id` addresses a
         # broker order, so two equal strings in different families are two
         # different obligations, not one seen twice.
-        total = len(submits) + len(cancels)
+        total = len(submits) + len(cancels) + len(liquidations)
         return (
             "refusing to start: the mutation journal reports %s and owes "
             "reconciliation for %d unfinished broker mutation(s). "
             "submission identities: %s. cancellation identities: %s. "
+            "liquidation attempt identities: %s. "
             "Automatic reconciliation is not implemented, so this process "
             "will not trade until the outstanding intents are resolved "
             "manually. The journal was left untouched -- do not delete or "
@@ -987,7 +995,8 @@ class Orchestrator:
             # instead of the reason their start was refused. Startup still
             # fails closed either way; this is about saying why.
             % (getattr(verdict.eligibility, "name", verdict.eligibility),
-               total, _family(submits), _family(cancels))
+               total, _family(submits), _family(cancels),
+               _family(liquidations))
         )
 
 

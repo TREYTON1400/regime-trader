@@ -187,6 +187,14 @@ __all__ = [
     "risk_trip_successor_error",
     "serialize_risk_trip_accepted",
     "deserialize_risk_trip_accepted",
+    # -- durable liquidation intent (circuit-breaker L2-D1) ------------------
+    "LiquidationOperation",
+    "LIQUIDATION_PREPARED_KEYS",
+    "LiquidationPreparedRecord",
+    "liquidation_attempt_key_material",
+    "liquidation_prepared_error",
+    "serialize_liquidation_prepared",
+    "deserialize_liquidation_prepared",
 ]
 
 
@@ -2674,4 +2682,256 @@ def deserialize_risk_trip_accepted(
         seq=_require_positive_int(mapping["seq"], "seq"),
     )
     _validate_risk_trip_accepted(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Durable liquidation intent (circuit-breaker L2-D1)
+# ---------------------------------------------------------------------------
+#
+# ONE RECORD, AND IT IS MUTATION INTENT. A `liquidation_prepared` row says a
+# process durably committed to ONE bulk liquidation attempt for ONE accepted
+# trip. Once it is on disk, whether the venue ever saw the request is
+# UNKNOWN to every later reader -- including when the writing process
+# crashed before any broker call -- so replay treats it as outstanding until
+# a later, separately reviewed slice records how it was resolved. That is
+# what separates it from `risk_trip_accepted`, which is HALT state and never
+# debt.
+#
+# NOT A STATE MACHINE YET. There is no sent, acknowledged, ambiguous,
+# reconciled or re-arm record. This family is the PREPARED step only, and it
+# must not be read as the complete liquidation lifecycle.
+#
+# THE ATTEMPT ID IS CORRELATION, NOT IDEMPOTENCY. It is a digest of the
+# attempt's own bound facts, so a reader can check it was not stated
+# independently of them. It proves nothing about what the venue did, and
+# nothing here makes a resend safe.
+
+
+class LiquidationOperation(Enum):
+    """
+    The bulk operation a liquidation attempt commits to. ONE MEMBER.
+
+        `close_all_positions` with open orders cancelled is the only operation
+    the legacy helper performs, and the only one a durable intent may name.
+    A different operation is a different decision and needs its own review,
+    so it is unrepresentable rather than merely unused.
+    """
+
+    CLOSE_ALL_POSITIONS = "close_all_positions"
+
+
+LIQUIDATION_PREPARED_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "attempt_id", "source_trip_key",
+    "trip_record_seq", "status", "account_fingerprint", "mode", "operation",
+    "cancel_open_orders", "prepared_at", "seq",
+})
+
+_LIQUIDATION_ATTEMPT_ID_VERSION: str = "liquidation-attempt-id-v1"
+_LIQUIDATION_ATTEMPT_ID_HEX_LENGTH: int = 64
+
+
+class LiquidationPreparedRecord(NamedTuple):
+    """
+    One durable commitment to attempt ONE bulk liquidation for ONE trip.
+
+    Bound to the accepted trip by its source key, its durable journal
+    sequence and its exact HALT status; to the journal by account
+    fingerprint and mode; and to a fixed operation with `cancel_open_orders`
+    exactly True -- the broker request's `cancel_orders=True`. The field is
+    NOT named after that broker keyword on purpose: journal code must never
+    name a broker mutator, and `cancel_orders` is one. `attempt_id` is the
+    digest of those facts.
+    """
+
+    journal_schema: int
+    attempt_id: str
+    source_trip_key: str
+    trip_record_seq: int
+    status: RiskTripStatus
+    account_fingerprint: str
+    mode: "JournalMode"
+    operation: LiquidationOperation
+    cancel_open_orders: bool
+    prepared_at: _datetime.datetime
+    seq: int
+
+
+def _require_hex_key(value: object, field: str, length: int) -> str:
+    if isinstance(value, bool) or type(value) is not str \
+            or len(value) != length \
+            or any(c not in "0123456789abcdef" for c in value):
+        raise JournalRecordError(
+            f"{field} must be {length} lower-case hex characters, got "
+            f"{value!r}.")
+    return value
+
+
+def _require_cancel_open_orders_true(value: object) -> bool:
+    """Exactly `True`. Not truthy, not 1, not omitted."""
+    if value is not True:
+        raise JournalRecordError(
+            f"cancel_open_orders must be exactly True for a liquidation attempt, "
+            f"got {value!r}. Liquidating without cancelling open orders "
+            f"could leave an order that re-opens exposure.")
+    return value
+
+
+def liquidation_attempt_key_material(*, source_trip_key: str,
+                                     trip_record_seq: int,
+                                     status: RiskTripStatus,
+                                     account_fingerprint: str,
+                                     mode: "JournalMode",
+                                     operation: LiquidationOperation,
+                                     cancel_open_orders: bool) -> dict:
+    """
+    The exact facts one liquidation attempt id is derived from. PURE.
+
+    `prepared_at` and the row's own `seq` are deliberately NOT inputs: the
+    id names the attempt's obligation, not when or where it was written.
+    The storage layer (`mutation_journal.liquidation_attempt_id`) digests
+    this; this module picks no digest.
+    """
+    _require_hex_key(source_trip_key, "source_trip_key",
+                     _SOURCE_TRIP_KEY_HEX_LENGTH)
+    _require_positive_int(trip_record_seq, "trip_record_seq")
+    _require_member(status, RiskTripStatus, "status")
+    _require_account_fingerprint(account_fingerprint)
+    _require_paper_mode(mode)
+    _require_member(operation, LiquidationOperation, "operation")
+    _require_cancel_open_orders_true(cancel_open_orders)
+    return {
+        "v": _LIQUIDATION_ATTEMPT_ID_VERSION,
+        "source_trip_key": source_trip_key,
+        "trip_record_seq": trip_record_seq,
+        "status": status.value,
+        "account_fingerprint": account_fingerprint,
+        "mode": mode.value,
+        "operation": operation.value,
+        "cancel_open_orders": True,
+    }
+
+
+def _validate_liquidation_prepared(record: "LiquidationPreparedRecord"
+                                   ) -> None:
+    """Validate every field. The id's SHAPE here; its digest in storage."""
+    if type(record) is not LiquidationPreparedRecord:
+        raise JournalRecordError(
+            f"record must be exactly a LiquidationPreparedRecord, got "
+            f"{type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_hex_key(record.attempt_id, "attempt_id",
+                     _LIQUIDATION_ATTEMPT_ID_HEX_LENGTH)
+    _require_hex_key(record.source_trip_key, "source_trip_key",
+                     _SOURCE_TRIP_KEY_HEX_LENGTH)
+    _require_positive_int(record.trip_record_seq, "trip_record_seq")
+    _require_member(record.status, RiskTripStatus, "status")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_member(record.operation, LiquidationOperation, "operation")
+    _require_cancel_open_orders_true(record.cancel_open_orders)
+    _require_utc(record.prepared_at, "prepared_at")
+    _require_positive_int(record.seq, "seq")
+    if record.seq <= record.trip_record_seq:
+        raise JournalRecordError(
+            f"a liquidation attempt (seq {record.seq}) must follow the "
+            f"accepted trip it liquidates for (seq "
+            f"{record.trip_record_seq}).")
+
+
+def liquidation_prepared_error(
+        trip: Optional["RiskTripAcceptedRecord"],
+        current: Optional["LiquidationPreparedRecord"],
+        record: "LiquidationPreparedRecord") -> Optional[str]:
+    """
+    Why *record* cannot be durably prepared now, or None if it can. PURE.
+
+    Shared verbatim by the writer and by replay, so the two can never
+    disagree about what a valid liquidation intent is. *trip* is the
+    journal's authoritative accepted trip; *current* is any attempt already
+    durable for it.
+    """
+    if trip is None:
+        return ("no durably accepted risk trip exists; a liquidation attempt "
+                "has nothing to liquidate for.")
+    if record.source_trip_key != trip.source_trip_key:
+        return ("the attempt names a different source trip than the "
+                "journal's accepted trip.")
+    if record.trip_record_seq != trip.seq:
+        return (f"the attempt binds trip sequence {record.trip_record_seq}, "
+                f"but the accepted trip is at seq {trip.seq}.")
+    if record.status is not trip.status:
+        return (f"the attempt claims HALT status {record.status.value!r}, "
+                f"but the accepted trip is {trip.status.value!r}.")
+    if record.account_fingerprint != trip.account_fingerprint:
+        return "the attempt belongs to a different account than the trip."
+    if record.mode is not trip.mode:
+        return "the attempt belongs to a different mode than the trip."
+    if current is not None:
+        if current.attempt_id == record.attempt_id:
+            return (f"a liquidation attempt for this trip is already durable "
+                    f"(seq {current.seq}); a duplicate PREPARED is refused, "
+                    f"identical or not.")
+        return (f"a different liquidation attempt for this trip is already "
+                f"durable (seq {current.seq}); a conflicting PREPARED is "
+                f"refused.")
+    return None
+
+
+def serialize_liquidation_prepared(record: "LiquidationPreparedRecord"
+                                   ) -> dict:
+    """Render a liquidation-prepared record as JSON-compatible primitives."""
+    _validate_liquidation_prepared(record)
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "liquidation_prepared",
+        "attempt_id": record.attempt_id,
+        "source_trip_key": record.source_trip_key,
+        "trip_record_seq": record.trip_record_seq,
+        "status": record.status.value,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "operation": record.operation.value,
+        "cancel_open_orders": True,
+        "prepared_at": record.prepared_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_liquidation_prepared(
+        mapping: Mapping[str, Any]) -> "LiquidationPreparedRecord":
+    """Rebuild a `LiquidationPreparedRecord` from stored primitives."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored liquidation_prepared record must be a mapping, got "
+            f"{type(mapping).__name__}.")
+    if mapping.get("record_type") != "liquidation_prepared":
+        raise JournalRecordError(
+            f"record_type must be 'liquidation_prepared', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, LIQUIDATION_PREPARED_KEYS,
+                        "liquidation_prepared")
+    record = LiquidationPreparedRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        attempt_id=_require_hex_key(
+            mapping["attempt_id"], "attempt_id",
+            _LIQUIDATION_ATTEMPT_ID_HEX_LENGTH),
+        source_trip_key=_require_hex_key(
+            mapping["source_trip_key"], "source_trip_key",
+            _SOURCE_TRIP_KEY_HEX_LENGTH),
+        trip_record_seq=_require_positive_int(
+            mapping["trip_record_seq"], "trip_record_seq"),
+        status=_enum_from_value(mapping["status"], RiskTripStatus, "status"),
+        account_fingerprint=_require_account_fingerprint(
+            mapping["account_fingerprint"]),
+        mode=_require_paper_mode(
+            _enum_from_value(mapping["mode"], JournalMode, "mode")),
+        operation=_enum_from_value(mapping["operation"], LiquidationOperation,
+                                   "operation"),
+        cancel_open_orders=_require_cancel_open_orders_true(mapping["cancel_open_orders"]),
+        prepared_at=_parse_utc(mapping["prepared_at"], "prepared_at"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+    )
+    _validate_liquidation_prepared(record)
     return record

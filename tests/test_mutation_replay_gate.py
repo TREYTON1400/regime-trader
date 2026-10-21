@@ -484,10 +484,13 @@ class TestMixedAndIdentity:
         # appended with a default -- this very construction, passing only
         # `eligibility`, is the proof that the addition is backward
         # compatible. The two identity families stay separately typed.
+        # FOUR SINCE L2-D1: `blocking_liquidation_attempt_ids` was appended
+        # with a default the same way, and this construction still proves it.
         assert verdict._fields == (
             "eligibility", "blocking_client_order_ids",
-            "blocking_cancel_ids")
+            "blocking_cancel_ids", "blocking_liquidation_attempt_ids")
         assert verdict.blocking_cancel_ids == ()
+        assert verdict.blocking_liquidation_attempt_ids == ()
         for leaked in ("writer", "session", "replay", "registry", "permit"):
             assert leaked not in verdict._fields
 

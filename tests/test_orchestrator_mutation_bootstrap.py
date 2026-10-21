@@ -119,6 +119,42 @@ def _seed(mode=JournalMode.PAPER, account_id=ACCOUNT_A):
     return default_journal_path(mode)
 
 
+def _seed_liquidation_prepared(account_id=ACCOUNT_A):
+    """A journal owing LIQUIDATION reconciliation: an accepted trip and its
+    durable PREPARED, no outcome. Returns the attempt id."""
+    import datetime as dt
+
+    import core.mutation_journal as J
+    import core.mutation_journal_record as R
+
+    now = dt.datetime(2026, 10, 20, 14, tzinfo=dt.timezone.utc)
+    fingerprint = J.account_fingerprint(JournalMode.PAPER, account_id)
+    facts = dict(account_fingerprint=fingerprint, mode=JournalMode.PAPER,
+                 status=R.RiskTripStatus.HALTED_DAILY, daily_dd=-0.04,
+                 weekly_dd=0.0, peak_dd=-0.035, trip_at=1790000000.25)
+    session = open_journal_session(mode=JournalMode.PAPER,
+                                   account_id=account_id, allow_create=True)
+    try:
+        trip = session.writer.append_risk_trip_accepted_at_next_seq(
+            R.RiskTripAcceptedRecord(
+                journal_schema=R.JOURNAL_SCHEMA,
+                source_trip_key=J.risk_trip_source_key(**facts),
+                trip_seq=1, accepted_at=now, seq=R.SEQ_UNASSIGNED, **facts))
+        bound = dict(source_trip_key=trip.source_trip_key,
+                     trip_record_seq=trip.seq, status=trip.status,
+                     account_fingerprint=fingerprint, mode=JournalMode.PAPER,
+                     operation=R.LiquidationOperation.CLOSE_ALL_POSITIONS,
+                     cancel_open_orders=True)
+        durable = session.writer.append_liquidation_prepared_at_next_seq(
+            R.LiquidationPreparedRecord(
+                journal_schema=R.JOURNAL_SCHEMA,
+                attempt_id=J.liquidation_attempt_id(**bound),
+                prepared_at=now, seq=R.SEQ_UNASSIGNED, **bound))
+    finally:
+        session.close()
+    return durable.attempt_id
+
+
 def _seed_unresolved(account_id=ACCOUNT_A):
     """A journal owing reconciliation: one PREPARED intent, no outcome."""
     import datetime as dt
@@ -354,6 +390,8 @@ class TestStartupRefusals:
         """
         class _V:
             eligibility = ReplayEligibility.RECONCILIATION_REQUIRED
+            # The real verdict always carries this field (default empty).
+            blocking_liquidation_attempt_ids = ()
 
             def __init__(self, n, c=0):
                 self.blocking_client_order_ids = tuple(
@@ -391,6 +429,8 @@ class TestStartupRefusals:
         """
         class _V:
             eligibility = ReplayEligibility.RECONCILIATION_REQUIRED
+            # The real verdict always carries this field (default empty).
+            blocking_liquidation_attempt_ids = ()
 
             def __init__(self, subs, cans):
                 self.blocking_client_order_ids = tuple(subs)
@@ -452,6 +492,156 @@ class TestStartupRefusals:
         # OM9 nothing account-identifying leaks.
         assert ACCOUNT_A not in m
 
+    def test_09c_liquidation_debt_is_reported_as_its_own_family(
+            self, journal_cwd):
+        """
+        CIRCUIT-BREAKER L2-D1. A liquidation-only refusal must not announce
+        "0 unfinished broker mutation(s)" -- the same defect test_09b fixed
+        for cancellations. An attempt id is journal-local correlation, so it
+        gets its own heading and its own sample budget.
+        """
+        from core.mutation_replay_gate import ReplayEligibilityVerdict
+
+        COID = "rt1-3f2504e04f8911d39a0c0305e82c3301-en-1"
+        CID = "11111111-2222-4333-8444-555555555555"
+        AID = "a" * 64
+        R_ = ReplayEligibility.RECONCILIATION_REQUIRED
+
+        def _v(subs=(), cans=(), liqs=()):
+            # The REAL verdict type, so the test cannot drift from it.
+            return ReplayEligibilityVerdict(
+                eligibility=R_, blocking_client_order_ids=tuple(subs),
+                blocking_cancel_ids=tuple(cans),
+                blocking_liquidation_attempt_ids=tuple(liqs))
+
+        # Liquidation-only: count 1, NOT zero, the attempt is named.
+        m = Orchestrator._reconciliation_refusal(_v(liqs=[AID]))
+        assert "owes reconciliation for 1 " in m
+        assert "owes reconciliation for 0 " not in m
+        assert AID in m
+        assert "submission identities: (none reported)" in m
+        assert "cancellation identities: (none reported)" in m
+        assert "liquidation attempt identities: " + AID in m
+
+        # Submission/cancellation-only diagnostics are unchanged.
+        m = Orchestrator._reconciliation_refusal(_v(subs=[COID], cans=[CID]))
+        assert "owes reconciliation for 2 " in m
+        assert "liquidation attempt identities: (none reported)" in m
+
+        # All three families: exact count, each in its own section.
+        m = Orchestrator._reconciliation_refusal(
+            _v(subs=[COID], cans=[CID], liqs=[AID]))
+        assert "owes reconciliation for 3 " in m
+        a = m.index("submission identities:")
+        b = m.index("cancellation identities:")
+        c = m.index("liquidation attempt identities:")
+        assert a < b < c
+        assert COID in m[a:b] and CID not in m[a:b] and AID not in m[a:b]
+        assert CID in m[b:c] and COID not in m[b:c] and AID not in m[b:c]
+        assert AID in m[c:] and COID not in m[c:] and CID not in m[c:]
+        for mislabel in ("broker order id", "client order id",
+                         "client_order_id", "order id"):
+            assert mislabel not in m[c:].lower(), mislabel
+
+        # Its own budget and omission notice.
+        liqs = ["%064x" % i for i in range(7)]
+        m = Orchestrator._reconciliation_refusal(_v(liqs=liqs))
+        assert "owes reconciliation for 7 " in m
+        assert sum(1 for x in liqs if x in m) == 5
+        assert "(+2 more not shown)" in m
+
+        # The recovery guidance and redaction are preserved.
+        assert ("The journal was left untouched -- do not delete or "
+                "re-provision it, it is the only record of what is "
+                "unfinished.") in m
+        assert ACCOUNT_A not in m
+
+    def test_09c2_a_verdict_missing_the_field_is_not_read_as_none(
+            self, journal_cwd):
+        """No silent fallback: a stand-in that cannot answer raises."""
+        class _Old:
+            eligibility = ReplayEligibility.RECONCILIATION_REQUIRED
+            blocking_client_order_ids = ()
+            blocking_cancel_ids = ()
+
+        with pytest.raises(AttributeError):
+            Orchestrator._reconciliation_refusal(_Old())
+        src = pathlib.Path(O.__file__).read_text()
+        fn = [n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.FunctionDef)
+              and n.name == "_reconciliation_refusal"][0]
+        getattr_targets = [ast.unparse(n.args[1]) for n in ast.walk(fn)
+                           if isinstance(n, ast.Call)
+                           and getattr(n.func, "id", None) == "getattr"]
+        assert getattr_targets == ["'name'"], getattr_targets
+
+    def test_09d_a_real_liquidation_prepared_refuses_startup(
+            self, journal_cwd, monkeypatch):
+        attempt_id = _seed_liquidation_prepared()
+        orc = _orc(monkeypatch)
+
+        def _boom(self):
+            raise AssertionError("components ran despite liquidation debt")
+
+        monkeypatch.setattr(Orchestrator, "_startup_components", _boom)
+        with pytest.raises(RuntimeError) as info:
+            orc._startup()
+        msg = str(info.value)
+        assert "owes reconciliation for 1 " in msg
+        assert "liquidation attempt identities: " + attempt_id in msg
+        assert ACCOUNT_A not in msg
+        assert orc._mutation_runtime is None
+        assert _reopen()
+
+    def test_09e_mixed_cancel_and_liquidation_debt_runs_one_read_only_pass(
+            self, journal_cwd, monkeypatch):
+        """
+        OBSERVED POLICY, NOT CHANGED. With cancellation AND liquidation debt
+        the loop runs the read-only cancel reconciler ONCE, re-bootstraps,
+        and -- liquidation debt remaining -- refuses. No runtime it built
+        held authority, and no component started.
+        """
+        import types
+
+        from core.mutation_replay_gate import ReplayEligibilityVerdict
+
+        AID, CID = "b" * 64, "11111111-2222-4333-8444-555555555555"
+        verdicts = [
+            ReplayEligibilityVerdict(
+                ReplayEligibility.RECONCILIATION_REQUIRED, (), (CID,),
+                (AID,)),
+            ReplayEligibilityVerdict(
+                ReplayEligibility.RECONCILIATION_REQUIRED, (), (), (AID,)),
+        ]
+        events = []
+
+        def _bootstrap(*, client):
+            v = verdicts.pop(0)
+            events.append("bootstrap")
+            return types.SimpleNamespace(
+                replay_verdict=v, mutation_authority=None,
+                session=types.SimpleNamespace(replay=object(),
+                                              writer=object()),
+                close=lambda: events.append("close"))
+
+        def _reconcile(*, replay, writer, client):
+            events.append("reconcile")
+            return True
+
+        monkeypatch.setattr(O, "bootstrap_mutation_runtime", _bootstrap)
+        monkeypatch.setattr(O, "reconcile_cancellation_debt", _reconcile)
+        orc = _orc(monkeypatch)
+        monkeypatch.setattr(
+            Orchestrator, "_startup_components",
+            lambda self: (_ for _ in ()).throw(
+                AssertionError("components ran")))
+        with pytest.raises(RuntimeError) as info:
+            orc._startup()
+        assert events == ["bootstrap", "reconcile", "close", "bootstrap",
+                          "close"]
+        assert "liquidation attempt identities: " + AID in str(info.value)
+        assert "owes reconciliation for 1 " in str(info.value)
+
     def test_10_missing_journal_fails_startup(self, journal_cwd, monkeypatch):
         orc = _orc(monkeypatch)
 
@@ -488,12 +678,14 @@ class TestStartupRefusals:
         class _Verdict:
             eligibility = "SOME_FUTURE_STATE"
             blocking_client_order_ids = ()
-            # A real verdict is a NamedTuple with BOTH families defaulted,
-            # so a double that omits one is modelling an object that cannot
-            # exist. The unknown ELIGIBILITY is the forward-compatibility
-            # case this test exercises -- a missing FIELD is not, and the
-            # refusal builder is deliberately not defensive about it.
+            # A real verdict is a NamedTuple with EVERY family defaulted
+            # (three since L2-D1), so a double that omits one is modelling
+            # an object that cannot exist. The unknown ELIGIBILITY is the
+            # forward-compatibility case this test exercises -- a missing
+            # FIELD is not, and the refusal builder is deliberately not
+            # defensive about it.
             blocking_cancel_ids = ()
+            blocking_liquidation_attempt_ids = ()
 
         class _Runtime:
             replay_verdict = _Verdict()

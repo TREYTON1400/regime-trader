@@ -64,15 +64,19 @@ from core.mutation_journal_record import (
     CancelTransitionRecord,
     JournalMode,
     EMPTY_RISK_BASELINES,
+    LiquidationPreparedRecord,
     PreparedRecord,
     RiskBaselineRecord,
     RiskTripAcceptedRecord,
     TransitionRecord,
     apply_risk_baseline,
+    liquidation_attempt_key_material,
+    liquidation_prepared_error,
     risk_baseline_successor_error,
     risk_trip_successor_error,
     serialize_cancel_prepared,
     serialize_cancel_transition,
+    serialize_liquidation_prepared,
     serialize_prepared,
     serialize_risk_baseline,
     serialize_risk_trip_accepted,
@@ -101,6 +105,8 @@ __all__ = [
     "account_fingerprint",
     "risk_trip_source_key",
     "require_risk_trip_key_matches",
+    "liquidation_attempt_id",
+    "require_liquidation_attempt_id_matches",
     "default_journal_path",
     "canonical_bytes",
     "payload_checksum",
@@ -298,6 +304,32 @@ def require_risk_trip_key_matches(record: RiskTripAcceptedRecord) -> None:
             "the accepted trip's source_trip_key is not the digest of the "
             "trip facts it carries; a key cannot be stated independently "
             "of them.")
+
+
+def liquidation_attempt_id(**facts: Any) -> str:
+    """
+    The deterministic liquidation attempt id: SHA-256 of the canonical bytes
+    of `liquidation_attempt_key_material(**facts)`. CORRELATION ONLY -- the
+    same facts give the same id in any process, and that proves nothing
+    about what the venue did or whether a resend is safe.
+    """
+    return hashlib.sha256(canonical_bytes(
+        liquidation_attempt_key_material(**facts))).hexdigest()
+
+
+def require_liquidation_attempt_id_matches(
+        record: LiquidationPreparedRecord) -> None:
+    """Raise unless *record*'s attempt id is the digest of its own facts."""
+    expected = liquidation_attempt_id(
+        source_trip_key=record.source_trip_key,
+        trip_record_seq=record.trip_record_seq, status=record.status,
+        account_fingerprint=record.account_fingerprint, mode=record.mode,
+        operation=record.operation, cancel_open_orders=record.cancel_open_orders)
+    if record.attempt_id != expected:
+        raise MutationJournalError(
+            "the liquidation attempt_id is not the digest of the facts the "
+            "record carries; an attempt identity cannot be stated "
+            "independently of them.")
 
 
 def default_journal_path(mode: JournalMode,
@@ -538,7 +570,9 @@ class MutationJournalWriter:
                  fd: int, next_seq: int,
                  cancel_states: Optional[Mapping[str, Any]] = None,
                  risk_baselines: Any = None,
-                 risk_trip: Optional[RiskTripAcceptedRecord] = None) -> None:
+                 risk_trip: Optional[RiskTripAcceptedRecord] = None,
+                 liquidation_attempt: Optional[LiquidationPreparedRecord]
+                 = None) -> None:
         self._path = path
         self._mode = mode
         self._fingerprint = fingerprint
@@ -572,6 +606,11 @@ class MutationJournalWriter:
         # A writer that did not know one exists would append a second, and
         # replay refuses to read a journal holding two.
         self._risk_trip: Optional[RiskTripAcceptedRecord] = risk_trip
+        # THE DURABLE LIQUIDATION ATTEMPT FOR THAT TRIP, IF ANY -- hydrated
+        # the same way, so a resumed writer refuses a second PREPARED that
+        # replay would refuse to read.
+        self._liquidation_attempt: Optional[LiquidationPreparedRecord] = (
+            liquidation_attempt)
 
     # -- introspection -------------------------------------------------
 
@@ -614,6 +653,18 @@ class MutationJournalWriter:
         """
         with self._lock:
             return self._risk_trip
+
+    @property
+    def liquidation_attempt(self) -> Optional[LiquidationPreparedRecord]:
+        """
+        The durable liquidation PREPARED this journal holds, or None.
+
+        READ-ONLY. Set only from verified replay at resume, or after
+        `append_liquidation_prepared_at_next_seq` made a record durable. It
+        is OUTSTANDING INTENT, not permission: no resend follows from it.
+        """
+        with self._lock:
+            return self._liquidation_attempt
 
     # -- construction --------------------------------------------------
 
@@ -718,7 +769,8 @@ class MutationJournalWriter:
                fd: int, next_seq: int,
                cancel_states: Optional[Mapping[str, Any]] = None,
                risk_baselines: Any = None,
-               risk_trip: Optional[RiskTripAcceptedRecord] = None
+               risk_trip: Optional[RiskTripAcceptedRecord] = None,
+               liquidation_attempt: Optional[LiquidationPreparedRecord] = None
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -758,7 +810,8 @@ class MutationJournalWriter:
             )
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
                    next_seq=next_seq, cancel_states=cancel_states,
-                   risk_baselines=risk_baselines, risk_trip=risk_trip)
+                   risk_baselines=risk_baselines, risk_trip=risk_trip,
+                   liquidation_attempt=liquidation_attempt)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1053,19 +1106,22 @@ class MutationJournalWriter:
             raise MutationJournalError(
                 f"journal writer for {self._path!r} has no open file."
             )
+        # ONE GUARD FROM THE FIRST BYTE TO THE SEQUENCE ADVANCE. Once a
+        # write has begun, bytes may be durable, so ANY exception before the
+        # sequence advances -- a write or barrier failure, or an interrupt
+        # landing between the barrier returning and the advance -- POISONS
+        # the writer. Left READY with a stale `_next_seq`, the next append
+        # would reuse a sequence the file already holds, and the next replay
+        # would refuse the journal. Everything above this point writes
+        # nothing and stays non-poisoning.
         try:
             self._write_all(fd, line)
-        except BaseException:
-            self._poison()
-            raise
-        try:
             _durability_barrier(fd)
+            # Only after durability succeeds.
+            self._next_seq = seq + 1
         except BaseException:
             self._poison()
             raise
-
-        # Only after durability succeeds.
-        self._next_seq = seq + 1
 
     # -- public API -----------------------------------------------------
 
@@ -1472,6 +1528,80 @@ class MutationJournalWriter:
             self._append_payload_locked(payload, record.seq)
             # Durable first, then remembered.
             self._risk_trip = record
+            return record
+
+    def append_liquidation_prepared_at_next_seq(
+            self, record: LiquidationPreparedRecord
+            ) -> LiquidationPreparedRecord:
+        """
+        Durably record ONE liquidation attempt's intent at the next seq.
+
+        ATOMIC, UNDER THE ONE APPEND LOCK -- the same lock every other
+        family takes, so no second lock exists and eligibility cannot be
+        decided by one thread while another appends. Every check below runs
+        against THIS writer's authoritative state, under that lock:
+
+            READY -> next seq assigned -> full record validation (PAPER
+            only) -> attempt id is the digest of its facts -> journal
+            account and mode -> bound to THIS writer's durable accepted
+            trip (key, seq, exact HALT status) -> no attempt already
+            durable -> append + durability barrier -> publish
+
+        ONE ATTEMPT PER ACCEPTED TRIP PER JOURNAL. Two runtimes that share
+        this writer cannot both reserve one: the second finds the first
+        under the same lock. A separately opened journal on the same file
+        is refused by the existing exclusive file lock.
+
+        Pre-write refusal writes nothing, consumes no sequence and publishes
+        nothing. A write or barrier failure POISONS the writer (existing
+        semantics) and publishes nothing; bytes may be on disk, so only a
+        verified reopen can say what happened -- never a retry here.
+
+        NOT PERMISSION TO SEND, AND NOT IDEMPOTENCY. Once durable, the
+        attempt is outstanding: replay treats its broker outcome as unknown
+        even if no broker call ever followed.
+
+        Raises:
+            JournalRecordError: malformed record, from the serializer.
+            MutationJournalError: writer not READY, wrong journal context,
+                id not derived from its facts, no or mismatched accepted
+                trip, or an attempt already durable. Journal untouched.
+            JournalDurabilityError: write or barrier failed; writer POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_liquidation_prepared(record)
+            require_liquidation_attempt_id_matches(record)
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="liquidation prepared",
+            )
+            error = liquidation_prepared_error(
+                self._risk_trip, self._liquidation_attempt, record)
+            if error is not None:
+                raise MutationJournalError(
+                    f"liquidation PREPARED refused before any byte was "
+                    f"written: {error}")
+            try:
+                self._append_payload_locked(payload, record.seq)
+                # Durable first, then published.
+                self._liquidation_attempt = record
+            except BaseException:
+                # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION. The helper
+                # advances `_next_seq` only after the barrier, so an advanced
+                # sequence means the PREPARED may be durable. If it was not
+                # published, this writer would otherwise stay READY and grant
+                # a second reservation for the same trip: POISON it, so only
+                # a verified reopen -- which finds the durable row -- can
+                # continue. A refusal before any write leaves `_next_seq`
+                # unchanged and the writer READY; a write or barrier failure
+                # was already poisoned by the helper.
+                if self._next_seq != record.seq \
+                        and self._liquidation_attempt is not record:
+                    self._poison()
+                raise
             return record
 
     def _require_journal_context(self, *, mode: JournalMode,

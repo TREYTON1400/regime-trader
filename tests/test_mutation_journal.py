@@ -1285,6 +1285,10 @@ class TestApiAndWiring:
                           # accepted trip, the provenance liquidation
                           # authorisation checks by identity. Never a setter.
                           "accepted_risk_trip",
+                          # Circuit-breaker L2-D1: one atomic liquidation
+                          # PREPARED append, and its read-only durable state.
+                          "append_liquidation_prepared_at_next_seq",
+                          "liquidation_attempt",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 

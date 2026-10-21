@@ -133,6 +133,16 @@ class ReplayEligibilityVerdict(NamedTuple):
     #: Appended with a default so every existing construction -- production
     #: and test -- keeps working unchanged.
     blocking_cancel_ids: Tuple[str, ...] = ()
+    #: The outstanding LIQUIDATION attempt identities, in replay's order.
+    #:
+    #: A THIRD TUPLE, FOR THE SAME REASON THE SECOND EXISTS. An attempt id
+    #: is journal-local correlation for one bulk liquidation; it addresses
+    #: no broker order and is not a cancellation operation. A durable
+    #: liquidation PREPARED is outstanding mutation intent whose broker
+    #: outcome is unknown, so it blocks exactly as the other two families
+    #: do. The accepted risk trip it was prepared for is HALT state and
+    #: never appears here. Appended with a default, like the second.
+    blocking_liquidation_attempt_ids: Tuple[str, ...] = ()
 
 
 def classify_replay_eligibility(
@@ -209,6 +219,7 @@ def classify_replay_eligibility(
             eligibility=ReplayEligibility.SAFE_TO_MUTATE,
             blocking_client_order_ids=(),
             blocking_cancel_ids=(),
+            blocking_liquidation_attempt_ids=(),
         )
 
     # BOTH MUTATION FAMILIES, BECAUSE THE JOURNAL HOLDS BOTH. A submission
@@ -236,12 +247,18 @@ def classify_replay_eligibility(
     # in a try/except that would put the silent default back.
     blocking_submits = tuple(replay.reconciliation)
     blocking_cancels = tuple(replay.cancel_reconciliation)
+    # THE THIRD FAMILY, READ THE SAME WAY: directly, with no default, so a
+    # replay object that cannot answer fails closed rather than reading as
+    # "owes nothing".
+    blocking_liquidations = tuple(replay.liquidation_reconciliation)
 
-    if not blocking_submits and not blocking_cancels:
+    if not blocking_submits and not blocking_cancels \
+            and not blocking_liquidations:
         return ReplayEligibilityVerdict(
             eligibility=ReplayEligibility.SAFE_TO_MUTATE,
             blocking_client_order_ids=(),
             blocking_cancel_ids=(),
+            blocking_liquidation_attempt_ids=(),
         )
 
     # Passed through verbatim, both of them. Replay decided which identities
@@ -253,4 +270,5 @@ def classify_replay_eligibility(
         eligibility=ReplayEligibility.RECONCILIATION_REQUIRED,
         blocking_client_order_ids=blocking_submits,
         blocking_cancel_ids=blocking_cancels,
+        blocking_liquidation_attempt_ids=blocking_liquidations,
     )
