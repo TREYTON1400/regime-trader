@@ -827,6 +827,7 @@ class TestScope:
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
             # Circuit-breaker L2-D1: ONE atomic-only liquidation PREPARED.
+            "append_liquidation_outcome_at_next_seq",
             "append_liquidation_prepared_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
             # Circuit-breaker L0: ONE atomic-only method for the risk-baseline

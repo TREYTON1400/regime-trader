@@ -669,8 +669,10 @@ class TestReplay:
 
     def test_51_unknown_and_future_record_types_fail_closed(self):
         trip = trip_record(seq=2)
-        for future in ("liquidation_sent", "liquidation_outcome",
-                       "liquidation_reconciled", "risk_rearm"):
+        # `liquidation_outcome` became a KNOWN type in L2-D2A and is covered
+        # by tests/test_liquidation_outcome.py; these remain unknown.
+        for future in ("liquidation_sent", "liquidation_reconciled",
+                       "liquidation_unresolved", "risk_rearm"):
             future_row = dict(prep_payload(trip, 4), record_type=future)
             self._refused([header(), trip_payload(seq=2),
                            prep_payload(trip, 3), future_row],

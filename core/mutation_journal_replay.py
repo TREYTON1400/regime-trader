@@ -119,12 +119,15 @@ from core.mutation_journal_record import (
     apply_risk_baseline,
     deserialize_cancel_prepared,
     deserialize_cancel_transition,
+    deserialize_liquidation_outcome,
     deserialize_liquidation_prepared,
     deserialize_prepared,
     deserialize_risk_baseline,
     deserialize_risk_trip_accepted,
     risk_trip_successor_error,
+    liquidation_outcome_error,
     liquidation_prepared_error,
+    LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
     RiskTripAcceptedRecord,
     deserialize_transition,
@@ -412,6 +415,11 @@ class ReplayResult(NamedTuple):
     #: an attempt id is journal-local correlation and addresses no broker
     #: order. Defaulted for the same compatibility reason as above.
     liquidation_reconciliation: Tuple[str, ...] = ()
+    #: The ONE recorded outcome of that attempt, if any. Reported beside the
+    #: attempt, never in place of it: an outcome does not remove the attempt
+    #: from `liquidation_reconciliation` -- ACKNOWLEDGED (even empty or
+    #: partial), REJECTED and AMBIGUOUS all leave it outstanding.
+    liquidation_outcome: Optional[LiquidationOutcomeRecord] = None
 
     @property
     def mutation_reconciliation_required(self) -> bool:
@@ -889,6 +897,35 @@ def _fold_liquidation_prepared(attempts: list, trips: list,
     attempts[0] = record
 
 
+def _fold_liquidation_outcome(outcomes: list, attempts: list,
+                              payload: Mapping[str, Any], offset: int, *,
+                              header_fingerprint: str,
+                              header_mode_value: str) -> None:
+    """
+    Fold one `liquidation_outcome` record against the PREPARED already
+    folded into *attempts*, using the writer's own successor rule: the
+    PREPARED must precede it, and a second outcome -- identical or
+    conflicting -- is an integrity failure.
+    """
+    record = _deserialize(deserialize_liquidation_outcome, payload, offset,
+                          "liquidation_outcome")
+    if record.account_fingerprint != header_fingerprint:
+        raise JournalIntegrityError(
+            f"liquidation_outcome at offset {offset} carries an account "
+            f"fingerprint that does not match this journal's header.")
+    if record.mode.value != header_mode_value:
+        raise JournalIntegrityError(
+            f"liquidation_outcome at offset {offset} claims mode "
+            f"{record.mode.value!r}, but this journal's header is "
+            f"{header_mode_value!r}.")
+    error = liquidation_outcome_error(attempts[0], outcomes[0], record)
+    if error is not None:
+        raise JournalIntegrityError(
+            f"liquidation_outcome at offset {offset} cannot follow the "
+            f"history before it: {error}")
+    outcomes[0] = record
+
+
 def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
                           offset: int, *, header_fingerprint: str,
                           header_mode_value: str) -> None:
@@ -1012,7 +1049,8 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                  header_mode_value: str,
                  baselines: Optional[list] = None,
                  trips: Optional[list] = None,
-                 attempts: Optional[list] = None) -> None:
+                 attempts: Optional[list] = None,
+                 outcomes: Optional[list] = None) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -1170,6 +1208,16 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
         _fold_liquidation_prepared(attempts, trips, payload, offset,
                                    header_fingerprint=header_fingerprint,
                                    header_mode_value=header_mode_value)
+        return
+
+    if record_type == "liquidation_outcome":
+        if attempts is None or outcomes is None:
+            raise JournalIntegrityError(
+                f"liquidation_outcome at offset {offset} cannot be folded: "
+                f"no attempt or outcome accumulator was supplied.")
+        _fold_liquidation_outcome(outcomes, attempts, payload, offset,
+                                  header_fingerprint=header_fingerprint,
+                                  header_mode_value=header_mode_value)
         return
 
     # UNCHANGED, AND STILL THE LAST WORD. Two known types were added above by
@@ -1437,6 +1485,7 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         #: The accepted risk trip, if any: a one-element holder likewise.
         trips: list = [None]
         attempts: list = [None]
+        outcomes: list = [None]
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1477,7 +1526,7 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                         header_fingerprint=expected_fingerprint,
                         header_mode_value=mode.value,
                         baselines=baselines, trips=trips,
-                        attempts=attempts)
+                        attempts=attempts, outcomes=outcomes)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1534,6 +1583,7 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             liquidation_attempt=attempts[0],
             liquidation_reconciliation=(
                 () if attempts[0] is None else (attempts[0].attempt_id,)),
+            liquidation_outcome=outcomes[0],
         )
 
         if tail is not None:
@@ -1572,7 +1622,9 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             risk_trip=result.accepted_risk_trip,
             # And the durable liquidation attempt, so a resumed writer
             # refuses a second PREPARED for the same trip.
-            liquidation_attempt=result.liquidation_attempt)
+            liquidation_attempt=result.liquidation_attempt,
+            # And its recorded outcome, so a resumed writer refuses another.
+            liquidation_outcome=result.liquidation_outcome)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

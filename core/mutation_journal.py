@@ -64,6 +64,7 @@ from core.mutation_journal_record import (
     CancelTransitionRecord,
     JournalMode,
     EMPTY_RISK_BASELINES,
+    LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
     PreparedRecord,
     RiskBaselineRecord,
@@ -71,11 +72,13 @@ from core.mutation_journal_record import (
     TransitionRecord,
     apply_risk_baseline,
     liquidation_attempt_key_material,
+    liquidation_outcome_error,
     liquidation_prepared_error,
     risk_baseline_successor_error,
     risk_trip_successor_error,
     serialize_cancel_prepared,
     serialize_cancel_transition,
+    serialize_liquidation_outcome,
     serialize_liquidation_prepared,
     serialize_prepared,
     serialize_risk_baseline,
@@ -572,6 +575,8 @@ class MutationJournalWriter:
                  risk_baselines: Any = None,
                  risk_trip: Optional[RiskTripAcceptedRecord] = None,
                  liquidation_attempt: Optional[LiquidationPreparedRecord]
+                 = None,
+                 liquidation_outcome: Optional[LiquidationOutcomeRecord]
                  = None) -> None:
         self._path = path
         self._mode = mode
@@ -611,6 +616,10 @@ class MutationJournalWriter:
         # replay would refuse to read.
         self._liquidation_attempt: Optional[LiquidationPreparedRecord] = (
             liquidation_attempt)
+        # ITS ONE RECORDED OUTCOME, IF ANY -- hydrated the same way, so a
+        # resumed writer refuses a second outcome replay would refuse.
+        self._liquidation_outcome: Optional[LiquidationOutcomeRecord] = (
+            liquidation_outcome)
 
     # -- introspection -------------------------------------------------
 
@@ -665,6 +674,18 @@ class MutationJournalWriter:
         """
         with self._lock:
             return self._liquidation_attempt
+
+    @property
+    def liquidation_outcome(self) -> Optional[LiquidationOutcomeRecord]:
+        """
+        The durable outcome recorded for the liquidation attempt, or None.
+
+        READ-ONLY. Set only from verified replay at resume, or after
+        `append_liquidation_outcome_at_next_seq` made a record durable. No
+        outcome clears the attempt's debt or makes a new attempt eligible.
+        """
+        with self._lock:
+            return self._liquidation_outcome
 
     # -- construction --------------------------------------------------
 
@@ -770,7 +791,8 @@ class MutationJournalWriter:
                cancel_states: Optional[Mapping[str, Any]] = None,
                risk_baselines: Any = None,
                risk_trip: Optional[RiskTripAcceptedRecord] = None,
-               liquidation_attempt: Optional[LiquidationPreparedRecord] = None
+               liquidation_attempt: Optional[LiquidationPreparedRecord] = None,
+               liquidation_outcome: Optional[LiquidationOutcomeRecord] = None
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -811,7 +833,8 @@ class MutationJournalWriter:
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
                    next_seq=next_seq, cancel_states=cancel_states,
                    risk_baselines=risk_baselines, risk_trip=risk_trip,
-                   liquidation_attempt=liquidation_attempt)
+                   liquidation_attempt=liquidation_attempt,
+                   liquidation_outcome=liquidation_outcome)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1600,6 +1623,68 @@ class MutationJournalWriter:
                 # was already poisoned by the helper.
                 if self._next_seq != record.seq \
                         and self._liquidation_attempt is not record:
+                    self._poison()
+                raise
+            return record
+
+    def append_liquidation_outcome_at_next_seq(
+            self, record: LiquidationOutcomeRecord
+            ) -> LiquidationOutcomeRecord:
+        """
+        Durably record the ONE outcome of the durable liquidation attempt.
+
+        ATOMIC, UNDER THE ONE APPEND LOCK, against THIS writer's state:
+
+            READY -> next seq assigned -> full record validation (PAPER
+            only) -> journal account and mode -> bound to THIS writer's
+            durable PREPARED (attempt, PREPARED seq, trip key and seq,
+            exact HALT) -> no outcome already durable -> append + barrier
+            -> publish
+
+        PREPARED -> EXACTLY ONE OUTCOME. A second, identical or
+        conflicting, is refused. NO OUTCOME CLEARS DEBT: the PREPARED stays
+        the reservation, no new attempt becomes eligible, and nothing here
+        re-arms anything.
+
+        Pre-write refusal writes nothing, consumes no sequence, publishes
+        nothing and leaves the writer READY. Once a write may have begun,
+        the shared helper poisons on any failure before the sequence
+        advances; and a failure after durability but before publication
+        poisons here -- so a writer that may hold a durable outcome it has
+        not published can never accept a second one.
+
+        Raises:
+            JournalRecordError: malformed record, from the serializer.
+            MutationJournalError: writer not READY, wrong journal context,
+                no or mismatched PREPARED, or an outcome already durable.
+            JournalDurabilityError: write or barrier failed; writer POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_liquidation_outcome(record)
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="liquidation outcome",
+            )
+            error = liquidation_outcome_error(
+                self._liquidation_attempt, self._liquidation_outcome, record)
+            if error is not None:
+                raise MutationJournalError(
+                    f"liquidation outcome refused before any byte was "
+                    f"written: {error}")
+            try:
+                self._append_payload_locked(payload, record.seq)
+                # Durable first, then published.
+                self._liquidation_outcome = record
+            except BaseException:
+                # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION, exactly as
+                # for the PREPARED: an advanced sequence means the outcome
+                # may be durable, and an unpublished durable outcome must
+                # not leave this writer READY to accept another.
+                if self._next_seq != record.seq \
+                        and self._liquidation_outcome is not record:
                     self._poison()
                 raise
             return record

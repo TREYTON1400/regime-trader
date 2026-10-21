@@ -111,7 +111,7 @@ import datetime as _datetime
 import math
 import uuid as _uuid
 from enum import Enum
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional, Tuple
 
 from core.order_intent import (
     CLIENT_ORDER_ID_SCHEMA,
@@ -195,6 +195,21 @@ __all__ = [
     "liquidation_prepared_error",
     "serialize_liquidation_prepared",
     "deserialize_liquidation_prepared",
+    # -- liquidation outcome (circuit-breaker L2-D2A) -----------------------
+    "LiquidationOutcomeState",
+    "LiquidationPositionResult",
+    "LiquidationMalformation",
+    "MAX_LIQUIDATION_OBSERVATIONS",
+    "MAX_LIQUIDATION_SYMBOL_TEXT",
+    "LIQUIDATION_OUTCOME_KEYS",
+    "LIQUIDATION_OBSERVATION_KEYS",
+    "LiquidationPositionObservation",
+    "LIQUIDATION_EVIDENCE_KEYS",
+    "LiquidationEvidence",
+    "LiquidationOutcomeRecord",
+    "liquidation_outcome_error",
+    "serialize_liquidation_outcome",
+    "deserialize_liquidation_outcome",
 ]
 
 
@@ -2934,4 +2949,464 @@ def deserialize_liquidation_prepared(
         seq=_require_positive_int(mapping["seq"], "seq"),
     )
     _validate_liquidation_prepared(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Liquidation outcome (circuit-breaker L2-D2A)
+# ---------------------------------------------------------------------------
+#
+# ONE OUTCOME PER PREPARED, AND IT NEVER CLEARS DEBT. A `liquidation_outcome`
+# row records what the process OBSERVED after its one bulk attempt. Every
+# member below leaves the attempt outstanding: replay keeps it in the
+# liquidation-debt tuple, the PREPARED reservation is never released, no new
+# attempt becomes eligible, and nothing re-arms the breaker. Resolution is a
+# later, separately reviewed reconciliation slice.
+#
+# THE EVIDENCE OBLIGATION IS THE LATER BOUNDARY'S, NOT THIS MODULE'S. This
+# layer validates SHAPE and CONSISTENCY. Deciding which member a real broker
+# answer earns -- in particular REJECTED -- is broker-error classification,
+# which does not exist yet; the rules it must follow are on each member.
+
+
+class LiquidationOutcomeState(Enum):
+    """
+    What the process observed after its one bulk liquidation attempt.
+
+    NONE OF THESE IS RESOLUTION, and no member is terminal debt-clearing.
+    """
+
+    #: A bulk answer was received and parsed into a bounded, valid set of
+    #: per-position observations (possibly EMPTY or PARTIAL). It does NOT
+    #: prove any fill, that the account is flat, that orders were cancelled,
+    #: or that the risk obligation is complete. An order id proves a close
+    #: order was accepted, not executed.
+    ACKNOWLEDGED = "acknowledged"
+    #: EXPLICIT evidence that the WHOLE operation was refused before it was
+    #: applied. Reserved: never inferred from an arbitrary exception, and a
+    #: status code alone is not sufficient evidence. The record requires a
+    #: 4xx observation as a necessary shape, not as a sufficient proof.
+    REJECTED = "rejected"
+    #: The request may have had broker effect, and the evidence is not
+    #: enough to say what. The conservative default for anything unclear,
+    #: including an answer too large to record faithfully.
+    AMBIGUOUS = "ambiguous"
+
+
+class LiquidationPositionResult(Enum):
+    """
+    One per-position entry's classification. MIRRORS, by VALUE, the bulk
+    parser's `CloseOutcome` (a test pins the two together); defined here
+    because the record layer must not import the broker client.
+    """
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    MALFORMED = "malformed"
+
+
+class LiquidationMalformation(Enum):
+    """
+    The parser's FIXED malformation tokens, mirrored by value (a test pins
+    this set to the literals in `alpaca_client._parse_close_entry`). An
+    unknown token fails closed rather than being stored as free text.
+    """
+
+    ENTRY_VALIDATION_FAILED = "entry_validation_failed"
+    UNEXPECTED_ENTRY_TYPE = "unexpected_entry_type"
+    MISSING_STATUS = "missing_status"
+    SUCCESS_STATUS_WITHOUT_ORDER = "success_status_without_order"
+    MISSING_ORDER_ID = "missing_order_id"
+    MISSING_BODY_ORDER_ID = "missing_body_order_id"
+    ORDER_ID_MISMATCH = "order_id_mismatch"
+    SYMBOL_MISMATCH = "symbol_mismatch"
+    FAILURE_STATUS_WITHOUT_DETAILS = "failure_status_without_details"
+
+
+#: The most per-position observations one outcome record may carry. Chosen
+#: so a worst-case record (every entry at the symbol bound) still frames
+#: under the journal's `MAX_RECORD_BYTES` (a test pins that). An answer with
+#: MORE entries cannot be recorded faithfully, so the later boundary must
+#: record AMBIGUOUS rather than drop or truncate evidence.
+MAX_LIQUIDATION_OBSERVATIONS: int = 16
+
+#: The longest symbol text one observation may carry. Refused, not cut.
+MAX_LIQUIDATION_SYMBOL_TEXT: int = 32
+
+LIQUIDATION_OBSERVATION_KEYS: frozenset = frozenset({
+    "result", "symbol", "http_status", "order_id", "failure_code", "reason",
+})
+
+LIQUIDATION_EVIDENCE_KEYS: frozenset = frozenset({
+    "http_status", "broker_code", "exception_type",
+})
+
+LIQUIDATION_OUTCOME_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "attempt_id", "prepared_seq",
+    "source_trip_key", "trip_record_seq", "status", "account_fingerprint",
+    "mode", "outcome", "observations", "evidence", "observed_at", "seq",
+})
+
+
+class LiquidationPositionObservation(NamedTuple):
+    """
+    One bounded per-position fact, in the parser's own terms.
+
+    No broker message text: `failure_code` is the structured code, `reason`
+    a fixed token. `order_id` is the close order's canonical uuid and proves
+    only that a close order was accepted.
+    """
+
+    result: LiquidationPositionResult
+    symbol: Optional[str]
+    http_status: Optional[int]
+    order_id: Optional[str] = None
+    failure_code: Optional[int] = None
+    reason: Optional[LiquidationMalformation] = None
+
+
+class LiquidationEvidence(NamedTuple):
+    """
+    Bounded whole-operation evidence for a REJECTED or AMBIGUOUS outcome.
+
+    NARROWER THAN `Observation`, ON PURPOSE: there is no free-text field at
+    all. `exception_type` is a CLASS NAME, refused unless it is a dotted
+    Python identifier, so no message, body or credential can be parked in
+    it. Diagnostic only -- never an authority about what the broker did.
+    """
+
+    http_status: Optional[int] = None
+    broker_code: Optional[int] = None
+    exception_type: Optional[str] = None
+
+
+class LiquidationOutcomeRecord(NamedTuple):
+    """
+    The one recorded outcome for one durable liquidation attempt.
+
+    CARRIED, AND REQUIRED TO EQUAL THE PREPARED: `attempt_id`,
+    `prepared_seq` (the PREPARED's journal seq), `source_trip_key`,
+    `trip_record_seq`, `status` (exact HALT), `account_fingerprint`, `mode`.
+    OBTAINED FROM THE PREPARED, NOT REPEATED: `operation` and
+    `cancel_open_orders` -- fixed single values that the `attempt_id` digest
+    already binds, so equality of `attempt_id` binds them too.
+    """
+
+    journal_schema: int
+    attempt_id: str
+    prepared_seq: int
+    source_trip_key: str
+    trip_record_seq: int
+    status: RiskTripStatus
+    account_fingerprint: str
+    mode: "JournalMode"
+    outcome: LiquidationOutcomeState
+    observations: Tuple[LiquidationPositionObservation, ...]
+    evidence: Optional[LiquidationEvidence]
+    observed_at: _datetime.datetime
+    seq: int
+
+
+def _require_symbol_text(value: object, *, required: bool) -> Optional[str]:
+    if value is None and not required:
+        return None
+    if type(value) is not str or not value or value != value.strip():
+        raise JournalRecordError(
+            f"symbol must be a non-empty exact str without surrounding "
+            f"whitespace, got {value!r}.")
+    if len(value) > MAX_LIQUIDATION_SYMBOL_TEXT:
+        raise JournalRecordError(
+            f"symbol is {len(value)} characters, over the "
+            f"{MAX_LIQUIDATION_SYMBOL_TEXT} limit; refused, not truncated.")
+    return value
+
+
+def _validate_liquidation_observation(
+        obs: object) -> LiquidationPositionObservation:
+    """Every field and every per-result consistency rule, or raise."""
+    if type(obs) is not LiquidationPositionObservation:
+        raise JournalRecordError(
+            f"observation must be exactly a LiquidationPositionObservation, "
+            f"got {type(obs).__name__}.")
+    _require_member(obs.result, LiquidationPositionResult, "result")
+    status = _require_optional_int(obs.http_status, "http_status")
+    failure_code = _require_optional_int(obs.failure_code, "failure_code")
+    if obs.reason is not None:
+        _require_member(obs.reason, LiquidationMalformation, "reason")
+    if obs.result is LiquidationPositionResult.SUCCEEDED:
+        _require_symbol_text(obs.symbol, required=True)
+        if status is None or not (200 <= status < 300):
+            raise JournalRecordError(
+                f"a SUCCEEDED observation needs a 2xx http_status, got "
+                f"{status!r}.")
+        _require_canonical_uuid(obs.order_id, "order_id")
+        if failure_code is not None or obs.reason is not None:
+            raise JournalRecordError(
+                "a SUCCEEDED observation carries no failure_code and no "
+                "reason.")
+    elif obs.result is LiquidationPositionResult.FAILED:
+        _require_symbol_text(obs.symbol, required=False)
+        if status is None or 200 <= status < 300:
+            raise JournalRecordError(
+                f"a FAILED observation needs a non-2xx http_status, got "
+                f"{status!r}.")
+        if obs.order_id is not None or obs.reason is not None:
+            raise JournalRecordError(
+                "a FAILED observation carries no order_id and no reason.")
+    else:
+        _require_symbol_text(obs.symbol, required=False)
+        if obs.reason is None:
+            raise JournalRecordError(
+                "a MALFORMED observation must carry its fixed reason.")
+        if obs.order_id is not None or failure_code is not None:
+            raise JournalRecordError(
+                "a MALFORMED observation carries no order_id and no "
+                "failure_code.")
+        if obs.reason is LiquidationMalformation.MISSING_STATUS \
+                and status is not None:
+            raise JournalRecordError(
+                "a missing_status observation cannot carry an http_status.")
+    return obs
+
+
+def _validate_liquidation_evidence(value: object
+                                   ) -> Optional[LiquidationEvidence]:
+    if value is None:
+        return None
+    if type(value) is not LiquidationEvidence:
+        raise JournalRecordError(
+            f"evidence must be exactly a LiquidationEvidence or None, got "
+            f"{type(value).__name__}.")
+    _require_optional_int(value.http_status, "http_status")
+    _require_optional_int(value.broker_code, "broker_code")
+    name = _require_optional_str(value.exception_type, "exception_type",
+                                 max_length=MAX_OBSERVATION_TEXT)
+    if name is not None and not all(
+            part.isidentifier() for part in name.split(".")):
+        raise JournalRecordError(
+            f"exception_type must be an exception CLASS NAME (a dotted "
+            f"identifier), got {name!r}. Messages are never recorded.")
+    return value
+
+
+def _validate_liquidation_outcome(record: "LiquidationOutcomeRecord") -> None:
+    """Validate every field. Shape and consistency only; never evidence."""
+    if type(record) is not LiquidationOutcomeRecord:
+        raise JournalRecordError(
+            f"record must be exactly a LiquidationOutcomeRecord, got "
+            f"{type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_hex_key(record.attempt_id, "attempt_id",
+                     _LIQUIDATION_ATTEMPT_ID_HEX_LENGTH)
+    _require_positive_int(record.prepared_seq, "prepared_seq")
+    _require_hex_key(record.source_trip_key, "source_trip_key",
+                     _SOURCE_TRIP_KEY_HEX_LENGTH)
+    _require_positive_int(record.trip_record_seq, "trip_record_seq")
+    _require_member(record.status, RiskTripStatus, "status")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_member(record.outcome, LiquidationOutcomeState, "outcome")
+    _require_utc(record.observed_at, "observed_at")
+    _require_positive_int(record.seq, "seq")
+    if not (record.trip_record_seq < record.prepared_seq < record.seq):
+        raise JournalRecordError(
+            f"an outcome (seq {record.seq}) must follow its PREPARED (seq "
+            f"{record.prepared_seq}), which must follow its trip (seq "
+            f"{record.trip_record_seq}).")
+    obs = record.observations
+    if type(obs) is not tuple:
+        raise JournalRecordError(
+            f"observations must be a tuple, got {type(obs).__name__}.")
+    if len(obs) > MAX_LIQUIDATION_OBSERVATIONS:
+        raise JournalRecordError(
+            f"{len(obs)} observations exceed the "
+            f"{MAX_LIQUIDATION_OBSERVATIONS} limit; evidence is never "
+            f"dropped or truncated -- an answer this large must be recorded "
+            f"as AMBIGUOUS.")
+    for item in obs:
+        _validate_liquidation_observation(item)
+    evidence = _validate_liquidation_evidence(record.evidence)
+    if record.outcome is LiquidationOutcomeState.ACKNOWLEDGED:
+        if evidence is not None:
+            raise JournalRecordError(
+                "an ACKNOWLEDGED outcome carries its per-position "
+                "observations, not an evidence observation.")
+    else:
+        if obs:
+            raise JournalRecordError(
+                f"a {record.outcome.value.upper()} outcome carries no "
+                f"per-position observations.")
+        if record.outcome is LiquidationOutcomeState.REJECTED:
+            status = None if evidence is None else evidence.http_status
+            if status is None or not (400 <= status < 500):
+                raise JournalRecordError(
+                    "a REJECTED outcome must carry explicit evidence with a "
+                    "4xx http_status. That shape is necessary, not "
+                    "sufficient: REJECTED is reserved for a whole-operation "
+                    "refusal before application.")
+
+
+def liquidation_outcome_error(
+        attempt: Optional["LiquidationPreparedRecord"],
+        current: Optional["LiquidationOutcomeRecord"],
+        record: "LiquidationOutcomeRecord") -> Optional[str]:
+    """
+    Why *record* cannot be the attempt's outcome now, or None. PURE.
+
+    Shared verbatim by the writer and by replay. PREPARED -> exactly one
+    outcome; a second one, identical or conflicting, is refused.
+    """
+    if attempt is None:
+        return "no durable liquidation PREPARED exists for this outcome."
+    if record.attempt_id != attempt.attempt_id:
+        return "the outcome names a different attempt than the PREPARED."
+    if record.prepared_seq != attempt.seq:
+        return (f"the outcome binds PREPARED seq {record.prepared_seq}, but "
+                f"the PREPARED is at seq {attempt.seq}.")
+    if record.source_trip_key != attempt.source_trip_key:
+        return "the outcome names a different source trip than the PREPARED."
+    if record.trip_record_seq != attempt.trip_record_seq:
+        return "the outcome binds a different trip sequence than the PREPARED."
+    if record.status is not attempt.status:
+        return (f"the outcome claims HALT status {record.status.value!r}, but "
+                f"the PREPARED is {attempt.status.value!r}.")
+    if record.account_fingerprint != attempt.account_fingerprint:
+        return "the outcome belongs to a different account than the PREPARED."
+    if record.mode is not attempt.mode:
+        return "the outcome belongs to a different mode than the PREPARED."
+    if current is not None:
+        if current.outcome is record.outcome:
+            return (f"an outcome for this attempt is already durable (seq "
+                    f"{current.seq}); a duplicate is refused, identical or "
+                    f"not.")
+        return (f"a different outcome ({current.outcome.value!r}) for this "
+                f"attempt is already durable (seq {current.seq}); a "
+                f"conflicting outcome is refused.")
+    return None
+
+
+def _serialize_liquidation_observation(
+        obs: LiquidationPositionObservation) -> dict:
+    return {
+        "result": obs.result.value,
+        "symbol": obs.symbol,
+        "http_status": obs.http_status,
+        "order_id": obs.order_id,
+        "failure_code": obs.failure_code,
+        "reason": None if obs.reason is None else obs.reason.value,
+    }
+
+
+def serialize_liquidation_outcome(record: "LiquidationOutcomeRecord"
+                                  ) -> dict:
+    """Render a liquidation-outcome record as JSON-compatible primitives."""
+    _validate_liquidation_outcome(record)
+    evidence = record.evidence
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "liquidation_outcome",
+        "attempt_id": record.attempt_id,
+        "prepared_seq": record.prepared_seq,
+        "source_trip_key": record.source_trip_key,
+        "trip_record_seq": record.trip_record_seq,
+        "status": record.status.value,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "outcome": record.outcome.value,
+        "observations": [_serialize_liquidation_observation(o)
+                         for o in record.observations],
+        "evidence": None if evidence is None else {
+            "http_status": evidence.http_status,
+            "broker_code": evidence.broker_code,
+            "exception_type": evidence.exception_type,
+        },
+        "observed_at": record.observed_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def _liquidation_observation_from_raw(
+        raw: object) -> LiquidationPositionObservation:
+    if not isinstance(raw, Mapping):
+        raise JournalRecordError(
+            f"a stored observation must be a mapping, got "
+            f"{type(raw).__name__}.")
+    _require_exact_keys(raw, LIQUIDATION_OBSERVATION_KEYS,
+                        "liquidation observation")
+    reason = raw["reason"]
+    return _validate_liquidation_observation(LiquidationPositionObservation(
+        result=_enum_from_value(raw["result"], LiquidationPositionResult,
+                                "result"),
+        symbol=raw["symbol"],
+        http_status=raw["http_status"],
+        order_id=raw["order_id"],
+        failure_code=raw["failure_code"],
+        reason=(None if reason is None else _enum_from_value(
+            reason, LiquidationMalformation, "reason")),
+    ))
+
+
+def _liquidation_evidence_from_raw(raw: object
+                                   ) -> Optional[LiquidationEvidence]:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise JournalRecordError(
+            f"stored evidence must be a mapping or None, got "
+            f"{type(raw).__name__}.")
+    _require_exact_keys(raw, LIQUIDATION_EVIDENCE_KEYS, "liquidation evidence")
+    return _validate_liquidation_evidence(LiquidationEvidence(
+        http_status=raw["http_status"], broker_code=raw["broker_code"],
+        exception_type=raw["exception_type"]))
+
+
+def deserialize_liquidation_outcome(
+        mapping: Mapping[str, Any]) -> "LiquidationOutcomeRecord":
+    """Rebuild a `LiquidationOutcomeRecord` from stored primitives."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored liquidation_outcome record must be a mapping, got "
+            f"{type(mapping).__name__}.")
+    if mapping.get("record_type") != "liquidation_outcome":
+        raise JournalRecordError(
+            f"record_type must be 'liquidation_outcome', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, LIQUIDATION_OUTCOME_KEYS,
+                        "liquidation_outcome")
+    raw_obs = mapping["observations"]
+    if type(raw_obs) is not list:
+        raise JournalRecordError(
+            f"stored observations must be a list, got "
+            f"{type(raw_obs).__name__}.")
+    if len(raw_obs) > MAX_LIQUIDATION_OBSERVATIONS:
+        raise JournalRecordError(
+            f"{len(raw_obs)} stored observations exceed the "
+            f"{MAX_LIQUIDATION_OBSERVATIONS} limit.")
+    record = LiquidationOutcomeRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        attempt_id=_require_hex_key(
+            mapping["attempt_id"], "attempt_id",
+            _LIQUIDATION_ATTEMPT_ID_HEX_LENGTH),
+        prepared_seq=_require_positive_int(
+            mapping["prepared_seq"], "prepared_seq"),
+        source_trip_key=_require_hex_key(
+            mapping["source_trip_key"], "source_trip_key",
+            _SOURCE_TRIP_KEY_HEX_LENGTH),
+        trip_record_seq=_require_positive_int(
+            mapping["trip_record_seq"], "trip_record_seq"),
+        status=_enum_from_value(mapping["status"], RiskTripStatus, "status"),
+        account_fingerprint=_require_account_fingerprint(
+            mapping["account_fingerprint"]),
+        mode=_require_paper_mode(
+            _enum_from_value(mapping["mode"], JournalMode, "mode")),
+        outcome=_enum_from_value(mapping["outcome"], LiquidationOutcomeState,
+                                 "outcome"),
+        observations=tuple(_liquidation_observation_from_raw(o)
+                           for o in raw_obs),
+        evidence=_liquidation_evidence_from_raw(mapping["evidence"]),
+        observed_at=_parse_utc(mapping["observed_at"], "observed_at"),
+        seq=_require_positive_int(mapping["seq"], "seq"),
+    )
+    _validate_liquidation_outcome(record)
     return record

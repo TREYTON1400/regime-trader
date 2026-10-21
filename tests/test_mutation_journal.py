@@ -1289,6 +1289,10 @@ class TestApiAndWiring:
                           # PREPARED append, and its read-only durable state.
                           "append_liquidation_prepared_at_next_seq",
                           "liquidation_attempt",
+                          # Circuit-breaker L2-D2A: its one outcome append
+                          # and the read-only durable outcome.
+                          "append_liquidation_outcome_at_next_seq",
+                          "liquidation_outcome",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 
