@@ -662,8 +662,11 @@ class TestUnwired:
                 continue
             if "lookup_order_by_broker_order_id" in f.read_text():
                 callers.append(f.name)
-        assert callers == ["cancel_reconciler.py", "order_executor.py"], (
-            callers)
+        # Circuit-breaker L2-R2: the liquidation recovery reader is the THIRD
+        # read-only consumer, reading attributed CLOSE orders after a bulk
+        # liquidation. It reaches no mutation API through it.
+        assert callers == ["cancel_reconciler.py", "liquidation_recovery.py",
+                           "order_executor.py"], callers
 
     def test_the_exact_lookup_is_used_only_by_the_cancel_adapter(self):
         """

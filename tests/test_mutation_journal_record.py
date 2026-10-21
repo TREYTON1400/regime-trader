@@ -1596,11 +1596,16 @@ class TestNotWired:
         # builds the liquidation PREPARED and outcome records it appends --
         # the relationship the submission and cancel boundaries have to
         # theirs -- and holds no client: the adapter is bound by bootstrap.
+        # CIRCUIT-BREAKER L2-R2 ADDS `liquidation_recovery`, THE ELEVENTH.
+        # Like the startup cancel reconciler, it is a read-only-toward-the-
+        # broker writer: it builds ONLY non-resolving recovery observations
+        # and calls ONLY the exact order lookup on its client.
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
                           "cancel_boundary", "cancel_reconciler",
                           "risk_off_worker", "risk_trip_coordinator",
-                          "liquidation_permit", "liquidation_boundary"}, (
+                          "liquidation_permit", "liquidation_boundary",
+                          "liquidation_recovery"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

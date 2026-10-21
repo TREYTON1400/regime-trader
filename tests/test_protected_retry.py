@@ -2651,7 +2651,11 @@ class TestCancelArchitectureIsPinned:
                 continue
             if "lookup_order_by_broker_order_id" in f.read_text():
                 users.append(f.name)
-        assert users == ["cancel_reconciler.py", "order_executor.py"], users
+        # Circuit-breaker L2-R2: the liquidation recovery reader is a third,
+        # read-only module user outside `OrderExecutor`; the in-executor
+        # assertion below is unchanged.
+        assert users == ["cancel_reconciler.py", "liquidation_recovery.py",
+                         "order_executor.py"], users
         assert _callers_of("lookup_order_by_broker_order_id") == [
             "_cancel_target_lookup"]
 

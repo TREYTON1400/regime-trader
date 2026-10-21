@@ -1376,6 +1376,13 @@ class TestApiAndWiring:
         # `next_seq`, and appends only through the two liquidation atomic
         # APIs (pinned in tests/test_journal_sequence_concurrency.py).
         expected.add("liquidation_boundary")
+        # A SEVENTH, CIRCUIT-BREAKER L2-R2. The recovery reader imports the
+        # writer CLASS only to exact-type-check the writer it is handed, the
+        # PURE `account_fingerprint` to bind the client's own account to the
+        # journal's, and the error and state vocabulary. It never calls
+        # `create`, never reads `next_seq`, and appends only through the one
+        # recovery-observation atomic API.
+        expected.add("liquidation_recovery")
         assert importers == expected, sorted(importers)
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
