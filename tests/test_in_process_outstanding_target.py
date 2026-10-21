@@ -993,10 +993,12 @@ class TestMutationPathCensus:
             # reachable, exposure-REDUCING
             ("orchestrator.py", "shutdown", "cancel_all_orders"),
             ("order_executor.py", "cancel_all_orders", "cancel_all_orders"),
-            # latent since circuit-breaker L1: the bar thread's direct
-            # breaker liquidation was RETIRED, so this has no production
-            # caller until the protected liquidation path exists.
-            ("order_executor.py", "close_all_positions", "liquidate_all"),
+            # circuit-breaker L2-D2B: the ONE bulk-liquidation site is the
+            # protected boundary's bound adapter. Exposure-REDUCING, behind
+            # the boundary's lease, journalled PREPARED and outcome, and
+            # revocation -- and with zero production callers of `execute`.
+            # The executor wrapper no longer names `liquidate_all`.
+            ("liquidation_boundary.py", "invoke", "liquidate_all"),
             # the gated submission funnel's own entry points
             ("orchestrator.py", "_on_bar", "submit_order"),
             ("orchestrator.py", "_on_crypto_bar", "submit_order"),

@@ -2732,8 +2732,17 @@ class TestCancelArchitectureIsPinned:
         # self)` construction iff a lease manager exists, one read-only
         # property, and one `close()` call before the session is released.
         # The submission and cancellation composition is byte-unchanged.
+        # RE-PINNED BY CIRCUIT-BREAKER L2-D2B, under explicit owner
+        # authorisation and pending independent review. Previous digest
+        # b2b91cd545a23643717e11aab8feb3755e6878411e155bce24c949ca917e206e is
+        # the blob at a4d2b00. The diff (+34/-1) adds: one import, an
+        # optional `liquidation_adapter` keyword, one lifecycle gate (always)
+        # and one boundary (iff authority and an adapter), a read-only
+        # `liquidation_boundary` property, and `close()` closing admission
+        # first -- raising, with nothing closed, while a scope is active.
+        # Submission and cancellation composition are byte-unchanged.
         ("core/mutation_runtime.py",
-         "b2b91cd545a23643717e11aab8feb3755e6878411e155bce24c949ca917e206e"),
+         "dc11ee2bdfde4bd7aaa51717750195cae3b9b0637e6d4f3660d194f1845e7ab2"),
     ])
     def test_s16_s17_s18_the_closed_primitives_are_byte_identical(
             self, rel, digest):

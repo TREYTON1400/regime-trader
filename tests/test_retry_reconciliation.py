@@ -993,7 +993,9 @@ class TestPreservation:
         assert "get_position" in cp
         assert "_reconcile_for_retry" not in cp
         cap = _code_only(inspect.getsource(OrderExecutor.close_all_positions))
-        assert "liquidate_all" in cap
+        # L2-D2B: retired -- it refuses, and names no broker call at all.
+        assert "LegacyLiquidationRefused" in cap
+        assert "liquidate_all" not in cap
         assert "_reconcile_for_retry" not in cap
         ms = _code_only(inspect.getsource(OrderExecutor.modify_stop))
         assert "_reconcile_for_retry" not in ms

@@ -87,7 +87,10 @@ MUTATION_BOUNDARIES = (
     "cancel_order",
     "cancel_order_by_id",
     "close_position",
-    "close_all_positions",
+    # `close_all_positions` LEFT THIS INVENTORY IN CIRCUIT-BREAKER L2-D2B: it
+    # no longer causes a broker mutation in ANY mode -- it refuses with
+    # `LegacyLiquidationRefused` before touching the client, so it is not a
+    # dry-run-gated boundary but a retired one. Pinned separately below.
     "execute_rebalance",
     "cancel_all_orders",
 )
@@ -427,12 +430,18 @@ class TestRefusalPrecedesPreparatoryReads:
         assert not client.get_position.called, "queried the position anyway"
 
     def test_close_all_positions_refuses_before_get_positions(self):
-        client = _broker_client()
-        ex = _executor(dry_run=True, client=client)
-        with pytest.raises(DryRunMutationError):
-            ex.close_all_positions(reason="circuit_breaker")
-        assert not client.get_positions.called, "queried positions anyway"
-        assert not client.liquidate_all.called
+        """
+        RETIRED (L2-D2B): the refusal is no longer the dry-run gate but an
+        unconditional one, and it still precedes every preparatory read.
+        """
+        from core.order_executor import LegacyLiquidationRefused
+        for dry_run in (True, False):
+            client = _broker_client()
+            ex = _executor(dry_run=dry_run, client=client)
+            with pytest.raises(LegacyLiquidationRefused):
+                ex.close_all_positions(reason="circuit_breaker")
+            assert not client.get_positions.called, "queried positions anyway"
+            assert not client.liquidate_all.called
 
     def test_execute_rebalance_refuses_before_its_order_loop(self):
         client = _broker_client()
@@ -597,10 +606,10 @@ class TestObservability:
         ex = _executor(dry_run=True, logger=None)
         with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
             with pytest.raises(DryRunMutationError):
-                ex.close_all_positions(reason="circuit_breaker")
+                ex.cancel_all_orders()
         text = caplog.text
         assert "[DRY RUN]" in text
-        assert "close_all_positions" in text
+        assert "cancel_all_orders" in text
         assert "OrderExecutor boundary" in text
         assert "no broker call was made" in text
 
@@ -713,14 +722,22 @@ class TestLiveModeUnaffected:
         assert client._trading.submit_order.called
 
     def test_live_circuit_breaker_close_all_positions_reaches_broker(self):
-        """The emergency liquidation path must be untouched."""
+        """
+        INVERTED, NOT DELETED (circuit-breaker L2-D2B). The emergency
+        liquidation route is now the runtime's protected
+        `LiquidationBoundary`; the executor wrapper refuses outside dry-run
+        too, with zero client contact, so there is no unjournalled bulk
+        liquidation left to reach the broker.
+        """
+        from core.order_executor import LegacyLiquidationRefused
         client = _broker_client()
         client.liquidate_all.return_value = (ClosePositionResult(
             CloseOutcome.SUCCEEDED, "SPY", 200,
             order_id="61e69015-8549-4bfd-b9c3-01e75843f47d"),)
         ex = _executor(dry_run=False, client=client)
-        ex.close_all_positions(reason="circuit_breaker")
-        assert client.liquidate_all.called
+        with pytest.raises(LegacyLiquidationRefused):
+            ex.close_all_positions(reason="circuit_breaker")
+        assert not client.liquidate_all.called
 
     def test_live_shutdown_cancel_all_orders_reaches_broker(self):
         client = _broker_client()
@@ -1070,7 +1087,14 @@ class TestSurfaceIsComplete:
         # `modify_stop` named `_trading.replace_order_by_id` against the
         # ENTRY order; it now performs local bookkeeping only, so it left
         # the derived set. Pinned below so a restored PATCH fails here.
-        assert len(derived) == 11, f"detector found {len(derived)} boundaries"
+        # TEN SINCE CIRCUIT-BREAKER L2-D2B. `close_all_positions` stopped
+        # naming `liquidate_all`: it refuses unconditionally, and bulk
+        # liquidation reaches the broker only through the protected
+        # boundary. Pinned below so a restored raw call fails here.
+        assert len(derived) == 10, f"detector found {len(derived)} boundaries"
+        assert "close_all_positions" not in derived, (
+            "close_all_positions names a broker mutator again -- the retired "
+            "unjournalled bulk liquidation has come back")
         assert "modify_stop" not in derived, (
             "modify_stop names a broker mutator again -- the retired "
             "replace_order_by_id PATCH of the entry order has come back"

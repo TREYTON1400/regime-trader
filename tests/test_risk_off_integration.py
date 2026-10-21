@@ -518,8 +518,10 @@ class TestL1Trip:
                 if isinstance(n, ast.Attribute) and n.attr in (
                         "close_all_positions", "liquidate_all"):
                     callers.add((f.name, n.attr))
-        # Only the executor wrapper -> client primitive -> SDK chain remains.
-        assert callers == {("order_executor.py", "liquidate_all"),
+        # L2-D2B: the protected boundary's bound adapter -> client
+        # primitive -> SDK chain is the only one left; the executor wrapper
+        # no longer names it. The boundary has no production caller.
+        assert callers == {("liquidation_boundary.py", "liquidate_all"),
                            ("alpaca_client.py", "close_all_positions")}, \
             callers
 

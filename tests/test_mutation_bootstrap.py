@@ -661,9 +661,13 @@ class TestSessionOwnership:
         handed = {}
         real_runtime = B.MutationRuntime
 
-        def _spy_runtime(*, session):
+        def _spy_runtime(*, session, liquidation_adapter):
+            # L2-D2B: the keyword is REQUIRED here, so a bootstrap that
+            # stopped binding the adapter fails this test.
             handed["session"] = session
-            return real_runtime(session=session)
+            handed["adapter"] = liquidation_adapter
+            return real_runtime(session=session,
+                                liquidation_adapter=liquidation_adapter)
 
         monkeypatch.setattr(B, "open_journal_session", _spy_open)
         monkeypatch.setattr(B, "MutationRuntime", _spy_runtime)
@@ -671,6 +675,35 @@ class TestSessionOwnership:
         try:
             assert handed["session"] is opened["session"]
             assert runtime.session is opened["session"]
+            # L2-D2B: this double is NOT a genuine AlpacaClient, so it is
+            # issued NO adapter and the runtime composes NO boundary.
+            assert handed["adapter"] is None
+            assert runtime.liquidation_boundary is None
+        finally:
+            runtime.close()
+
+    def test_32b_a_genuine_paper_client_earns_the_boundary(self,
+                                                           journal_cwd):
+        """
+        L2-D2B provenance: the adapter is ISSUED from the exact client the
+        bootstrap verified, with the fingerprint derived from that client,
+        and the runtime's boundary holds exactly it.
+        """
+        from core.alpaca_client import AlpacaClient
+        from core.liquidation_boundary import PaperLiquidationAdapter
+        _seed()
+        client = AlpacaClient.__new__(AlpacaClient)   # no __init__/network
+        client._paper = True
+        client._account_id = ACCOUNT_A
+        runtime = bootstrap_mutation_runtime(client=client)
+        try:
+            boundary = runtime.liquidation_boundary
+            assert boundary is not None
+            adapter = boundary._adapter
+            assert type(adapter) is PaperLiquidationAdapter
+            assert adapter._client is client
+            assert adapter.account_fingerprint == \
+                runtime.session.writer.fingerprint
         finally:
             runtime.close()
 
@@ -703,9 +736,10 @@ class TestSessionOwnership:
         built = []
         real_runtime = B.MutationRuntime
 
-        def _counting(*, session):
+        def _counting(*, session, liquidation_adapter):
             built.append(session)
-            return real_runtime(session=session)
+            return real_runtime(session=session,
+                                liquidation_adapter=liquidation_adapter)
 
         monkeypatch.setattr(B, "MutationRuntime", _counting)
         runtime = bootstrap_mutation_runtime(client=_Client())
@@ -736,7 +770,7 @@ class TestSessionOwnership:
             captured["session"] = session
             return session
 
-        def _boom(*, session):
+        def _boom(*, session, liquidation_adapter):
             raise exc
 
         monkeypatch.setattr(B, "open_journal_session", _spy_open)
@@ -758,7 +792,7 @@ class TestSessionOwnership:
         """
         _seed()
 
-        def _boom(*, session):
+        def _boom(*, session, liquidation_adapter):
             raise exc
 
         monkeypatch.setattr(B, "MutationRuntime", _boom)
@@ -951,8 +985,10 @@ class TestIsolation:
                 modules.append(node.module)
             elif isinstance(node, ast.Import):
                 modules.extend(a.name for a in node.names)
+        # L2-D2B adds `core.liquidation_boundary`, for the ONE adapter type
+        # the bootstrap binds (no broker import: the client is passed in).
         assert sorted(set(modules)) == [
-            "__future__", "core.mutation_journal",
+            "__future__", "core.liquidation_boundary", "core.mutation_journal",
             "core.mutation_journal_session", "core.mutation_runtime",
             "typing",
         ], sorted(set(modules))

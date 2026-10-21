@@ -993,6 +993,12 @@ class TestNotWired:
         # or closes, pinned in tests/test_liquidation_permit.py. It imports
         # `core.mutation_journal` not at all. Unconditional: it exists.
         expected.add("liquidation_permit")
+        # CIRCUIT-BREAKER L2-D2B ADDS `liquidation_boundary`, on the same
+        # terms as `liquidation_permit`: an exact-type check on the session
+        # it reads FROM its owning runtime. Unlike the authoriser it DOES
+        # append -- through exactly the two liquidation atomic APIs, pinned
+        # in tests/test_journal_sequence_concurrency.py.
+        expected.add("liquidation_boundary")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

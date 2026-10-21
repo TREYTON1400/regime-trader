@@ -1011,25 +1011,38 @@ class TestRiskReductionUnblocked:
         assert client._trading.submit_order.called
 
     def test_37_close_all_positions_available(self):
-        # L1: `liquidate_all` returns normalised results, not order dicts.
+        """
+        MOVED (circuit-breaker L2-D2B). The executor wrapper is retired and
+        refuses with zero client contact; bulk liquidation's only route is
+        the runtime's protected `LiquidationBoundary`.
+        """
+        from core.order_executor import LegacyLiquidationRefused
         client = _broker_client()
-        client.liquidate_all.return_value = (ClosePositionResult(
-            CloseOutcome.SUCCEEDED, "SPY", 200,
-            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d"),)
         ex = _executor(client)
-        ex.close_all_positions(reason="circuit_breaker")
-        assert client.liquidate_all.called
+        with pytest.raises(LegacyLiquidationRefused):
+            ex.close_all_positions(reason="circuit_breaker")
+        assert not client.liquidate_all.called
 
     def test_38_circuit_breaker_liquidation_available(self):
-        client = _broker_client()
-        client.liquidate_all.return_value = (ClosePositionResult(
-            CloseOutcome.SUCCEEDED, "SPY", 200,
-            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d"),)
-        ex = _executor(client, now=datetime(2030, 1, 1, tzinfo=UTC))
-        ex.close_all_positions(reason="circuit_breaker")
-        assert client.liquidate_all.called, (
-            "stale data blocked the emergency liquidation path"
-        )
+        """
+        THE INTENT IS KEPT ON THE NEW ROUTE: stale market data must never
+        block the emergency liquidation. The protected boundary consults no
+        quote, freshness or market-data gate -- pinned structurally, since
+        it has no production caller yet.
+        """
+        import ast
+        import core.liquidation_boundary as LB
+        tree = ast.parse(inspect.getsource(LB))
+        names = ({n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+                 | {n.attr for n in ast.walk(tree)
+                    if isinstance(n, ast.Attribute)})
+        modules = {n.module for n in ast.walk(tree)
+                   if isinstance(n, ast.ImportFrom)}
+        for forbidden in ("market_data", "data_freshness", "quote_gate"):
+            assert not any(forbidden in (m or "") for m in modules), forbidden
+        for forbidden in ("get_latest_quote", "quote_fetcher",
+                          "require_fresh", "is_stale", "freshness"):
+            assert forbidden not in names, forbidden
 
     def test_39_shutdown_cancellation_available(self):
         client = _broker_client()
@@ -1208,7 +1221,11 @@ class TestDryRunInteraction:
         # gate even though `_reconcile_for_retry` already carries one, for
         # the reason the four below do: a future caller reaching the helper
         # directly must inherit two checks, not one.
-        assert len(gated) == 17, sorted(gated)
+        # SIXTEEN SINCE CIRCUIT-BREAKER L2-D2B: `close_all_positions` left
+        # the ring because it no longer reaches the broker in ANY mode -- it
+        # refuses unconditionally, which is stronger than a dry-run gate.
+        assert len(gated) == 16, sorted(gated)
+        assert "close_all_positions" not in gated, sorted(gated)
         for name in ("_protected_initial_submit", "_protected_submit",
                      "_protected_cancel",
                      "_submit_bounded_retry", "_submit_market_retry"):

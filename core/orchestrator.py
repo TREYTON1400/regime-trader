@@ -34,6 +34,7 @@ from core.data_freshness import (
     regime_asof_from_state,
 )
 from core.cancel_reconciler import reconcile_cancellation_debt
+from core.liquidation_boundary import LiquidationRuntimeBusyError
 from core.mutation_bootstrap import bootstrap_mutation_runtime
 from core.mutation_replay_gate import ReplayEligibility
 from core.order_intent import IntentKind, new_intent
@@ -880,6 +881,14 @@ class Orchestrator:
         is raised, the runtime is neither closed nor forgotten, and on the
         startup path the original failure rides along as `__context__`.
 
+        AND THE SAME FOR AN ACTIVE LIQUIDATION (circuit-breaker L2-D2B):
+        `MutationRuntime.close()` raises `LiquidationRuntimeBusyError` and
+        closes NOTHING while a protected liquidation is in flight. That
+        refusal is re-raised and the EXACT runtime is kept -- forgetting it
+        would leak a journal that is still open under an active broker
+        mutation. A later release, once the liquidation has finished, closes
+        that same runtime. Every other close failure is handled as before.
+
         `MutationRuntime.close()` is itself idempotent, so a second call
         here is a no-op rather than something to guard against.
 
@@ -903,8 +912,18 @@ class Orchestrator:
         if runtime is None:
             self._mutation_runtime = None
             return
+        busy = False
         try:
             runtime.close()
+        except LiquidationRuntimeBusyError:
+            # NOTHING WAS CLOSED, so nothing is forgotten: keep the runtime,
+            # refuse loudly, and let the caller retry once it is quiescent.
+            busy = True
+            logger.critical(
+                "refusing to release the mutation runtime: a protected "
+                "liquidation is in progress. The journal stays open; "
+                "release did NOT complete.")
+            raise
         except Exception as exc:          # pragma: no cover - defensive
             logger.error(
                 "Failed to close the mutation runtime during cleanup: %s. "
@@ -912,7 +931,8 @@ class Orchestrator:
                 exc,
             )
         finally:
-            self._mutation_runtime = None
+            if not busy:
+                self._mutation_runtime = None
 
     @staticmethod
     def _reconciliation_refusal(verdict) -> str:

@@ -600,6 +600,7 @@ class TestSurface:
             "cancel_boundary",
             "close",
             "liquidation_authorizer",
+            "liquidation_boundary",
             "mutation_authority",
             "mutation_lease_manager",
             "permit_registry",
@@ -737,6 +738,7 @@ class TestStructure:
         assert core_imports == [
             "core.cancel_boundary",
             "core.cancel_permit",
+            "core.liquidation_boundary",
             "core.liquidation_permit",
             "core.mutation_authority",
             "core.mutation_journal_session",
@@ -817,6 +819,9 @@ class TestStructure:
         # (one lazy import, no construction, no call). See test_67 in
         # tests/test_mutation_authority.py for the same admission.
         sanctioned.add("liquidation_permit.py")
+        # CIRCUIT-BREAKER L2-D2B: the boundary's owner-type check, on the
+        # same terms (one lazy import, no construction, no call).
+        sanctioned.add("liquidation_boundary.py")
         for path in paths:
             if not path.exists() or path.name in sanctioned:
                 continue

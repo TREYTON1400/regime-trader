@@ -347,79 +347,45 @@ def _client(is_paper=True):
 
 
 class TestLegacyExecutorWrapper:
+    """
+    RETIRED IN CIRCUIT-BREAKER L2-D2B. The wrapper used to be a gated route
+    to one `liquidate_all`; bulk liquidation now goes ONLY through the
+    protected `LiquidationBoundary` (journalled intent, one call, journalled
+    outcome, revocation). What is pinned here is that the old route cannot
+    reach the broker at all -- not even with apparent dry-run success.
+    """
 
-    def test_dry_run_refuses_before_provenance_or_mutation(self):
-        from core.order_executor import DryRunMutationError
-        client = _client(is_paper=False)     # would fail the PAPER gate
-        ex = _executor(client, dry_run=True)
-        with pytest.raises(DryRunMutationError):
-            ex.close_all_positions(reason="test")
-        assert not client.liquidate_all.called
-
-    @pytest.mark.parametrize("is_paper", [False, None, 1, "yes"])
-    def test_non_paper_refuses_before_mutation(self, is_paper):
-        from core.order_executor import ProtectedSubmissionError
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.parametrize("is_paper", [True, False, None, 1, "yes"])
+    def test_every_mode_refuses_with_zero_client_contact(self, dry_run,
+                                                         is_paper):
+        from core.order_executor import LegacyLiquidationRefused
         client = _client(is_paper=is_paper)
-        with pytest.raises(ProtectedSubmissionError, match="PAPER"):
-            _executor(client).close_all_positions(reason="test")
+        ex = _executor(client, dry_run=dry_run)
+        before = dict(ex._order_log)
+        with pytest.raises(LegacyLiquidationRefused, match="retired"):
+            ex.close_all_positions(reason="test")
+        assert client.mock_calls == [], client.mock_calls
         assert not client.liquidate_all.called
+        assert ex._order_log == before
 
-    def test_gate_order_is_dry_run_then_paper_then_broker(self):
+    def test_source_is_a_single_refusal_with_no_fallback(self):
         from core.order_executor import OrderExecutor
         fn = ast.parse(inspect.getsource(
             OrderExecutor.close_all_positions).lstrip()).body[0]
-        stmts = [ast.unparse(n) for n in fn.body
-                 if not (isinstance(n, ast.Expr)
-                         and isinstance(n.value, ast.Constant))]
-        i_dry = next(i for i, t in enumerate(stmts)
-                     if t.startswith("self._refuse_if_dry_run("))
-        i_paper = next(i for i, t in enumerate(stmts)
-                       if t == "self._require_paper_for_liquidation()")
-        i_call = next(i for i, t in enumerate(stmts)
-                      if "self._client.liquidate_all()" in t)
-        assert i_dry == 0, "dry-run refusal is the FIRST statement"
-        assert i_dry < i_paper < i_call
+        body = [n for n in fn.body if not (isinstance(n, ast.Expr)
+                                           and isinstance(n.value,
+                                                          ast.Constant))]
+        assert len(body) == 1 and isinstance(body[0], ast.Raise), \
+            [ast.unparse(n) for n in body]
+        assert ast.unparse(body[0].exc).startswith("LegacyLiquidationRefused(")
+        attrs = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
+        assert not attrs & {"_client", "liquidate_all", "_refuse_if_dry_run",
+                            "close_all_positions", "sleep", "_order_log"}
 
-    def test_paper_makes_one_call_and_returns_results(self):
-        client = _client()
-        ex = _executor(client)
-        before = dict(ex._order_log)
-        results = ex.close_all_positions(reason="test")
-        client.liquidate_all.assert_called_once_with()
-        assert results == client.liquidate_all.return_value
-        assert ex._order_log == before, "no liquidation OrderRecord"
-
-    def test_no_poll_no_sleep_no_other_broker_call(self, monkeypatch):
-        import time as _time
-        import core.order_executor as OE
-        monkeypatch.setattr(_time, "sleep", lambda *_: (_ for _ in ()).throw(
-            AssertionError("slept")))
-        monkeypatch.setattr(OE.time, "sleep", _time.sleep)
-        client = _client()
-        _executor(client).close_all_positions(reason="test")
-        names = {c[0] for c in client.mock_calls}
-        assert names == {"liquidate_all"}, names
-
-    def test_source_builds_no_order_record_and_polls_nothing(self):
+    def test_the_legacy_paper_gate_helper_is_gone(self):
         from core.order_executor import OrderExecutor
-        tree = ast.parse(inspect.getsource(
-            OrderExecutor.close_all_positions).lstrip())
-        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-        attrs = {n.attr for n in ast.walk(tree)
-                 if isinstance(n, ast.Attribute)}
-        assert "OrderRecord" not in names and "FillResult" not in names
-        assert "_order_log" not in attrs
-        assert not attrs & {"sleep", "get_positions", "submit_order",
-                            "cancel_order_by_id", "cancel_orders",
-                            "replace_order_by_id", "close_position",
-                            "cancel_all_orders"}
-        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-                 and isinstance(n.func, ast.Attribute)
-                 and n.func.attr == "liquidate_all"]
-        assert len(calls) == 1
-        assert not [n for n in ast.walk(tree)
-                    if isinstance(n, (ast.For, ast.While))
-                    and "liquidate_all" in ast.dump(n)]
+        assert not hasattr(OrderExecutor, "_require_paper_for_liquidation")
 
 
 # ===========================================================================
@@ -499,32 +465,36 @@ class TestB01CancelOrdersIsLiteralTrue:
 
 
 class TestB18StrictPaperIdentity:
-
-    def test_true_proceeds_to_one_bulk_call(self):
-        client = _client(is_paper=True)
-        _executor(client).close_all_positions(reason="test")
-        assert client.liquidate_all.call_count == 1
+    """
+    MOVED, NOT DROPPED (circuit-breaker L2-D2B). The strict `is True`
+    PAPER identity gate guarded the legacy wrapper's bulk call; that call
+    is retired, so every value -- True included -- is refused with zero
+    client contact. On the protected route the same strict gate is the
+    bootstrap's `client.is_paper is not True` refusal (pinned by
+    tests/test_mutation_bootstrap.py test_09/test_13), which runs before
+    the adapter is ever bound.
+    """
 
     @pytest.mark.parametrize("value", [
-        False, None, 1, 0, "yes", "true", "True", [], {}, [True], object(),
-        1.0])
-    def test_everything_but_true_is_refused_before_mutation(self, value):
-        from core.order_executor import ProtectedSubmissionError
+        True, False, None, 1, 0, "yes", "true", "True", [], {}, [True],
+        object(), 1.0])
+    def test_no_value_reaches_the_bulk_call(self, value):
+        from core.order_executor import LegacyLiquidationRefused
         client = _client(is_paper=value)
-        with pytest.raises(ProtectedSubmissionError, match="PAPER"):
+        with pytest.raises(LegacyLiquidationRefused):
             _executor(client).close_all_positions(reason="test")
         assert client.liquidate_all.call_count == 0
 
-    def test_gate_is_an_identity_check_against_true(self):
-        from core.order_executor import OrderExecutor
-        tree = ast.parse(inspect.getsource(
-            OrderExecutor._require_paper_for_liquidation).lstrip())
-        compares = [n for n in ast.walk(tree) if isinstance(n, ast.Compare)]
-        assert any(isinstance(c.ops[0], ast.IsNot)
-                   and isinstance(c.comparators[0], ast.Constant)
-                   and c.comparators[0].value is True
-                   and ast.unparse(c.left) == "self._client.is_paper"
-                   for c in compares)
+    def test_the_protected_route_keeps_the_strict_identity_gate(self):
+        import core.liquidation_boundary as LB
+        import core.mutation_bootstrap as B
+        src = inspect.getsource(B.bootstrap_mutation_runtime)
+        assert "if client.is_paper is not True:" in src
+        assert src.index("if client.is_paper is not True:") \
+            < src.index("issue_paper_liquidation_adapter(")
+        # And the issuer repeats it, by identity, on the genuine client.
+        issuer = inspect.getsource(LB.issue_paper_liquidation_adapter)
+        assert "if client.is_paper is not True:" in issuer
 
 
 class _CountingTrading:

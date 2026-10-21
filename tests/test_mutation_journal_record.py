@@ -1592,11 +1592,15 @@ class TestNotWired:
         # type-check the durable accepted trip it reads from the writer.
         # tests/test_liquidation_permit.py pins those three names, no
         # serializer and no record construction.
+        # CIRCUIT-BREAKER L2-D2B ADDS `liquidation_boundary`, THE TENTH. It
+        # builds the liquidation PREPARED and outcome records it appends --
+        # the relationship the submission and cancel boundaries have to
+        # theirs -- and holds no client: the adapter is bound by bootstrap.
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
                           "cancel_boundary", "cancel_reconciler",
                           "risk_off_worker", "risk_trip_coordinator",
-                          "liquidation_permit"}, (
+                          "liquidation_permit", "liquidation_boundary"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

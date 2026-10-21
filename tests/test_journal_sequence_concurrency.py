@@ -761,6 +761,12 @@ class TestProductionCallerCensus:
         # Circuit-breaker L2-B: the trip coordinator's journal store is the
         # ONE caller of the accepted-trip append. Not a mutation boundary.
         "append_risk_trip_accepted_at_next_seq": {"risk_trip_coordinator.py"},
+        # Circuit-breaker L2-D2B: the protected liquidation boundary is the
+        # ONE caller of BOTH liquidation appends -- the PREPARED before its
+        # one adapter call and the outcome after it. Nothing else may open
+        # or describe a liquidation attempt.
+        "append_liquidation_prepared_at_next_seq": {"liquidation_boundary.py"},
+        "append_liquidation_outcome_at_next_seq": {"liquidation_boundary.py"},
     }
 
     def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
@@ -803,6 +809,10 @@ class TestProductionCallerCensus:
             "append_risk_baseline_at_next_seq": {"risk_off_worker.py"},
             "append_risk_trip_accepted_at_next_seq": {
                 "risk_trip_coordinator.py"},
+            "append_liquidation_prepared_at_next_seq": {
+                "liquidation_boundary.py"},
+            "append_liquidation_outcome_at_next_seq": {
+                "liquidation_boundary.py"},
         }
         for method in ("append_prepared_at_next_seq",
                        "append_transition_at_next_seq",
@@ -874,6 +884,7 @@ class TestProductionCallerCensus:
                     users.append(f.name)
         assert sorted(set(users)) == ["cancel_boundary.py",
                                       "cancel_reconciler.py",
+                                      "liquidation_boundary.py",
                                       "risk_off_worker.py",
                                       "risk_trip_coordinator.py",
                                       "submission_boundary.py"], users
@@ -892,6 +903,11 @@ class TestProductionCallerCensus:
         # accepted-trip record.
         assert users.count("risk_trip_coordinator.py") == 1, (
             "exactly one draft: the accepted risk trip")
+        # Circuit-breaker L2-D2B: exactly two drafts, the liquidation
+        # PREPARED and its outcome (the minimal-AMBIGUOUS fallback reuses
+        # the outcome draft's fields rather than naming the placeholder).
+        assert users.count("liquidation_boundary.py") == 2, (
+            "exactly two drafts: the liquidation PREPARED and its outcome")
 
     def test_the_defining_module_only_defines_it(self):
         tree = ast.parse(pathlib.Path(

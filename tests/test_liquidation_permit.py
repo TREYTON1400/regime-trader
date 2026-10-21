@@ -1352,9 +1352,13 @@ class TestStructure:
         assert lease_use == {"acquire"}, lease_use
 
     def test_95_only_the_composition_root_imports_or_builds_it(self):
+        # L2-D2B: the boundary names `LiquidationAuthorizer` for its exact-
+        # type check on the authoriser it reads from its owner, and builds
+        # none of the three (pinned just below).
         offenders = tw.offending_importers(
             "liquidation_permit",
-            {"liquidation_permit.py", tw.COMPOSITION_ROOT})
+            {"liquidation_permit.py", tw.COMPOSITION_ROOT,
+             "liquidation_boundary.py"})
         assert offenders == [], offenders
         for path in tw.production_paths():
             if path.name in (tw.COMPOSITION_ROOT, "liquidation_permit.py"):
@@ -1391,6 +1395,16 @@ class TestStructure:
                 continue
             sites = named_calls(path.read_text(), {
                 "issue_capability", "authorize", "consume"})
+            if path.name == "liquidation_boundary.py":
+                # L2-D2B: the protected boundary is the ONE sanctioned
+                # spender -- one `authorize` (which opens the lease) and one
+                # `consume`, on its own authoriser, and it never issues a
+                # capability (the caller presents one). Nothing in
+                # production calls the boundary itself.
+                assert sorted(f for _, f in sites) == [
+                    "self._authorizer.authorize",
+                    "self._authorizer.consume"], sites
+                continue
             assert sites == [], (path.name, sites)
             tree = tw.parse(path)
             refs = [n.lineno for n in ast.walk(tree)
@@ -1449,9 +1463,11 @@ class TestStructure:
                                                "close_all_positions"):
                     callers.append((path.name, node.func.attr))
         # The SDK method inside AlpacaClient.liquidate_all is passed, not
-        # called, so the only call site is the legacy executor wrapper's
-        # one `liquidate_all`. `close_all_positions` has no production call.
-        assert callers == [("order_executor.py", "liquidate_all")], callers
+        # called. L2-D2B: the only `liquidate_all` call is the protected
+        # boundary's bound adapter; the executor wrapper is retired and
+        # `close_all_positions` has no production call.
+        assert callers == [("liquidation_boundary.py", "liquidate_all")], \
+            callers
 
     def test_100_reset_is_still_unwired(self):
         for path in tw.production_paths():

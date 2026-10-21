@@ -697,16 +697,17 @@ class TestCancelClose:
         OrderRecord per close. It is now one `liquidate_all` attempt that
         returns the normalised per-position results: no poll, no sleep, no
         `_order_log` entries.
+
+        RETIRED BY CIRCUIT-BREAKER L2-D2B: the wrapper now refuses before
+        any client contact -- no poll, no sleep, no `_order_log` entry, and
+        no `liquidate_all`. Bulk liquidation goes only through the protected
+        `LiquidationBoundary`.
         """
-        from core.alpaca_client import ClosePositionResult, CloseOutcome
-        result = ClosePositionResult(
-            CloseOutcome.SUCCEEDED, "SPY", 200,
-            order_id="61e69015-8549-4bfd-b9c3-01e75843f47d")
-        mock_client.liquidate_all.return_value = (result,)
+        from core.order_executor import LegacyLiquidationRefused
         before = dict(executor._order_log)
-        results = executor.close_all_positions(reason="test")
-        mock_client.liquidate_all.assert_called_once_with()
-        assert results == (result,)
+        with pytest.raises(LegacyLiquidationRefused):
+            executor.close_all_positions(reason="test")
+        mock_client.liquidate_all.assert_not_called()
         assert executor._order_log == before
         mock_client.get_positions.assert_not_called()
 

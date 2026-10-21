@@ -958,6 +958,151 @@ class TestLiquidationPolicyDeclarationFailure:
         assert session.writer.state.value == "closed"
 
 
+class TestBusyLiquidationRelease:
+    """
+    CIRCUIT-BREAKER L2-D2B: a runtime whose protected liquidation is still
+    in flight is never closed or forgotten by the release path. Uses a REAL
+    composed runtime over a temporary journal and a strict fake adapter; no
+    broker is contacted and nothing in production calls `execute`.
+    """
+
+    @staticmethod
+    def _armed_runtime(tmp_path, on_call):
+        from core.alpaca_client import AlpacaClient
+        from core.liquidation_boundary import issue_paper_liquidation_adapter
+        from core.mutation_runtime import MutationRuntime
+        from tests.test_liquidation_permit import (
+            ACCOUNT,
+            accept_trip,
+            open_session,
+        )
+
+        class StrictClient:
+            def __init__(self):
+                self.calls = 0
+
+            def liquidate_all(self):
+                self.calls += 1
+                on_call()
+                return ()
+
+        session = open_session(tmp_path)
+        client = StrictClient()
+        # TEST-ONLY: a genuine AlpacaClient (no __init__, no network) whose
+        # instance-level `liquidate_all` is the strict fake.
+        genuine = AlpacaClient.__new__(AlpacaClient)
+        genuine._paper = True
+        genuine._account_id = ACCOUNT
+        genuine.liquidate_all = client.liquidate_all
+        rt = MutationRuntime(
+            session=session,
+            liquidation_adapter=issue_paper_liquidation_adapter(genuine))
+        rt.liquidation_authorizer.declare_execution_policy(dry_run=False)
+        accept_trip(rt, tmp_path)
+        return rt, client
+
+    @staticmethod
+    def _owner(runtime):
+        orc = object.__new__(Orchestrator)
+        orc._mutation_runtime = runtime
+        orc._risk_worker = None
+        return orc
+
+    def test_busy_release_refuses_keeps_the_runtime_then_closes_it(
+            self, tmp_path):
+        from core.liquidation_boundary import LiquidationRuntimeBusyError
+        entered, release = threading.Event(), threading.Event()
+
+        def on_call():
+            entered.set()
+            assert release.wait(10)
+
+        rt, client = self._armed_runtime(tmp_path, on_call)
+        cap = rt.liquidation_authorizer.issue_capability()
+        done, errors = [], []
+
+        def run():
+            try:
+                done.append(rt.liquidation_boundary.execute(capability=cap))
+            except BaseException as exc:            # pragma: no cover
+                errors.append(exc)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        assert entered.wait(10)
+        orc = self._owner(rt)
+        try:
+            with pytest.raises(LiquidationRuntimeBusyError):
+                orc._release_mutation_runtime()
+            assert orc._mutation_runtime is rt, "the runtime was forgotten"
+            assert rt.session.writer.state.value == "ready"
+            assert rt.liquidation_authorizer.closed is False
+            assert rt._liquidation_lifecycle.active == 1
+        finally:
+            release.set()
+            worker.join(10)
+        assert not worker.is_alive() and errors == [] and len(done) == 1
+        assert client.calls == 1
+        orc._release_mutation_runtime()             # now quiescent
+        assert orc._mutation_runtime is None
+        assert rt.session.writer.state.value == "closed"
+
+    def test_busy_refusal_during_startup_cleanup_keeps_the_original_cause(
+            self, orchestrator):
+        from core.liquidation_boundary import LiquidationRuntimeBusyError
+        events = []
+        runtime = _runtime_recording(events)
+        runtime.close.side_effect = LiquidationRuntimeBusyError("busy")
+        original = RuntimeError("component construction exploded")
+
+        def boom():
+            raise original
+
+        stack = TestStartup()._patch_startup(orchestrator)
+        with stack, patch("core.orchestrator.bootstrap_mutation_runtime",
+                          return_value=runtime), \
+                patch.object(orchestrator, "_startup_components", boom):
+            with pytest.raises(LiquidationRuntimeBusyError) as info:
+                orchestrator._startup()
+        assert info.value.__context__ is original
+        assert orchestrator._mutation_runtime is runtime
+        assert runtime.close.call_count == 1
+
+    def test_an_ordinary_close_failure_is_still_logged_and_forgotten(
+            self, orchestrator):
+        runtime = MagicMock()
+        runtime.close.side_effect = OSError("disk went away")
+        orchestrator._mutation_runtime = runtime
+        orchestrator._risk_worker = None
+        orchestrator._release_mutation_runtime()       # unchanged: no raise
+        assert orchestrator._mutation_runtime is None
+
+    def test_a_quiescent_release_is_unchanged(self, tmp_path):
+        rt, _ = self._armed_runtime(tmp_path, lambda: None)
+        orc = self._owner(rt)
+        orc._release_mutation_runtime()
+        assert orc._mutation_runtime is None
+        assert rt.session.writer.state.value == "closed"
+
+    def test_a_live_risk_worker_still_refuses_first(self, tmp_path):
+        from core.orchestrator import WorkerNotQuiescentError
+        from core.risk_off_worker import WorkerStopResult
+        rt, _ = self._armed_runtime(tmp_path, lambda: None)
+        orc = self._owner(rt)
+        events = []
+        orc._risk_worker = _ControlledWorker(
+            [WorkerStopResult.NOT_QUIESCENT], events)
+        try:
+            with pytest.raises(WorkerNotQuiescentError):
+                orc._release_mutation_runtime()
+            assert orc._mutation_runtime is rt
+            assert rt.session.writer.state.value == "ready"
+        finally:
+            orc._risk_worker = None
+            orc._release_mutation_runtime()
+        assert rt.session.writer.state.value == "closed"
+
+
 class TestRiskWorkerStartupCleanup:
     """Startup-failure paths run through the real `_startup`."""
 

@@ -54,6 +54,10 @@ from typing import Optional
 
 from core.cancel_boundary import CancelBoundary
 from core.cancel_permit import CancelPermitRegistry
+from core.liquidation_boundary import (
+    LiquidationBoundary,
+    LiquidationLifecycleGate,
+)
 from core.liquidation_permit import LiquidationAuthorizer
 from core.mutation_authority import MutationAuthority
 from core.mutation_journal_session import JournalSession
@@ -93,7 +97,8 @@ class MutationRuntime:
     semantics this container does not know and must not learn.
     """
 
-    def __init__(self, *, session: JournalSession) -> None:
+    def __init__(self, *, session: JournalSession,
+                 liquidation_adapter: Optional[object] = None) -> None:
         """
         Compose the safety stack around *session*, or refuse to.
 
@@ -195,6 +200,19 @@ class MutationRuntime:
         if lease_manager is not None:
             self._liquidation_authorizer = LiquidationAuthorizer(owner=self)
 
+        # CIRCUIT-BREAKER L2-D2B. ONE lifecycle gate, always: `close()`
+        # closes its admission before releasing anything, and refuses while
+        # a liquidation scope is active. The boundary exists iff authority
+        # does AND the bootstrap bound an adapter; it is composed from THIS
+        # runtime and that adapter only, and nothing calls it yet.
+        self._liquidation_lifecycle = LiquidationLifecycleGate()
+        self._liquidation_boundary: Optional[LiquidationBoundary] = None
+        if self._liquidation_authorizer is not None \
+                and liquidation_adapter is not None:
+            self._liquidation_boundary = LiquidationBoundary(
+                owner=self, lifecycle=self._liquidation_lifecycle,
+                adapter=liquidation_adapter)
+
     # -- composed objects, read-only -------------------------------------
 
     @property
@@ -285,6 +303,16 @@ class MutationRuntime:
         """
         return self._liquidation_authorizer
 
+    @property
+    def liquidation_boundary(self) -> Optional[LiquidationBoundary]:
+        """
+        This runtime's protected liquidation boundary, or None.
+
+        None without authority, and None when no adapter was bound. There
+        is deliberately no setter and no way to bind another adapter.
+        """
+        return self._liquidation_boundary
+
     # -- lifetime ---------------------------------------------------------
 
     def close(self) -> None:
@@ -309,6 +337,11 @@ class MutationRuntime:
         """
         if self._closed:
             return
+        # CLOSE ADMISSION FIRST, ATOMICALLY. If a liquidation scope is
+        # active this raises and NOTHING is closed -- the journal, the
+        # authoriser and the scope are left intact, and no new liquidation
+        # may begin. Otherwise no scope can start from here on.
+        self._liquidation_lifecycle.close_admission()
         self._closed = True
         # Invalidated BEFORE the journal is released, so no permit is ever
         # usable over a closed session. `close()` there cannot fail.

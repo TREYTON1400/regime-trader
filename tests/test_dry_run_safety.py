@@ -506,8 +506,13 @@ class TestMutationSurfaceHasNotDrifted:
         # `modify_stop` no longer names `replace_order_by_id` and left the
         # derived set. Pinned by name so a restored PATCH fails here rather
         # than being absorbed by the lower bound.
-        assert len(derived) >= 11, f"detector found only {len(derived)} boundaries"
+        # TEN SINCE CIRCUIT-BREAKER L2-D2B: `close_all_positions` stopped
+        # naming `liquidate_all` (it refuses unconditionally; bulk
+        # liquidation goes only through the protected boundary). Pinned by
+        # name so a restored raw call fails here.
+        assert len(derived) >= 10, f"detector found only {len(derived)} boundaries"
         assert "modify_stop" not in derived, sorted(derived)
+        assert "close_all_positions" not in derived, sorted(derived)
         # F17 Slice B: the protected cancellation is a broker mutator site
         # in its own right, and the detector must see it. Pinned by name so
         # the count above cannot be satisfied by some other method drifting

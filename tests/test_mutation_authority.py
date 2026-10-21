@@ -1566,9 +1566,15 @@ class TestCompositionRoot:
     #: same terms: the root owns one per runtime, built over its own session
     #: and lease manager iff authority exists. It reaches no venue and has
     #: no production caller; `tests/test_liquidation_permit.py` pins that.
+    #:
+    #: THE LIQUIDATION BOUNDARY AND ITS LIFECYCLE GATE JOINED IN L2-D2B: the
+    #: root owns one gate always and one boundary iff authority exists and
+    #: the bootstrap bound an adapter. No production module calls
+    #: `execute`; `tests/test_liquidation_boundary.py` pins that.
     ALLOWED_PROJECT_IMPORTS = frozenset({
         "core.cancel_boundary",
         "core.cancel_permit",
+        "core.liquidation_boundary",
         "core.liquidation_permit",
         "core.mutation_authority",
         "core.mutation_journal_session",
@@ -1940,6 +1946,9 @@ class TestCompositionRoot:
         # passes itself. Pinned in tests/test_liquidation_permit.py
         # (test_91, test_95), and `test_68` still forbids construction.
         allowed.add("liquidation_permit.py")
+        # CIRCUIT-BREAKER L2-D2B: the boundary's owner-type check, the same
+        # one lazy import and nothing more (test_liquidation_boundary.py).
+        allowed.add("liquidation_boundary.py")
         importers = tw.offending_importers("mutation_runtime", allowed)
         assert importers == [], importers
         namers = tw.offending_references(allowed, "MutationRuntime")
@@ -2106,6 +2115,7 @@ class TestCompositionRoot:
         assert self.ALLOWED_PROJECT_IMPORTS == frozenset({
             "core.cancel_boundary",
             "core.cancel_permit",
+            "core.liquidation_boundary",
             "core.liquidation_permit",
             "core.mutation_authority",
             "core.mutation_journal_session",

@@ -1364,6 +1364,13 @@ class TestApiAndWiring:
         # layer's other digests -- and nothing else from this module: not
         # the writer class, not `create`. Pinned by name just below.
         expected.add("risk_trip_coordinator")
+        # A SIXTH, CIRCUIT-BREAKER L2-D2B. The liquidation boundary imports
+        # the PURE `liquidation_attempt_id` digest, `frame_record` (to
+        # preflight an outcome against the line ceiling), and the writer's
+        # error and state vocabulary. It never calls `create`, never reads
+        # `next_seq`, and appends only through the two liquidation atomic
+        # APIs (pinned in tests/test_journal_sequence_concurrency.py).
+        expected.add("liquidation_boundary")
         assert importers == expected, sorted(importers)
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
@@ -1433,6 +1440,12 @@ class TestApiAndWiring:
         # or closes, pinned in tests/test_liquidation_permit.py. It imports
         # `core.mutation_journal` not at all. Unconditional: it exists.
         expected.add("liquidation_permit")
+        # CIRCUIT-BREAKER L2-D2B ADDS `liquidation_boundary`, on the same
+        # terms as `liquidation_permit`: an exact-type check on the session
+        # it reads FROM its owning runtime. Unlike the authoriser it DOES
+        # append -- through exactly the two liquidation atomic APIs, pinned
+        # in tests/test_journal_sequence_concurrency.py.
+        expected.add("liquidation_boundary")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

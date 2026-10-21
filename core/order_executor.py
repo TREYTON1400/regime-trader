@@ -122,6 +122,13 @@ class RetryPreflightRefusal(Exception):
         self.detail = detail
 
 
+class LegacyLiquidationRefused(RuntimeError):
+    """
+    The retired executor bulk-liquidation wrapper was called. Nothing was
+    sent: bulk liquidation goes only through the protected boundary.
+    """
+
+
 class ProtectedSubmissionError(RuntimeError):
     """
     The protected submission path refused, or could not be trusted (F17-6).
@@ -2358,75 +2365,23 @@ class OrderExecutor:
 
     def close_all_positions(self, reason: str = "circuit_breaker") -> tuple:
         """
-        LEGACY bulk liquidation: ONE `liquidate_all` attempt, results returned.
+        RETIRED (circuit-breaker L2-D2B): refuses unconditionally, at entry.
 
-        NO PRODUCTION CALLER. The circuit-breaker trip no longer calls this
-        (circuit-breaker L1); the protected liquidation path that will own
-        a trip is a later slice. This method is kept as a thin, gated
-        wrapper so that path has a correct primitive to build on.
-
-        ORDER OF REFUSALS, all before any broker contact:
-          1. dry-run -- the existing executor backstop, first as always;
-          2. PAPER provenance -- a temporary defence-in-depth gate, because
-             fixing the 207 parser made this method work, and a directly
-             constructed executor over a live client must not gain a
-             functioning bulk liquidation before the protected path exists.
-
-        WHAT IT NO LONGER DOES:
-          * build `OrderRecord`s -- liquidation orders are not strategy
-            entries, their fabricated side/stop values polluted
-            `_find_active_record`, and `_order_log` is not durable evidence;
-          * sleep-poll positions for 60 s on the calling thread --
-            verification belongs to read-only reconciliation, outside any
-            mutation critical section.
-
-        Returns:
-            The normalised per-position results from `liquidate_all`. Only
-            `CloseOutcome.SUCCEEDED` entries are accepted closes; an empty
-            tuple says nothing about whether the account is flat.
-        """
-        self._refuse_if_dry_run("close_all_positions", f"(reason={reason})")
-        self._require_paper_for_liquidation()
-
-        log = logging.getLogger(__name__)
-        log.warning("close_all_positions triggered: reason=%s", reason)
-
-        if self._logger:
-            self._logger.log_trade(
-                f"close_all_positions: reason={reason}"
-            )
-
-        results = self._client.liquidate_all()
-        for result in results:
-            log.warning(
-                "close_all_positions (%s): %s %s status=%s",
-                reason, result.symbol, result.outcome.value,
-                result.http_status)
-        return results
-
-    def _require_paper_for_liquidation(self) -> None:
-        """
-        Refuse the legacy bulk liquidation unless the client is PAPER.
-
-        TEMPORARY DEFENCE IN DEPTH, and not a substitute for the protected
-        liquidation boundary's own provenance gate. `is not True` rather
-        than a truthiness test, for the reason
-        `_require_paper_for_protected_mutation` gives.
+        Bulk liquidation now has exactly one route: the runtime's protected
+        `LiquidationBoundary`, which records durable intent before the one
+        broker call, records the outcome after it, and revokes mutation
+        authority. A second, unjournalled route here would bypass all of
+        that, so this method no longer reaches the broker under ANY mode --
+        not in dry-run (no apparent success), not in PAPER, not in LIVE --
+        and it has no fallback.
 
         Raises:
-            ProtectedSubmissionError: the client did not resolve to PAPER.
-                Nothing was sent.
+            LegacyLiquidationRefused: always. Nothing was sent.
         """
-        if self._client.is_paper is not True:
-            raise ProtectedSubmissionError(
-                "refusing the bulk liquidation: this executor's client did "
-                "not resolve to PAPER. Live trading is not authorised in "
-                "this phase. Nothing was sent."
-            )
-
-    # ------------------------------------------------------------------
-    # Polling
-    # ------------------------------------------------------------------
+        raise LegacyLiquidationRefused(
+            f"OrderExecutor.close_all_positions is retired "
+            f"(reason={reason!r}); bulk liquidation goes only through the "
+            f"protected LiquidationBoundary. Nothing was sent.")
 
     def _poll_for_fill(self, alpaca_order_id: str, timeout_seconds: int) -> OrderStatus:
         """

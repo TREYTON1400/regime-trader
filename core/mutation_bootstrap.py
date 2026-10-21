@@ -55,6 +55,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.liquidation_boundary import issue_paper_liquidation_adapter
 from core.mutation_journal import JournalMode, default_journal_path
 from core.mutation_journal_session import (
     JournalOrigin,
@@ -213,7 +214,16 @@ def bootstrap_mutation_runtime(*, client: Any) -> MutationRuntime:
     #    process, and the next start would refuse with a lock conflict that
     #    describes nothing about what went wrong.
     try:
-        runtime = MutationRuntime(session=session)
+        # CIRCUIT-BREAKER L2-D2B. The ONE adapter, ISSUED -- not built --
+        # from this exact client: only a genuine PAPER `AlpacaClient` earns
+        # one, with its fingerprint derived from the client's own account
+        # identity. Anything else (a test double included) gets None, and
+        # the runtime then composes no liquidation boundary at all. The
+        # runtime adopts it once, with no way to replace it. Nothing calls
+        # the boundary.
+        adapter = issue_paper_liquidation_adapter(client)
+        runtime = MutationRuntime(session=session,
+                                  liquidation_adapter=adapter)
     except BaseException:
         session.close()
         raise

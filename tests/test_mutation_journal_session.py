@@ -1060,7 +1060,11 @@ class TestNoWiring:
     #: appends or closes through the writer, which
     #: `tests/test_liquidation_permit.py` pins structurally, and it is
     #: constructed only by the composition root with no production caller.
+    #: `liquidation_boundary` is the sixth (circuit-breaker L2-D2B): it
+    #: exact-type-checks the session it reads from its owning runtime and
+    #: appends ONLY the two liquidation records, through their atomic APIs.
     SESSION_IMPORTERS = ("cancel_boundary.py",
+                         "liquidation_boundary.py",
                          "liquidation_permit.py",
                          "mutation_replay_gate.py",
                          "order_executor.py",
@@ -1120,6 +1124,7 @@ class TestNoWiring:
         what makes `test_55` a statement about a reviewed set.
         """
         assert self.SESSION_IMPORTERS == ("cancel_boundary.py",
+                                          "liquidation_boundary.py",
                                           "liquidation_permit.py",
                                           "mutation_replay_gate.py",
                                           "order_executor.py",
