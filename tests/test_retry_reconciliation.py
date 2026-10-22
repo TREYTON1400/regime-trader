@@ -1001,8 +1001,13 @@ class TestPreservation:
         assert "_reconcile_for_retry" not in ms
 
     def test_30b_execute_rebalance_sell_leg_preservation_intact(self):
+        """
+        INVERTED (F17 legacy-submission containment): the rebalance route is
+        retired and refuses unconditionally; it keeps no leg at all.
+        """
         code = _code_only(inspect.getsource(OrderExecutor.execute_rebalance))
-        assert "buys_allowed" in code and "buys = []" in code
+        assert "raise LegacySubmissionRefused(" in code
+        assert "buys_allowed" not in code and "buys = []" not in code
 
 
 # ===========================================================================

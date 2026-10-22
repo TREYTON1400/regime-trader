@@ -1413,7 +1413,9 @@ class TestExistingBehaviourFrozen:
         # the two ZEROES are the invariants and must never move.
         # 21 since the exact order-read primitive: one new bounded READ
         # site (`lookup_order_by_broker_order_id`). No mutation site moved.
-        assert _topology() == (21, 0, 9, 0)
+        # FIVE mutate_once sites since F17 legacy-submission containment
+        # retired four routes' own sends; both zeroes are unchanged.
+        assert _topology() == (21, 0, 5, 0)
 
     def test_69_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES
@@ -1438,11 +1440,10 @@ class TestExistingBehaviourFrozen:
                          and isinstance(n.func, ast.Name)
                          and n.func.id in ("LimitOrderRequest",
                                            "MarketOrderRequest")})
+        # F17 legacy-submission containment retired the bracket and notional
+        # rebalance shapes with their routes.
         assert shapes == [
-            ("limit_price", "order_class", "qty", "side", "stop_loss",
-             "symbol", "take_profit", "time_in_force"),
             ("limit_price", "qty", "side", "symbol", "time_in_force"),
-            ("notional", "side", "symbol", "time_in_force"),
             ("qty", "side", "symbol", "time_in_force"),
         ], shapes
 

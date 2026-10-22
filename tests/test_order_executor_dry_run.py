@@ -69,9 +69,10 @@ MUTATION_BOUNDARIES = (
     # here: each still CAUSES a broker mutation, and a reader looking for the
     # retry surface must find it on this list.
     "_protected_submit",
-    "submit_bracket_order",
-    "submit_market_order",
-    "submit_limit_order",
+    # `submit_bracket_order`, `submit_market_order` and `submit_limit_order`
+    # LEFT THIS INVENTORY IN F17 LEGACY-SUBMISSION CONTAINMENT: each refuses
+    # with `LegacySubmissionRefused` in every mode before any contact, so
+    # they are retired routes, not dry-run-gated ones. Pinned separately.
     "_submit_market_retry",
     # R2-B3b: the bounded BUY retry submits a limit order.
     "_submit_bounded_retry",
@@ -94,7 +95,8 @@ MUTATION_BOUNDARIES = (
     # no longer causes a broker mutation in ANY mode -- it refuses with
     # `LegacyLiquidationRefused` before touching the client, so it is not a
     # dry-run-gated boundary but a retired one. Pinned separately below.
-    "execute_rebalance",
+    # `execute_rebalance` LEFT THIS INVENTORY IN F17 LEGACY-SUBMISSION
+    # CONTAINMENT for the same reason: it refuses unconditionally.
     # `cancel_all_orders` LEFT THIS INVENTORY IN D8-A: it refuses with
     # `LegacyBulkCancellationRefused` in every mode before touching the
     # client, so it is a retired route rather than a dry-run-gated one.
@@ -449,14 +451,38 @@ class TestRefusalPrecedesPreparatoryReads:
             assert not client.liquidate_all.called
 
     def test_execute_rebalance_refuses_before_its_order_loop(self):
-        client = _broker_client()
-        ex = _executor(dry_run=True, client=client)
-        with pytest.raises(DryRunMutationError):
-            ex.execute_rebalance({"SPY": 0.0, "QQQ": 0.0},
-                                 {"SPY": 0.4, "QQQ": 0.4}, 100_000.0)
-        assert client._trading.submit_order.call_count == 0, (
-            "the rebalance loop submitted orders under dry-run"
-        )
+        """
+        RETIRED (F17 legacy-submission containment): refused in both modes
+        by the unconditional refusal, before the order loop, any position
+        read or any submit.
+        """
+        from core.order_executor import LegacySubmissionRefused
+        for dry_run in (True, False):
+            client = _broker_client()
+            ex = _executor(dry_run=dry_run, client=client)
+            with pytest.raises(LegacySubmissionRefused):
+                ex.execute_rebalance({"SPY": 0.0, "QQQ": 0.0},
+                                     {"SPY": 0.4, "QQQ": 0.4}, 100_000.0)
+            assert client._trading.submit_order.call_count == 0
+            assert not client.get_positions.called
+            assert _mutation_calls(client) == []
+
+    @pytest.mark.parametrize("method", ["submit_bracket_order",
+                                        "submit_market_order",
+                                        "submit_limit_order"])
+    def test_retired_submission_routes_refuse_before_any_read(self, method):
+        """RETIRED (F17 legacy-submission containment), in both modes."""
+        from core.order_executor import LegacySubmissionRefused
+        for dry_run in (True, False):
+            client = _broker_client()
+            ex = _executor(dry_run=dry_run, client=client)
+            log_before = dict(ex._order_log)
+            with pytest.raises(LegacySubmissionRefused):
+                _invoke(ex, method)
+            assert _mutation_calls(client) == []
+            assert not client._trading.get_order_by_id.called
+            assert not client.get_position.called
+            assert ex._order_log == log_before
 
     def test_cancel_order_refuses_before_touching_the_order_log(self):
         """
@@ -852,12 +878,19 @@ class TestLiveModeUnaffected:
         assert client._trading.submit_order.called
 
     def test_live_execute_rebalance_reaches_broker(self):
+        """
+        INVERTED, NOT DELETED (F17 legacy-submission containment). The live
+        positive control for an unjournalled rebalance batch: fresh
+        provenance and an armed executor no longer reach the broker.
+        """
+        from core.order_executor import LegacySubmissionRefused
         client = _broker_client()
         ex = _executor(dry_run=False, client=client)
         _asof = _fresh_provenance()
-        ex.execute_rebalance({"SPY": 0.0}, {"SPY": 0.5}, 100_000.0,
-                             market_data_asof=_asof, regime_asof=_asof)
-        assert client._trading.submit_order.called
+        with pytest.raises(LegacySubmissionRefused):
+            ex.execute_rebalance({"SPY": 0.0}, {"SPY": 0.5}, 100_000.0,
+                                 market_data_asof=_asof, regime_asof=_asof)
+        assert not client._trading.submit_order.called
 
 
 # ---------------------------------------------------------------------------
@@ -1182,7 +1215,19 @@ class TestSurfaceIsComplete:
         # SEVEN SINCE D8-A. `cancel_all_orders` stopped naming the client's
         # bulk DELETE: it refuses unconditionally, and shutdown no longer
         # calls it. Pinned below so a restored raw bulk cancel fails here.
-        assert len(derived) == 7, f"detector found {len(derived)} boundaries"
+        # THREE SINCE F17 LEGACY-SUBMISSION CONTAINMENT. `submit_bracket_order`,
+        # `submit_market_order`, `submit_limit_order` and `execute_rebalance`
+        # stopped naming a broker mutator: each refuses unconditionally. What
+        # remains is exactly the protected send, the protected cancel and the
+        # per-position close. Pinned below so a restored raw route fails here.
+        assert len(derived) == 3, f"detector found {len(derived)} boundaries"
+        assert set(derived) == {"_protected_submit", "_protected_cancel",
+                                "close_position"}, sorted(derived)
+        for retired in ("submit_bracket_order", "submit_market_order",
+                        "submit_limit_order", "execute_rebalance"):
+            assert retired not in derived, (
+                f"{retired} names a broker mutator again -- a retired "
+                f"unprotected submission route has come back")
         assert "cancel_all_orders" not in derived, (
             "cancel_all_orders names a broker mutator again -- the retired "
             "unjournalled bulk cancellation has come back")
@@ -1215,7 +1260,9 @@ class TestSurfaceIsComplete:
             "reconciliation must delegate its cancellation, not name a "
             "broker mutator itself"
         )
-        assert "execute_rebalance" in derived
+        # F17 LEGACY-SUBMISSION CONTAINMENT: INVERTED, not deleted -- the
+        # rebalance route refuses unconditionally and names no mutator.
+        assert "execute_rebalance" not in derived
 
     def test_detector_excludes_read_only_helpers(self):
         derived = set(self._boundaries_from_source())

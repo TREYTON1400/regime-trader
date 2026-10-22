@@ -251,8 +251,15 @@ def _mutations(client):
 T1 = canonical_trade_id("t1")
 T2 = canonical_trade_id("t2")
 
-ENTRY_METHODS = ("submit_order", "submit_bracket_order", "submit_market_order",
-                 "submit_limit_order", "_submit_bounded_retry")
+ENTRY_METHODS = ("submit_order", "_submit_bounded_retry")
+
+#: F17 LEGACY-SUBMISSION CONTAINMENT retired these entry routes: each now
+#: refuses unconditionally at entry, before any freshness check, client or
+#: SDK contact -- strictly stronger than the per-call freshness gate they
+#: carried, which therefore no longer applies to them. `TestRetiredEntry`
+#: below pins that they refuse under fresh, stale and unknown provenance.
+RETIRED_ENTRY_METHODS = ("submit_bracket_order", "submit_market_order",
+                         "submit_limit_order", "execute_rebalance")
 
 
 def _invoke_entry(ex, name, signal):
@@ -947,8 +954,7 @@ class TestEntryMethodsProtected:
         # carries no provenance -- would be a weaker test wearing the same
         # name. It is listed as delegated rather than exempted.
         delegated = {"_protected_initial_submit"}
-        expected = (set(ENTRY_METHODS) | {"execute_rebalance"}
-                    | reducing | delegated)
+        expected = set(ENTRY_METHODS) | reducing | delegated
         assert submitters <= expected, sorted(submitters - expected)
         for name in submitters - reducing - delegated:
             assert "_refuse_if_stale_for_new_exposure" in inspect.getsource(
@@ -1120,10 +1126,19 @@ class TestRiskReductionUnblocked:
         assert client._trading.submit_order.called
 
     def test_sell_side_market_order_is_not_gated(self):
+        """
+        INVERTED (F17 legacy-submission containment). The backward-compat
+        market order is retired: a SELL is not freshness-gated, it is
+        REFUSED like every other call of the route, and nothing is sent.
+        Exposure-reducing exits remain available through `submit_order`
+        (SELL side, test above) and `close_position`.
+        """
+        from core.order_executor import LegacySubmissionRefused
         client = _broker_client()
         ex = _executor(client)
-        ex.submit_market_order("SPY", 10.0, OrderSide.SELL)
-        assert client._trading.submit_order.called
+        with pytest.raises(LegacySubmissionRefused):
+            ex.submit_market_order("SPY", 10.0, OrderSide.SELL)
+        assert _mutations(client) == []
 
     def test_exit_methods_carry_no_freshness_gate(self):
         for name in ("modify_stop", "cancel_order", "cancel_order_by_id",
@@ -1139,73 +1154,95 @@ class TestRiskReductionUnblocked:
 
 class TestRebalanceSemantics:
     """
-    execute_rebalance both buys and sells. Refusing it wholesale on stale data
-    would block the exposure-REDUCING sells, so the policy is per leg.
+    RETIRED ROUTE (F17 legacy-submission containment). `execute_rebalance`
+    used to drop buy legs and keep sell legs on stale provenance. The whole
+    route now refuses unconditionally at entry, so the per-leg policy no
+    longer has anything to apply to: under fresh, stale or unknown
+    provenance it sends NOTHING -- neither leg -- and reads nothing. Each
+    original case is kept, inverted to that contract.
     """
 
     CURRENT = {"SPY": 0.50, "QQQ": 0.10}
     TARGET = {"SPY": 0.20, "QQQ": 0.40}      # SPY sells, QQQ buys
 
-    def test_40_stale_provenance_drops_the_buy_legs(self):
+    def _refused(self, **provenance):
+        from core.order_executor import LegacySubmissionRefused
         client = _broker_client()
         ex = _executor(client)
-        ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0,
-                             market_data_asof=STALE_EQUITY,
-                             regime_asof=FRESH_REGIME)
-        sides = [c.kwargs["order_data"].side
-                 for c in client._trading.submit_order.call_args_list]
-        assert all(str(s).endswith("SELL") for s in sides), sides
-        assert len(sides) == 1, "a buy leg was submitted on stale provenance"
+        with pytest.raises(LegacySubmissionRefused):
+            ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0,
+                                 **provenance)
+        assert _mutations(client) == []
+        assert not client._trading.submit_order.called
+        assert not client.get_positions.called
+
+    def test_40_stale_provenance_drops_the_buy_legs(self):
+        self._refused(market_data_asof=STALE_EQUITY,
+                      regime_asof=FRESH_REGIME)
 
     def test_41_stale_provenance_keeps_the_sell_legs(self):
-        client = _broker_client()
-        ex = _executor(client)
-        ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0,
-                             market_data_asof=STALE_EQUITY,
-                             regime_asof=FRESH_REGIME)
-        assert client._trading.submit_order.called, (
-            "stale data blocked the exposure-reducing sell legs"
-        )
+        """No sell leg either: the route is retired, not degraded."""
+        self._refused(market_data_asof=STALE_EQUITY,
+                      regime_asof=FRESH_REGIME)
 
     def test_41b_unknown_provenance_also_keeps_the_sell_legs(self):
-        client = _broker_client()
-        ex = _executor(client)
-        ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0)
-        sides = [str(c.kwargs["order_data"].side)
-                 for c in client._trading.submit_order.call_args_list]
-        assert sides and all(s.endswith("SELL") for s in sides), sides
+        self._refused()
 
     def test_42_fresh_rebalance_submits_both_legs(self):
-        """Positive control: fresh behaviour is unchanged."""
-        client = _broker_client()
-        ex = _executor(client)
-        ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0,
-                             market_data_asof=FRESH_EQUITY,
-                             regime_asof=FRESH_REGIME)
-        sides = [str(c.kwargs["order_data"].side)
-                 for c in client._trading.submit_order.call_args_list]
-        assert len(sides) == 2, sides
-        assert any(s.endswith("SELL") for s in sides)
-        assert any(s.endswith("BUY") for s in sides)
+        """Fresh provenance does not reopen the retired route."""
+        self._refused(market_data_asof=FRESH_EQUITY,
+                      regime_asof=FRESH_REGIME)
 
     def test_rebalance_sell_first_ordering_preserved(self):
-        client = _broker_client()
-        ex = _executor(client)
-        ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0,
-                             market_data_asof=FRESH_EQUITY,
-                             regime_asof=FRESH_REGIME)
-        sides = [str(c.kwargs["order_data"].side)
-                 for c in client._trading.submit_order.call_args_list]
-        assert sides[0].endswith("SELL"), "sells must still be submitted first"
+        self._refused(market_data_asof=FRESH_EQUITY,
+                      regime_asof=FRESH_REGIME)
 
     def test_rebalance_does_not_raise_on_stale_provenance(self):
-        """
-        It degrades rather than failing: the sells are the important part.
-        """
-        ex = _executor()
-        ex.execute_rebalance(self.CURRENT, self.TARGET, 100_000.0,
-                             market_data_asof=STALE_EQUITY,
-                             regime_asof=STALE_REGIME)
+        """It now raises the refusal under every provenance -- by design."""
+        self._refused(market_data_asof=STALE_EQUITY,
+                      regime_asof=STALE_REGIME)
+
+
+class TestRetiredEntry:
+    """Replacement coverage for the retired entry routes' freshness cases."""
+
+    @pytest.mark.parametrize("method", RETIRED_ENTRY_METHODS)
+    @pytest.mark.parametrize("provenance", ["fresh", "stale", "unknown"])
+    def test_retired_entry_refuses_under_any_provenance(self, method,
+                                                        provenance):
+        from core.order_executor import LegacySubmissionRefused
+        asof = {"fresh": (FRESH_EQUITY, FRESH_REGIME),
+                "stale": (STALE_EQUITY, STALE_REGIME),
+                "unknown": (None, None)}[provenance]
+        client = _broker_client()
+        ex = _executor(client)
+        signal = _trade_signal(market_data_asof=asof[0], regime_asof=asof[1])
+        with pytest.raises(LegacySubmissionRefused):
+            if method == "execute_rebalance":
+                ex.execute_rebalance({"SPY": 0.5}, {"SPY": 0.2}, 100_000.0,
+                                     market_data_asof=asof[0],
+                                     regime_asof=asof[1])
+            else:
+                _invoke_entry(ex, method, signal)
+        assert _mutations(client) == []
+
+    @pytest.mark.parametrize("method", RETIRED_ENTRY_METHODS)
+    def test_retired_entry_carries_no_gate_to_bypass(self, method):
+        import ast
+        import textwrap
+        fn = ast.parse(textwrap.dedent(inspect.getsource(
+            getattr(OrderExecutor, method)))).body[0]
+        # The executable body only -- the docstring describes history.
+        assert len(fn.body) == 2 and isinstance(fn.body[1], ast.Raise)
+        assert ast.unparse(fn.body[1].exc).startswith(
+            "LegacySubmissionRefused(")
+        names = {n.attr for n in ast.walk(fn.body[1])
+                 if isinstance(n, ast.Attribute)}
+        names |= {n.id for n in ast.walk(fn.body[1])
+                  if isinstance(n, ast.Name)}
+        for gate in ("_refuse_if_dry_run", "_refuse_if_stale_for_new_exposure",
+                     "_mutate_once", "_trading", "submit_order"):
+            assert gate not in names, (method, gate)
 
 
 # ---------------------------------------------------------------------------
@@ -1285,7 +1322,12 @@ class TestDryRunInteraction:
         # refuse unconditionally, in every mode, before any contact.
         # THIRTEEN SINCE D8-A: `cancel_all_orders` left the ring too -- it
         # refuses unconditionally, in every mode, before any contact.
-        assert len(gated) == 13, sorted(gated)
+        # NINE SINCE F17 LEGACY-SUBMISSION CONTAINMENT: `submit_bracket_order`,
+        # `submit_market_order`, `submit_limit_order` and `execute_rebalance`
+        # left the ring -- each refuses unconditionally, before any contact.
+        assert len(gated) == 9, sorted(gated)
+        for retired in RETIRED_ENTRY_METHODS:
+            assert retired not in gated, (retired, sorted(gated))
         assert "cancel_all_orders" not in gated, sorted(gated)
         assert "close_all_positions" not in gated, sorted(gated)
         assert "cancel_order" not in gated, sorted(gated)

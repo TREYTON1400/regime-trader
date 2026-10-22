@@ -129,6 +129,14 @@ class LegacyLiquidationRefused(RuntimeError):
     """
 
 
+class LegacySubmissionRefused(RuntimeError):
+    """
+    A retired legacy submission route was called (bracket, backward-compat
+    market or limit order, or rebalance). Nothing was sent: new orders go
+    only through the protected `submit_order` path.
+    """
+
+
 class LegacyBulkCancellationRefused(RuntimeError):
     """
     A retired unjournalled bulk-cancellation route was called (D8-A).
@@ -1970,141 +1978,26 @@ class OrderExecutor:
 
     def submit_bracket_order(self, signal, risk_decision) -> FillResult:
         """
-        Submit a bracket (limit entry + take-profit + stop-loss) order.
+        RETIRED (F17 legacy-submission containment): refuses unconditionally.
 
-        Take-profit is computed from the configured R:R ratio:
-          BUY:  tp = entry + rr_ratio * |entry - stop_loss|
-          SELL: tp = entry - rr_ratio * |entry - stop_loss|
+        This route submitted a bracket order (limit entry + venue-created take-profit and stop-loss children) outside the reviewed boundaries.
+        It generated its own trade id, read a quote, sent the parent through `_mutate_once`, polled for a
+        fill and, on timeout, sent a RAW `_trading.cancel_order_by_id` -- with no durable intent, no
+        exact-target lookup, no lease and no permit for either mutation.
 
-        Args:
-            signal:        TradeSignal instance.
-            risk_decision: RiskDecision that must be approved.
+        It has no production caller. It refuses at entry in EVERY mode --
+        dry-run, PAPER, LIVE, allowed or revoked authority -- before any
+        client or SDK access, quote or position read, order-log change,
+        identity generation, lease or journal access, fill wait or
+        cancellation. It is NOT rerouted to `submit_order`: a caller of the
+        protected path must supply that path's own intent and provenance.
 
-        Returns:
-            FillResult with success flag and the updated OrderRecord.
+        Raises:
+            LegacySubmissionRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("submit_bracket_order", signal.symbol)
-
-        # Freshness backstop (R2-A3), BUY side only — see submit_order.
-        if str(getattr(signal, "side", "")).lower() == "buy":
-            self._refuse_if_stale_for_new_exposure(
-                "submit_bracket_order", signal.symbol,
-                getattr(signal, "market_data_asof", None),
-                getattr(signal, "regime_asof", None),
-            )
-
-        if not risk_decision.approved:
-            raise ValueError(
-                f"Cannot submit bracket order for {signal.symbol}: "
-                f"risk_decision not approved ({risk_decision.reason.value})"
-            )
-
-        trade_id = self._generate_trade_id()
-        limit_price = self._compute_limit_price(signal.entry_price, signal.side)
-        shares = self._resolve_shares(signal, risk_decision)
-        stop_dist = abs(signal.entry_price - signal.stop_loss)
-
-        if signal.side.lower() == "buy":
-            take_profit = signal.entry_price + self._rr_ratio * stop_dist
-            alpaca_side = alpaca_OrderSide.BUY
-        else:
-            take_profit = signal.entry_price - self._rr_ratio * stop_dist
-            alpaca_side = alpaca_OrderSide.SELL
-
-        take_profit = round(take_profit, 2)
-        stop_loss = round(signal.stop_loss, 2)
-
-        order_req = LimitOrderRequest(
-            symbol=signal.symbol,
-            qty=shares,
-            side=alpaca_side,
-            time_in_force=self._time_in_force_for(signal.symbol),
-            limit_price=limit_price,
-            order_class=OrderClass.BRACKET,
-            take_profit=TakeProfitRequest(limit_price=take_profit),
-            stop_loss=StopLossRequest(stop_price=stop_loss),
-        )
-
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
-            )
-        except Exception as exc:
-            record = OrderRecord(
-                trade_id=trade_id,
-                symbol=signal.symbol,
-                side=signal.side,
-                order_type="bracket",
-                qty=shares,
-                limit_price=limit_price,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                submitted_at=datetime.utcnow(),
-                filled_at=None,
-                filled_qty=0.0,
-                filled_avg_price=0.0,
-                status=OrderStatus.FAILED,
-                alpaca_order_id=None,
-                regime_at_entry=signal.regime_name,
-                confidence_at_entry=signal.confidence,
-                risk_decision_id=str(id(risk_decision)),
-                error=str(exc),
-            )
-            self._order_log[trade_id] = record
-            if self._logger:
-                self._logger.log_error(
-                    f"submit_bracket_order failed for {signal.symbol}: {exc}"
-                )
-            return FillResult(
-                trade_id=trade_id,
-                order_record=record,
-                success=False,
-                message=str(exc),
-            )
-
-        alpaca_id = str(order.id)
-        record = OrderRecord(
-            trade_id=trade_id,
-            symbol=signal.symbol,
-            side=signal.side,
-            order_type="bracket",
-            qty=shares,
-            limit_price=limit_price,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
-            submitted_at=datetime.utcnow(),
-            filled_at=None,
-            filled_qty=0.0,
-            filled_avg_price=0.0,
-            status=OrderStatus.SUBMITTED,
-            alpaca_order_id=alpaca_id,
-            regime_at_entry=signal.regime_name,
-            confidence_at_entry=signal.confidence,
-            risk_decision_id=str(id(risk_decision)),
-        )
-        self._order_log[trade_id] = record
-
-        final_status = self._poll_for_fill(alpaca_id, self._timeout)
-
-        if final_status == OrderStatus.FILLED:
-            return self._finalize_fill(record, alpaca_id, success=True,
-                                       message="bracket order filled")
-
-        # Not filled within timeout — cancel
-        try:
-            self._client._trading.cancel_order_by_id(alpaca_id)
-        except Exception:
-            pass
-        record.status = OrderStatus.CANCELLED
-        self._order_log[trade_id] = record
-
-        return FillResult(
-            trade_id=trade_id,
-            order_record=record,
-            success=False,
-            message="bracket order not filled within timeout",
-        )
+        raise LegacySubmissionRefused(
+            "OrderExecutor.submit_bracket_order is retired; new orders go only through "
+            "the protected submit_order path. Nothing was sent.")
 
     # ------------------------------------------------------------------
     # Stop modification
@@ -3998,60 +3891,25 @@ class OrderExecutor:
         regime_asof=None,
     ) -> OrderResult:
         """
-        Submit a market order (backward-compat interface).
+        RETIRED (F17 legacy-submission containment): refuses unconditionally.
 
-        Args:
-            symbol:    Ticker to trade.
-            qty:       Number of shares (fractional allowed).
-            side:      OrderSide.BUY or OrderSide.SELL.
-            stop_loss: Stop-loss price (informational; not sent as bracket).
+        This route submitted a backward-compat market order outside the reviewed boundaries.
+        It built a `MarketOrderRequest` and sent it through `_mutate_once` with no durable intent,
+        no client-order identity of its own and no lease.
 
-        Returns:
-            OrderResult with fill details or error.
+        It has no production caller. It refuses at entry in EVERY mode --
+        dry-run, PAPER, LIVE, allowed or revoked authority -- before any
+        client or SDK access, quote or position read, order-log change,
+        identity generation, lease or journal access, fill wait or
+        cancellation. It is NOT rerouted to `submit_order`: a caller of the
+        protected path must supply that path's own intent and provenance.
+
+        Raises:
+            LegacySubmissionRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("submit_market_order", f"{symbol} qty={qty}")
-
-        # Freshness backstop (R2-A3). `side` is explicit here, so gate BUY
-        # only: a SELL market order is exposure-reducing.
-        if side == OrderSide.BUY:
-            self._refuse_if_stale_for_new_exposure(
-                "submit_market_order", symbol, market_data_asof, regime_asof,
-            )
-
-        alpaca_side = (
-            alpaca_OrderSide.BUY if side == OrderSide.BUY else alpaca_OrderSide.SELL
-        )
-        order_req = MarketOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=alpaca_side,
-            time_in_force=self._time_in_force_for(symbol),
-        )
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
-            )
-            return OrderResult(
-                order_id=str(order.id),
-                symbol=symbol,
-                side=side,
-                qty=float(order.qty or qty),
-                filled_qty=float(order.filled_qty or 0),
-                filled_avg_price=float(order.filled_avg_price or 0),
-                status=str(order.status),
-            )
-        except Exception as exc:
-            return OrderResult(
-                order_id="",
-                symbol=symbol,
-                side=side,
-                qty=qty,
-                filled_qty=0,
-                filled_avg_price=0,
-                status="failed",
-                error=str(exc),
-            )
+        raise LegacySubmissionRefused(
+            "OrderExecutor.submit_market_order is retired; new orders go only through "
+            "the protected submit_order path. Nothing was sent.")
 
     def submit_limit_order(
         self,
@@ -4064,60 +3922,25 @@ class OrderExecutor:
         regime_asof=None,
     ) -> OrderResult:
         """
-        Submit a limit order (backward-compat interface).
+        RETIRED (F17 legacy-submission containment): refuses unconditionally.
 
-        Args:
-            symbol:      Ticker to trade.
-            qty:         Number of shares.
-            side:        OrderSide.BUY or OrderSide.SELL.
-            limit_price: Limit price in USD.
+        This route submitted a backward-compat limit order outside the reviewed boundaries.
+        It built a `LimitOrderRequest` and sent it through `_mutate_once` with no durable intent,
+        no client-order identity of its own and no lease.
 
-        Returns:
-            OrderResult with submission status.
+        It has no production caller. It refuses at entry in EVERY mode --
+        dry-run, PAPER, LIVE, allowed or revoked authority -- before any
+        client or SDK access, quote or position read, order-log change,
+        identity generation, lease or journal access, fill wait or
+        cancellation. It is NOT rerouted to `submit_order`: a caller of the
+        protected path must supply that path's own intent and provenance.
+
+        Raises:
+            LegacySubmissionRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("submit_limit_order", f"{symbol} qty={qty}")
-
-        # Freshness backstop (R2-A3), BUY side only.
-        if side == OrderSide.BUY:
-            self._refuse_if_stale_for_new_exposure(
-                "submit_limit_order", symbol, market_data_asof, regime_asof,
-            )
-
-        alpaca_side = (
-            alpaca_OrderSide.BUY if side == OrderSide.BUY else alpaca_OrderSide.SELL
-        )
-        order_req = LimitOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=alpaca_side,
-            time_in_force=self._time_in_force_for(symbol),
-            limit_price=limit_price,
-        )
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
-            )
-            return OrderResult(
-                order_id=str(order.id),
-                symbol=symbol,
-                side=side,
-                qty=float(order.qty or qty),
-                filled_qty=float(order.filled_qty or 0),
-                filled_avg_price=float(order.filled_avg_price or 0),
-                status=str(order.status),
-            )
-        except Exception as exc:
-            return OrderResult(
-                order_id="",
-                symbol=symbol,
-                side=side,
-                qty=qty,
-                filled_qty=0,
-                filled_avg_price=0,
-                status="failed",
-                error=str(exc),
-            )
+        raise LegacySubmissionRefused(
+            "OrderExecutor.submit_limit_order is retired; new orders go only through "
+            "the protected submit_order path. Nothing was sent.")
 
     def cancel_order_by_id(self, order_id: str) -> bool:
         """
@@ -4216,93 +4039,22 @@ class OrderExecutor:
         regime_asof=None,
     ) -> list:
         """
-        Submit sell orders first (to free buying power), then buys.
-        Uses market orders with notional values for rebalance simplicity.
+        RETIRED (F17 legacy-submission containment): refuses unconditionally.
 
-        Args:
-            current_weights: Current portfolio weights {symbol: weight}.
-            target_weights:  Desired portfolio weights {symbol: weight}.
-            portfolio_value: Total portfolio value used to convert weights to dollars.
+        This route submitted a whole rebalance batch (sells, then buys) outside the reviewed boundaries.
+        It read positions, computed legs and sent each one through `_mutate_once` with no durable
+        intent, no per-leg identity and no lease.
 
-        Returns:
-            List of OrderResult for every order submitted.
+        It has no production caller. It refuses at entry in EVERY mode --
+        dry-run, PAPER, LIVE, allowed or revoked authority -- before any
+        client or SDK access, quote or position read, order-log change,
+        identity generation, lease or journal access, fill wait or
+        cancellation. It is NOT rerouted to `submit_order`: a caller of the
+        protected path must supply that path's own intent and provenance.
+
+        Raises:
+            LegacySubmissionRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("execute_rebalance", f"{len(target_weights)} target weights")
-
-        # Freshness backstop (R2-A3), applied per LEG rather than to the whole
-        # call. A rebalance both buys and sells: refusing it wholesale on
-        # stale data would block the exposure-REDUCING sells too, and a
-        # data problem must never trap the bot in a position. So stale
-        # provenance drops the buy legs and keeps the sell legs.
-        buys_allowed = True
-        try:
-            self._refuse_if_stale_for_new_exposure(
-                "execute_rebalance", "<rebalance>", market_data_asof, regime_asof,
-            )
-        except (StaleMarketDataError, StaleRegimeError):
-            buys_allowed = False
-
-        results: list[OrderResult] = []
-        equity = portfolio_value
-
-        sells: list[tuple[str, float]] = []
-        buys: list[tuple[str, float]] = []
-
-        for sym, target_w in target_weights.items():
-            current_w = current_weights.get(sym, 0.0)
-            delta_w = target_w - current_w
-            if abs(delta_w) < 0.005:
-                continue
-            if delta_w < 0:
-                sells.append((sym, delta_w))
-            else:
-                buys.append((sym, delta_w))
-
-        if not buys_allowed and buys:
-            logger.critical(
-                "[STALE PROVENANCE] execute_rebalance: dropping %d buy leg(s) "
-                "on stale provenance; %d exposure-reducing sell leg(s) "
-                "proceed. Symbols dropped: %s",
-                len(buys), len(sells), sorted(sym for sym, _ in buys),
-            )
-            buys = []
-
-        for sym, delta_w in sells + buys:
-            side = OrderSide.SELL if delta_w < 0 else OrderSide.BUY
-            dollar_val = abs(delta_w) * equity
-            alpaca_side = (
-                alpaca_OrderSide.SELL if side == OrderSide.SELL else alpaca_OrderSide.BUY
-            )
-            try:
-                order_req = MarketOrderRequest(
-                    symbol=sym,
-                    notional=round(dollar_val, 2),
-                    side=alpaca_side,
-                    time_in_force=self._time_in_force_for(sym),
-                )
-                order = self._client._mutate_once(
-                    self._client._trading.submit_order,
-                    order_data=order_req,
-                )
-                results.append(OrderResult(
-                    order_id=str(order.id),
-                    symbol=sym,
-                    side=side,
-                    qty=float(order.qty or 0),
-                    filled_qty=float(order.filled_qty or 0),
-                    filled_avg_price=float(order.filled_avg_price or 0),
-                    status=str(order.status),
-                ))
-            except Exception as exc:
-                results.append(OrderResult(
-                    order_id="",
-                    symbol=sym,
-                    side=side,
-                    qty=0,
-                    filled_qty=0,
-                    filled_avg_price=0,
-                    status="failed",
-                    error=str(exc),
-                ))
-
-        return results
+        raise LegacySubmissionRefused(
+            "OrderExecutor.execute_rebalance is retired; new orders go only through "
+            "the protected submit_order path. Nothing was sent.")

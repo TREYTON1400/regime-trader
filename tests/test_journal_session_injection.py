@@ -517,11 +517,10 @@ class TestFrozen:
                          for n in ast.walk(tree)
                          if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                          and n.func.id in ("LimitOrderRequest", "MarketOrderRequest")})
+        # F17 legacy-submission containment retired the bracket and notional
+        # rebalance shapes with their routes; two shapes remain.
         assert shapes == [
-            ("limit_price", "order_class", "qty", "side", "stop_loss",
-             "symbol", "take_profit", "time_in_force"),
             ("limit_price", "qty", "side", "symbol", "time_in_force"),
-            ("notional", "side", "symbol", "time_in_force"),
             ("qty", "side", "symbol", "time_in_force"),
         ], shapes
 
@@ -576,7 +575,9 @@ class TestRetrySafetyPreserved:
         # up their own `_mutate_once` calls when they moved behind the one
         # shared protected core. `mor == 0` -- no mutate_once site is a read
         # -- is the invariant and has not moved.
-        assert (mo, mor) == (9, 0)
+        # Five since F17 legacy-submission containment retired four routes'
+        # own `_mutate_once` calls; `mor == 0` is unchanged.
+        assert (mo, mor) == (5, 0)
 
     def test_29_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

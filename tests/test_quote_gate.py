@@ -599,11 +599,16 @@ class TestExecutionPaths:
         assert "validate_signal" not in executor
 
     def test_30b_execute_rebalance_still_keeps_sell_legs(self):
-        """A3's per-leg treatment is the precedent B2b follows; it must
-        survive untouched."""
-        code = _code_only(_read("core/order_executor.py"))
-        assert "buys_allowed" in code
-        assert "buys = []" in code
+        """
+        INVERTED (F17 legacy-submission containment). The per-leg rebalance
+        treatment B2b once cited as precedent no longer exists: the whole
+        rebalance route refuses unconditionally, so neither leg is ever
+        sent and there is no buy-dropping branch left to keep or lose.
+        """
+        from core.order_executor import OrderExecutor
+        code = _code_only(OrderExecutor.execute_rebalance)
+        assert "raise LegacySubmissionRefused(" in code
+        assert "buys_allowed" not in code and "buys = []" not in code
 
     def test_30c_a3_backstop_is_still_buy_only(self):
         """

@@ -596,7 +596,13 @@ class TestSubmitOrder:
 class TestBracketOrder:
 
     def test_bracket_order_take_profit_computed(self, executor, mock_client):
-        """BUY: take_profit = entry + 2 * abs(entry - stop) = 450 + 2*9 = 468."""
+        """
+        INVERTED, NOT DELETED (F17 legacy-submission containment). This
+        pinned the bracket's take-profit arithmetic on a raw, unjournalled
+        submit that also cancelled raw on timeout. The route is retired:
+        no request is built, nothing is submitted, polled or cancelled.
+        """
+        from core.order_executor import LegacySubmissionRefused
         sig = _make_signal(entry=450.0, stop=441.0)
         dec = _approved(sig)
         submitted = MagicMock()
@@ -605,10 +611,13 @@ class TestBracketOrder:
         s = MagicMock(); s.value = "filled"; submitted.status = s
         mock_client._trading.submit_order.return_value = submitted
         mock_client._trading.get_order_by_id.return_value = submitted
-        executor.submit_bracket_order(sig, dec)
-        req = mock_client._trading.submit_order.call_args[1]["order_data"]
-        assert req.take_profit.limit_price == pytest.approx(468.0, abs=0.5)
-        assert req.stop_loss.stop_price == pytest.approx(441.0, abs=0.5)
+        log_before = dict(executor._order_log)
+        with pytest.raises(LegacySubmissionRefused, match="retired"):
+            executor.submit_bracket_order(sig, dec)
+        mock_client._trading.submit_order.assert_not_called()
+        mock_client._trading.get_order_by_id.assert_not_called()
+        mock_client._trading.cancel_order_by_id.assert_not_called()
+        assert executor._order_log == log_before
 
 
 # ---------------------------------------------------------------------------
@@ -744,7 +753,11 @@ class TestOrderLog:
 class TestExecuteRebalance:
 
     def test_rebalance_sells_before_buys(self, executor, mock_client):
-        """execute_rebalance submits sells first, then buys."""
+        """
+        INVERTED, NOT DELETED (F17 legacy-submission containment): the
+        retired rebalance route submits neither sells nor buys.
+        """
+        from core.order_executor import LegacySubmissionRefused
         submitted_order = MagicMock()
         submitted_order.id = "ord-1"; submitted_order.qty = "0"
         submitted_order.filled_qty = "0"; submitted_order.filled_avg_price = "0"
@@ -753,15 +766,21 @@ class TestExecuteRebalance:
 
         current = {"SPY": 0.50, "QQQ": 0.30}
         target  = {"SPY": 0.20, "QQQ": 0.50, "AAPL": 0.10}
-        results = executor.execute_rebalance(current, target, 100_000.0)
-        assert isinstance(results, list)
+        with pytest.raises(LegacySubmissionRefused):
+            executor.execute_rebalance(current, target, 100_000.0)
+        mock_client._trading.submit_order.assert_not_called()
 
     def test_rebalance_skips_tiny_deltas(self, executor, mock_client):
-        """Deltas < 0.005 are ignored."""
+        """
+        REWRITTEN (F17 legacy-submission containment): even a no-op batch is
+        refused rather than reported as an empty success -- an empty result
+        list would look like a rebalance that ran.
+        """
+        from core.order_executor import LegacySubmissionRefused
         current = {"SPY": 0.500}
-        target  = {"SPY": 0.502}   # 0.2% delta → skip
-        results = executor.execute_rebalance(current, target, 100_000.0)
-        assert results == []
+        target  = {"SPY": 0.502}   # 0.2% delta
+        with pytest.raises(LegacySubmissionRefused):
+            executor.execute_rebalance(current, target, 100_000.0)
         mock_client._trading.submit_order.assert_not_called()
 
 

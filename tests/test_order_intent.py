@@ -923,7 +923,11 @@ class TestNotWired:
                     assert kw.arg not in ("client_order_id", "trade_id"), (
                         "%s at line %d carries %s"
                         % (node.func.id, node.lineno, kw.arg))
-        assert built >= 8, "request census lost its subjects (%d)" % built
+        # FOUR SINCE F17 LEGACY-SUBMISSION CONTAINMENT (bracket TakeProfit/
+        # StopLoss/parent and the compat and rebalance requests retired).
+        # Exact, so the census can neither lose its subjects nor gain an
+        # unreviewed one.
+        assert built == 4, "request census moved (%d)" % built
 
     def test_50_journal_writer_exists_reconciler_does_not(self):
         """

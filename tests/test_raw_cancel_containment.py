@@ -255,12 +255,14 @@ class TestStructure:
         for literal in strings:
             assert "cancel_order_by_id(" not in literal
 
-    def test_12_only_the_bracket_timeout_still_names_the_raw_sdk_delete(self):
+    def test_12_no_executor_method_names_the_raw_sdk_delete(self):
         """
-        Inside `OrderExecutor`, the raw SDK `cancel_order_by_id` is now named
-        ONLY by `submit_bracket_order`'s timeout path -- a legacy submission
-        route outside this unit, disclosed as carry-forward. A raw DELETE
-        reappearing in either retired method, or anywhere new, fails here.
+        RENAMED (F17 legacy-submission containment). This used to pin that
+        the raw SDK `cancel_order_by_id` survived ONLY in
+        `submit_bracket_order`'s timeout path, carried forward from the
+        raw-cancel unit. That route is now retired too, so NO `OrderExecutor`
+        method names the raw SDK DELETE at all. One reappearing -- in a
+        retired method or anywhere new -- fails here.
         """
         tree = ast.parse(inspect.getsource(OE))
         klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
@@ -273,7 +275,7 @@ class TestStructure:
                 if isinstance(n, ast.Attribute) and n.attr in (
                         "cancel_order_by_id", "cancel_orders"):
                     owners.add(fn.name)
-        assert owners == {"submit_bracket_order"}, owners
+        assert owners == set(), owners
 
     def test_13_the_protected_path_still_names_the_client_adapter(self):
         """`AlpacaClient.cancel_order` stays the protected path's adapter."""

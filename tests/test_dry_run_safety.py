@@ -523,7 +523,15 @@ class TestMutationSurfaceHasNotDrifted:
         # raw DELETE. Pinned by name so a restored raw cancel fails here.
         # SEVEN SINCE D8-A: `cancel_all_orders` refuses unconditionally and
         # no longer names the client's bulk DELETE. Pinned by name.
-        assert len(derived) >= 7, f"detector found only {len(derived)} boundaries"
+        # THREE SINCE F17 LEGACY-SUBMISSION CONTAINMENT: the bracket,
+        # backward-compat market/limit and rebalance routes refuse
+        # unconditionally and no longer name a broker mutator. Pinned by
+        # name, so a restored raw route fails here rather than being absorbed.
+        assert len(derived) >= 3, f"detector found only {len(derived)} boundaries"
+        for retired in ("submit_bracket_order", "submit_market_order",
+                        "submit_limit_order", "execute_rebalance"):
+            assert retired not in derived, sorted(derived)
+        assert "close_position" in derived, sorted(derived)
         assert "cancel_all_orders" not in derived, sorted(derived)
         assert "cancel_order" not in derived, sorted(derived)
         assert "cancel_order_by_id" not in derived, sorted(derived)
@@ -545,7 +553,9 @@ class TestMutationSurfaceHasNotDrifted:
         # mutation", and that sentence has stopped being true: it is the
         # one cancellation in this codebase that is now protected.
         assert "_reconcile_for_retry" not in derived
-        assert "execute_rebalance" in derived
+        # F17 LEGACY-SUBMISSION CONTAINMENT: INVERTED, not deleted -- the
+        # rebalance route refuses unconditionally and names no mutator.
+        assert "execute_rebalance" not in derived
 
     def test_detector_does_not_misclassify_read_only_helpers(self):
         derived = set(self._derive())

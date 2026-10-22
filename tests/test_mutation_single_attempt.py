@@ -310,7 +310,11 @@ class TestSiteCensus:
         # `_protected_submit`. Two direct senders became zero and no new one
         # appeared, so the count falls by exactly two -- a THIRD send path
         # regaining its own call would show up here as 10.
-        assert len(c["_mutate_once"]) == 9, c["_mutate_once"]
+        # FIVE SINCE F17 LEGACY-SUBMISSION CONTAINMENT: the bracket, the
+        # backward-compat market and limit, and the rebalance routes were
+        # retired and each lost its own `_mutate_once` call. A restored
+        # route would show up here as six or more.
+        assert len(c["_mutate_once"]) == 5, c["_mutate_once"]
         # TWENTY-ONE SINCE THE EXACT ORDER-READ PRIMITIVE. Exactly one site
         # was added -- `lookup_order_by_broker_order_id`, a bounded READ that
         # carries no mutation. `test_16` is what proves it is a read: if it
@@ -322,7 +326,10 @@ class TestSiteCensus:
         submits = [r for r in _census()["_mutate_once"] if r[2] == "submit_order"]
         # Six since F17-7: the two retry sends moved behind the shared
         # protected core, which holds one relay for all three protected sends.
-        assert len(submits) == 6, submits
+        # TWO SINCE F17 LEGACY-SUBMISSION CONTAINMENT: the four retired
+        # routes' submit sends are gone; what remains is the protected relay
+        # and the per-position close.
+        assert len(submits) == 2, submits
 
 
 # ---------------------------------------------------------------------------

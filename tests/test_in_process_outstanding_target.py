@@ -1010,12 +1010,11 @@ class TestMutationPathCensus:
             # `_trading.cancel_order_by_id` -- both refuse unconditionally.
             # A restored raw DELETE in either reappears here and fails.
             ("order_executor.py", "close_position", "_mutate_once"),
-            ("order_executor.py", "execute_rebalance", "_mutate_once"),
-            ("order_executor.py", "submit_bracket_order", "_mutate_once"),
-            ("order_executor.py", "submit_bracket_order",
-             "cancel_order_by_id"),
-            ("order_executor.py", "submit_limit_order", "_mutate_once"),
-            ("order_executor.py", "submit_market_order", "_mutate_once"),
+            # F17 LEGACY-SUBMISSION CONTAINMENT REMOVED FIVE SITES HERE:
+            # `execute_rebalance`, `submit_bracket_order` (its send AND its
+            # raw timeout `cancel_order_by_id`), `submit_limit_order` and
+            # `submit_market_order` refuse unconditionally and name no
+            # mutator. Any of them reappearing fails here.
         }, sorted(ungated)
 
 

@@ -998,14 +998,16 @@ class TestNoPrematureWiring:
                 census[node.lineno] = tuple(sorted(
                     k.arg for k in node.keywords))
         shapes = sorted(set(census.values()))
+        # FOUR SITES, TWO SHAPES SINCE F17 LEGACY-SUBMISSION CONTAINMENT. The
+        # bracket shape (order_class/take_profit/stop_loss) and the notional
+        # rebalance shape left with their retired routes, as did the
+        # backward-compat market and limit requests. A restored route
+        # reappears here.
         assert shapes == [
-            ("limit_price", "order_class", "qty", "side", "stop_loss",
-             "symbol", "take_profit", "time_in_force"),
             ("limit_price", "qty", "side", "symbol", "time_in_force"),
-            ("notional", "side", "symbol", "time_in_force"),
             ("qty", "side", "symbol", "time_in_force"),
         ], shapes
-        assert len(census) == 8, "submission request census moved: %d" % len(census)
+        assert len(census) == 4, "submission request census moved: %d" % len(census)
 
     @pytest.mark.parametrize("path", PRODUCTION)
     def test_33_no_encoding_and_no_journal_and_no_permit(self, path):
@@ -1133,8 +1135,12 @@ class TestRetrySafetyCheckpointPreserved:
         # relay for all three protected sends. The `0 reads` half is the
         # invariant that must never move: no `_mutate_once` site may be a
         # read.
+        # FIVE SINCE F17 LEGACY-SUBMISSION CONTAINMENT: the bracket,
+        # backward-compat market and limit, and rebalance routes each gave
+        # up their `_mutate_once` call when they were retired. `mor == 0`
+        # is unchanged.
         _, _, mo, mor = _topology()
-        assert (mo, mor) == (9, 0), (
+        assert (mo, mor) == (5, 0), (
             "_mutate_once topology moved: %d sites, %d reads" % (mo, mor))
 
     def test_39_sdk_retry_codes_remain_empty(self):

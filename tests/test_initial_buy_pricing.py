@@ -761,8 +761,16 @@ class TestBoundaries:
         assert float(initials(t)[0].limit_price) == round(200.0 * 0.999, 2)
 
     def test_32_offset_still_prices_the_bracket_path(self):
+        """
+        REWRITTEN (F17 legacy-submission containment). The bracket route is
+        retired and prices nothing: its body refuses before any pricing,
+        quote or identity work. The offset pricer itself is retained and
+        still pinned by test_33; the bracket route must not quietly adopt
+        the B2 evidence pricer either.
+        """
         code = _code_only(OrderExecutor.submit_bracket_order)
-        assert "_compute_limit_price(signal.entry_price, signal.side)" in code
+        assert "raise LegacySubmissionRefused(" in code
+        assert "_compute_limit_price" not in code
         assert "_initial_buy_limit_from_evidence" not in code
 
     def test_33_compute_limit_price_retains_both_branches(self):
@@ -888,11 +896,14 @@ class TestBoundaries:
             assert len(t.submitted) <= 2, reads
 
     def test_43_bracket_order_pricing_is_unchanged(self):
+        """INVERTED (F17 legacy-submission containment): nothing is priced
+        or submitted -- the retired bracket route refuses at entry."""
+        from core.order_executor import LegacySubmissionRefused
         ex, t, _ = build(reads=[("filled", "10", "10")])
         sig = signal(entry=100.0, bid=99.95, ask=100.05)
-        ex.submit_bracket_order(sig, decision())
-        assert float(t.submitted[0].limit_price) == 100.1
-        assert float(t.submitted[0].limit_price) != sig.ask
+        with pytest.raises(LegacySubmissionRefused):
+            ex.submit_bracket_order(sig, decision())
+        assert t.submitted == []
 
     def test_44_trade_signal_quote_asof_remains_absent(self):
         names = {f.name for f in fields(TradeSignal)}
