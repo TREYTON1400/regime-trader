@@ -17,6 +17,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from enum import Enum
 from typing import Callable, NamedTuple, Optional
 
 import pandas as pd
@@ -164,6 +165,45 @@ class WorkerNotQuiescentError(RuntimeError):
     The risk-off worker could not be confirmed stopped, so the mutation
     runtime (journal session and writer) it may still use was NOT closed.
     """
+
+
+class ShutdownIncompleteError(RuntimeError):
+    """
+    A shutdown component (dashboard, market data, tracker) did not confirm
+    its stop. The mutation runtime was NOT released and nothing was
+    finalized; the component is retried by the next attempt (D8-A).
+    """
+
+
+class ShutdownState(Enum):
+    """
+    Where shutdown stands. OBSERVABLE, and never a statement about the
+    broker: COMPLETE means local cleanup finished, not that any order or
+    position was dealt with (D8-A: shutdown cancels nothing).
+    """
+
+    #: No shutdown has been requested; work is admitted.
+    RUNNING = "running"
+    #: Requested (admission closed); no cleanup attempt has run yet.
+    REQUESTED = "requested"
+    #: A cleanup attempt is running right now in some call.
+    IN_PROGRESS = "in_progress"
+    #: An attempt ran and was refused or failed; cleanup is NOT done and a
+    #: retry is required. The runtime is retained.
+    INCOMPLETE = "incomplete"
+    #: Every step finished, including finalization. Idempotent from here.
+    COMPLETE = "complete"
+
+
+#: Pause between shutdown attempts while cleanup is refused or incomplete.
+#: A PACING interval, not a deadline: `complete_shutdown` keeps retrying for
+#: as long as the refusal lasts, because an account read in flight has no
+#: proven wall-clock bound.
+SHUTDOWN_RETRY_INTERVAL_SECONDS: float = 5.0
+
+#: While the refusal reason is unchanged, re-log the status at most this
+#: often, so a long wait stays visible without flooding the log.
+SHUTDOWN_STATUS_LOG_INTERVAL_SECONDS: float = 60.0
 
 
 class _AccountEquity(NamedTuple):
@@ -315,7 +355,15 @@ class Orchestrator:
         )
 
         # Runtime state
+        # Shutdown: ADMISSION (`_shutdown_requested`, never reset) is kept
+        # separate from COMPLETION, so a refused release can be retried.
         self._shutdown_requested: bool = False
+        # Names of components whose stop SUCCEEDED -- per component, so a
+        # failed stop is retried and a successful one is never repeated.
+        self._shutdown_stopped_components: set = set()
+        self._shutdown_last_refusal: Optional[str] = None
+        self._shutdown_complete: bool = False
+        self._shutdown_lock = threading.Lock()
         self._components_initialized: bool = False
 
         # F17 mutation-runtime ownership.
@@ -1385,52 +1433,64 @@ class Orchestrator:
             logger.critical("Startup failed: %s", exc)
             raise
 
-        # Dashboard in background daemon thread
-        if show_dashboard and self.dashboard is not None:
-            dash_thread = threading.Thread(
-                target=self.dashboard.start,
-                name="dashboard",
-                daemon=True,
-            )
-            dash_thread.start()
-
-        # Subscribe to real-time stock bars
+        # FROM HERE THE SYSTEM IS RUNNING, AND CLEANUP HAS EXACTLY ONE OWNER:
+        # the `finally` below, which does not return until shutdown has
+        # COMPLETED (`complete_shutdown`). Nothing in this block calls
+        # `shutdown()` itself -- a fatal error raises, falls through to that
+        # owner, and is re-raised after cleanup, so it still ends the
+        # process nonzero with its original traceback. Signals only call
+        # `request_shutdown()`, which the loop below observes.
         try:
-            self.market_data.subscribe_bars(
-                self._symbols,
-                self._bar_timeframe,
-                self._on_bar,
-            )
-            logger.warning(
-                "Subscribed to bars for %d symbols on %s timeframe.",
-                len(self._symbols), self._bar_timeframe,
-            )
-        except Exception as exc:
-            logger.critical("Failed to subscribe to bars: %s", exc)
-            self.shutdown()
-            return
+            # Dashboard in background daemon thread
+            if show_dashboard and self.dashboard is not None:
+                dash_thread = threading.Thread(
+                    target=self.dashboard.start,
+                    name="dashboard",
+                    daemon=True,
+                )
+                dash_thread.start()
 
-        # Subscribe to crypto bars (24/7, separate stream)
-        if self._crypto_symbols:
+            # Subscribe to real-time stock bars
             try:
-                self.market_data.subscribe_crypto_bars(
-                    self._crypto_symbols,
-                    self._on_crypto_bar,
+                self.market_data.subscribe_bars(
+                    self._symbols,
+                    self._bar_timeframe,
+                    self._on_bar,
                 )
                 logger.warning(
-                    "Subscribed to crypto bars for %s.", self._crypto_symbols,
+                    "Subscribed to bars for %d symbols on %s timeframe.",
+                    len(self._symbols), self._bar_timeframe,
                 )
             except Exception as exc:
-                logger.warning("Failed to subscribe to crypto bars: %s — continuing without crypto.", exc)
+                logger.critical("Failed to subscribe to bars: %s", exc)
+                raise RuntimeError(
+                    "failed to subscribe to bars; shutting down") from exc
 
-        # Main sleep loop — _on_bar fires from the WebSocket thread
-        try:
+            # Subscribe to crypto bars (24/7, separate stream)
+            if self._crypto_symbols:
+                try:
+                    self.market_data.subscribe_crypto_bars(
+                        self._crypto_symbols,
+                        self._on_crypto_bar,
+                    )
+                    logger.warning(
+                        "Subscribed to crypto bars for %s.",
+                        self._crypto_symbols,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to subscribe to crypto bars: %s — continuing without crypto.", exc)
+
+            # Main sleep loop — _on_bar fires from the WebSocket thread
             while not self._shutdown_requested:
                 time.sleep(1)
         except KeyboardInterrupt:
+            # Without the process handlers installed (they replace SIGINT),
+            # Ctrl-C arrives here: treated as a shutdown request.
             logger.warning("KeyboardInterrupt received — shutting down.")
+            self.request_shutdown()
         finally:
-            self.shutdown()
+            self.request_shutdown()
+            self.complete_shutdown()
 
     # ------------------------------------------------------------------
     # Regime provenance (R2-A2)
@@ -1884,6 +1944,10 @@ class Orchestrator:
           8. Check weekly retrain schedule.
           9. Save snapshot.
         """
+        # ADMISSION IS CLOSED FOR GOOD once shutdown has begun -- also while
+        # a refused shutdown awaits its retry. A late bar does no work.
+        if getattr(self, "_shutdown_requested", False):
+            return
         # Only act on bars for the primary symbol to avoid redundant full-cycle calls
         if symbol != self._primary:
             return
@@ -2165,6 +2229,10 @@ class Orchestrator:
 
         Called from the CryptoDataStream thread; must be thread-safe.
         """
+        # ADMISSION IS CLOSED FOR GOOD once shutdown has begun -- also while
+        # a refused shutdown awaits its retry. A late bar does no work.
+        if getattr(self, "_shutdown_requested", False):
+            return
         try:
             # All subsystems are None until _startup() completes; guard defensively.
             if (self.circuit_breaker is None or self.tracker is None
@@ -2532,82 +2600,288 @@ class Orchestrator:
     # Shutdown
     # ------------------------------------------------------------------
 
-    def shutdown(self) -> None:
+    # ------------------------------------------------------------------
+    # Shutdown (D8-A): request, one owner, retry until complete
+    # ------------------------------------------------------------------
+
+    def request_shutdown(self) -> None:
         """
-        Graceful teardown:
-          1. Signal main loop to stop.
-          2. Stop dashboard.
-          3. Unsubscribe market data streams.
-          4. Stop position tracker.
-          5. Cancel pending orders (do NOT close positions).
+        Close admission. SIGNAL-SAFE: sets one flag and does nothing else --
+        no cleanup, no logging, no lock, no exit. The main loop observes it
+        and hands control to the ONE cleanup owner (`run_live`'s `finally`
+        via `complete_shutdown`). Calling it again, from a second signal
+        while cleanup runs, changes nothing and interrupts nothing.
+        """
+        self._shutdown_requested = True
+
+    @property
+    def shutdown_state(self) -> "ShutdownState":
+        """Where shutdown stands. Local cleanup only -- never broker state."""
+        if getattr(self, "_shutdown_complete", False):
+            return ShutdownState.COMPLETE
+        lock = self.__dict__.get("_shutdown_lock")
+        if lock is not None and lock.locked():
+            return ShutdownState.IN_PROGRESS
+        if getattr(self, "_shutdown_last_refusal", None) is not None:
+            return ShutdownState.INCOMPLETE
+        if getattr(self, "_shutdown_requested", False):
+            return ShutdownState.REQUESTED
+        return ShutdownState.RUNNING
+
+    def cleanup_confirmed(self) -> bool:
+        """
+        May this process release its PID marker and exit as cleaned up?
+
+        True when shutdown COMPLETED, or when shutdown was never begun and
+        no mutation runtime is held -- the startup-failure path, where
+        `_startup` releases its own runtime before re-raising. False for
+        every refused, incomplete or in-progress state.
+        """
+        state = self.shutdown_state
+        if state is ShutdownState.COMPLETE:
+            return True
+        return (state is ShutdownState.RUNNING
+                and getattr(self, "_mutation_runtime", None) is None)
+
+    def complete_shutdown(self, *,
+                          retry_interval: Optional[float] = None,
+                          sleep: Optional[Callable[[float], None]] = None,
+                          clock: Optional[Callable[[], float]] = None,
+                          ) -> "ShutdownState":
+        """
+        THE ONE PROCESS-LEVEL CLEANUP OWNER. Returns only when cleanup is
+        COMPLETE.
+
+        Calls `shutdown()` and, while it is refused (live risk worker,
+        in-flight protected liquidation, a component that did not stop) or
+        fails in finalization, logs the reason and waits `retry_interval`
+        before trying again. Waits happen HERE, outside any lock and never
+        in a signal handler; there is no busy-spin and no total deadline.
+
+        WAITING CAN BE INDEFINITE, AND THAT IS STATED RATHER THAN HIDDEN.
+        An account read in flight has no proven wall-clock bound, so a
+        worker can stay non-quiescent for as long as that read takes. The
+        retained runtime is never closed under active work to make the wait
+        end. Forced termination (SIGKILL) skips all of this.
+
+        A `BaseException` that is not an `Exception` -- an interrupt, an
+        exit -- is not swallowed: it propagates with cleanup INCOMPLETE.
+        """
+        # Resolved at CALL time, so the pacing constant is the one in force.
+        if retry_interval is None:
+            retry_interval = SHUTDOWN_RETRY_INTERVAL_SECONDS
+        sleep = time.sleep if sleep is None else sleep
+        clock = time.monotonic if clock is None else clock
+        last_reason: Optional[str] = None
+        last_logged = float("-inf")
+        while True:
+            try:
+                state = self.shutdown()
+                if state is ShutdownState.COMPLETE:
+                    return state
+                reason = "another shutdown attempt is in progress"
+            except Exception as exc:
+                reason = "%s: %s" % (type(exc).__name__, exc)
+            now = clock()
+            if reason != last_reason or \
+                    now - last_logged >= SHUTDOWN_STATUS_LOG_INTERVAL_SECONDS:
+                logger.critical(
+                    "SHUTDOWN INCOMPLETE for session %s: %s. The journal and "
+                    "process stay up; retrying every %gs until cleanup "
+                    "completes. This can wait indefinitely (account reads "
+                    "have no proven time bound). Forced termination skips "
+                    "orderly cleanup.",
+                    getattr(self, "session_id", "?"), reason, retry_interval)
+                last_reason, last_logged = reason, now
+            sleep(retry_interval)
+
+    def _stop_component(self, name: str, stop: Callable[[], None]) -> bool:
+        """
+        Run one component's stop exactly until it SUCCEEDS once. True when
+        it is stopped (now or before); False when its stop raised -- then it
+        stays incomplete and the next attempt calls it again, which is safe
+        for all three components (see `shutdown`).
+        """
+        done = self.__dict__.setdefault("_shutdown_stopped_components", set())
+        if name in done:
+            return True
+        try:
+            stop()
+        except Exception as exc:
+            logger.error("shutdown: %s did not stop (%s: %s); cleanup stays "
+                         "incomplete and it will be retried.",
+                         name, type(exc).__name__, exc)
+            return False
+        done.add(name)
+        return True
+
+    def shutdown(self) -> "ShutdownState":
+        """
+        ONE cleanup attempt -- RETRYABLE until it completes (D8-A).
+
+          1. Close admission, permanently.
+          2. Stop dashboard.            } each marked stopped only after its
+          3. Unsubscribe market data.   } stop SUCCEEDS; a failed one is
+          4. Stop position tracker.     } retried, a stopped one never re-run
+          4b. Stop the risk-off worker (safe to repeat by contract).
+          5. NO broker cancellation (D8-A containment): warn instead.
+          5c. Refuse if any component is still not stopped.
+          5b. Release the mutation runtime -- may REFUSE.
           6. Save final snapshot.
           7. Print session summary.
           8. Log "System offline".
+
+        RETURNS `ShutdownState.COMPLETE` when this or an earlier attempt
+        completed, or `ShutdownState.IN_PROGRESS` when another call owns the
+        attempt right now (it does nothing and does not wait). RAISES when
+        cleanup is refused or incomplete: `ShutdownIncompleteError`,
+        `WorkerNotQuiescentError`, `LiquidationRuntimeBusyError`, or a
+        finalization failure -- the runtime is kept, nothing after the
+        refusal runs, and no "System offline" is logged.
+
+        ADMISSION AND COMPLETION ARE DIFFERENT FACTS. `_shutdown_requested`
+        is admission: set True and never reset, so the main loops and bar
+        handlers stop admitting work for good. `_shutdown_complete` is set
+        only after step 8.
+
+        COMPONENT RETRY IS JUSTIFIED BY THEIR ACTUAL STOPS: market data's
+        `unsubscribe_all` clears each stream in a `finally` and is a no-op
+        when nothing is left; the dashboard's `stop` clears a flag, stops
+        the live display and joins with a timeout; the tracker's `stop` sets
+        an event, stops its stream (errors caught) and logs a snapshot. None
+        leaves a state a second call would corrupt.
+
+        OVERLAPPING CALLS DO NOT RUN TWICE. The attempt lock is taken
+        WITHOUT blocking, so a competing or reentrant call returns
+        IN_PROGRESS immediately -- never a deadlock against the worker join
+        or a callback -- and it is never held across a retry wait.
         """
-        if self._shutdown_requested:
-            return  # prevent double-shutdown
+        # `setdefault` is atomic under the GIL, so even a half-built object
+        # (`__init__` never completed -- teardown must still work) gets one
+        # lock rather than two.
+        lock = self.__dict__.setdefault("_shutdown_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            logger.warning(
+                "Shutdown already in progress for session %s; this call "
+                "returns without waiting or tearing anything down.",
+                getattr(self, "session_id", "?"))
+            return ShutdownState.IN_PROGRESS
+        try:
+            if getattr(self, "_shutdown_complete", False):
+                return ShutdownState.COMPLETE  # idempotent
 
-        logger.warning("Initiating shutdown for session %s.", self.session_id)
-        self._shutdown_requested = True
+            # 1. ADMISSION CLOSES FIRST AND STAYS CLOSED.
+            if not self._shutdown_requested or getattr(
+                    self, "_shutdown_last_refusal", None) is None:
+                logger.warning("Initiating shutdown for session %s.",
+                               self.session_id)
+            else:
+                logger.warning(
+                    "Retrying shutdown cleanup for session %s; admission "
+                    "stays closed.", self.session_id)
+            self._shutdown_requested = True
 
-        # 2. Dashboard
-        if self.dashboard is not None:
             try:
-                self.dashboard.stop()
+                # 2-4. COMPONENT TEARDOWN, tracked per component. All three
+                # are attempted even if one fails; none is skipped.
+                stopped = [
+                    # 2. Dashboard
+                    self.dashboard is None or self._stop_component(
+                        "dashboard", lambda: self.dashboard.stop()),
+                    # 3. Unsubscribe bars
+                    self.market_data is None or self._stop_component(
+                        "market_data",
+                        lambda: self.market_data.unsubscribe_all()),
+                    # 4. Stop position tracker
+                    self.tracker is None or self._stop_component(
+                        "tracker", lambda: self.tracker.stop()),
+                ]
+
+                # 4b. Stop the risk-off worker (L1). After the tracker, so no
+                # new fill nudges arrive; before the runtime closes below.
+                # Safe to repeat. Not raising here keeps the rest of the
+                # attempt running; `_release_mutation_runtime` re-checks and
+                # refuses to close under a worker that is still alive.
+                self._stop_risk_worker()
+
+                # 5. NO BROKER CANCELLATION (D8-A containment, owner-approved).
+                #
+                # Shutdown used to issue an unjournalled bulk `DELETE /orders`
+                # here and log the broker's count as if it were a completed
+                # cancellation. There is no protected bulk cancellation yet,
+                # so shutdown performs NO broker mutation at all -- no bulk
+                # or individual cancel, no SDK fallback, no liquidation and
+                # no broker query. The operator is told plainly what that
+                # means instead, on every attempt. TEMPORARY: D8 remains
+                # OPEN pending a protected design and its certification.
+                self._warn_no_shutdown_cancellation()
+
+                # 5c. A COMPONENT THAT DID NOT STOP BLOCKS EVERYTHING BELOW.
+                # Releasing the journal or finalizing while a stream or the
+                # tracker may still be running would report a clean stop
+                # that did not happen.
+                if not all(stopped):
+                    pending = sorted(
+                        {"dashboard", "market_data", "tracker"}
+                        - self._shutdown_stopped_components)
+                    raise ShutdownIncompleteError(
+                        "shutdown components did not stop: %s; the mutation "
+                        "runtime was NOT released and nothing was "
+                        "finalized." % ", ".join(pending))
+
+                # 5b. THE MUTATION RUNTIME CLOSES LAST AMONG
+                # MUTATION-RELEVANT WORK. After the risk-off worker has
+                # stopped, and never while a protected liquidation is in
+                # flight: `MutationRuntime.close()` deliberately does not
+                # wait for anything, so `_release_mutation_runtime` refuses
+                # -- RAISES, keeping the runtime -- under a live worker or a
+                # busy liquidation, and that refusal ends this attempt here,
+                # unfinalized and retryable.
+                #
+                # BEFORE the snapshot below, deliberately. `_save_snapshot`
+                # and `_print_session_summary` are unguarded, so a failure in
+                # either would skip this if it sat at the end, and a leaked
+                # flock blocks the NEXT start with an error that describes
+                # the wrong problem.
+                self._release_mutation_runtime()
+
+                # 6. Final snapshot
+                self._save_snapshot()
+
+                # 7. Session summary
+                self._print_session_summary()
             except Exception as exc:
-                logger.debug("dashboard.stop error: %s", exc)
+                self._shutdown_last_refusal = type(exc).__name__
+                raise
 
-        # 3. Unsubscribe bars
-        if self.market_data is not None:
-            try:
-                self.market_data.unsubscribe_all()
-            except Exception as exc:
-                logger.debug("market_data.unsubscribe_all error: %s", exc)
+            logger.warning("System offline | session=%s", self.session_id)
+            # 8. Completion is recorded only after every step succeeded.
+            self._shutdown_complete = True
+            self._shutdown_last_refusal = None
+            return ShutdownState.COMPLETE
+        finally:
+            lock.release()
 
-        # 4. Stop position tracker
-        if self.tracker is not None:
-            try:
-                self.tracker.stop()
-            except Exception as exc:
-                logger.debug("tracker.stop error: %s", exc)
+    def _warn_no_shutdown_cancellation(self) -> None:
+        """
+        Say what shutdown did NOT do (D8-A). Logs only; never contacts a
+        broker, and never claims that orders do or do not exist.
 
-        # 4b. Stop the risk-off worker (L1). After the tracker, so no new
-        # fill nudges arrive; before the runtime closes below. Not raising
-        # here keeps the exposure-reducing cancel below running;
-        # `_release_mutation_runtime` re-checks and refuses to close under
-        # a worker that is still alive.
-        self._stop_risk_worker()
-
-        # 5. Cancel pending orders (NOT close positions)
-        if self.order_executor is not None and not self._dry_run:
-            try:
-                cancelled = self.order_executor.cancel_all_orders()
-                logger.info("Cancelled %d pending orders on shutdown.", cancelled)
-            except Exception as exc:
-                logger.debug("cancel_all_orders error: %s", exc)
-        elif self.order_executor is not None:
-            logger.info("[DRY RUN] Skipping cancel_all_orders on shutdown.")
-
-        # 5b. THE MUTATION RUNTIME CLOSES LAST AMONG MUTATION-RELEVANT WORK.
-        #
-        # AFTER the cancel above, never before: that cancel is a real broker
-        # mutation, and `MutationRuntime.close()` deliberately does not wait
-        # for anything -- closing first would release the journal while a
-        # mutation it is supposed to record was still in flight.
-        #
-        # BEFORE the snapshot below, deliberately. `_save_snapshot` and
-        # `_print_session_summary` are unguarded, so a failure in either
-        # would skip this if it sat at the end, and a leaked flock blocks
-        # the NEXT start with an error that describes the wrong problem.
-        self._release_mutation_runtime()
-
-        # 6. Final snapshot
-        self._save_snapshot()
-
-        # 7. Session summary
-        self._print_session_summary()
-
-        logger.warning("System offline | session=%s", self.session_id)
+        A non-dry-run session gets a WARNING an operator cannot miss. A
+        dry-run session is described as non-mutating -- and explicitly not
+        as having checked the live account, which it did not do either.
+        """
+        if getattr(self, "_dry_run", False):
+            logger.info(
+                "[DRY RUN] Shutdown performed no broker cancellation; a "
+                "dry-run session never mutates the broker. Live broker state "
+                "was not checked.")
+            return
+        logger.warning(
+            "SHUTDOWN: automatic broker cancellation was NOT performed "
+            "(D8-A containment; D8 remains OPEN). Working orders may remain "
+            "at the broker and may fill after shutdown. Existing positions "
+            "were not closed. Check broker orders and positions separately.")
 
     # ------------------------------------------------------------------
     # Session summary

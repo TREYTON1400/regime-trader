@@ -95,7 +95,9 @@ MUTATION_BOUNDARIES = (
     # `LegacyLiquidationRefused` before touching the client, so it is not a
     # dry-run-gated boundary but a retired one. Pinned separately below.
     "execute_rebalance",
-    "cancel_all_orders",
+    # `cancel_all_orders` LEFT THIS INVENTORY IN D8-A: it refuses with
+    # `LegacyBulkCancellationRefused` in every mode before touching the
+    # client, so it is a retired route rather than a dry-run-gated one.
 )
 
 # Methods that perform NO broker mutation yet deliberately keep the dry-run
@@ -492,11 +494,21 @@ class TestRefusalPrecedesPreparatoryReads:
             assert not client.cancel_order.called
 
     def test_cancel_all_orders_does_not_mark_records_cancelled(self):
-        ex = _executor(dry_run=True)
-        ex._order_log["t1"] = _record()
-        with pytest.raises(DryRunMutationError):
-            ex.cancel_all_orders()
-        assert ex._order_log["t1"].status == OrderStatus.SUBMITTED
+        """
+        RETIRED (D8-A): refused in both modes before the order log or the
+        client is touched -- no record is marked CANCELLED on anyone's say-so.
+        """
+        from core.order_executor import LegacyBulkCancellationRefused
+        for dry_run in (True, False):
+            client = _broker_client()
+            ex = _executor(dry_run=dry_run, client=client)
+            ex._order_log["t1"] = _record()
+            for route in ("cancel_all_orders", "cancel_all"):
+                with pytest.raises(LegacyBulkCancellationRefused):
+                    getattr(ex, route)()
+            assert ex._order_log["t1"].status == OrderStatus.SUBMITTED
+            assert not client.cancel_all_orders.called
+            assert _mutation_calls(client) == []
 
 
 # ---------------------------------------------------------------------------
@@ -506,40 +518,49 @@ class TestRefusalPrecedesPreparatoryReads:
 class TestWrapperCannotBypass:
 
     def test_cancel_all_is_refused_through_the_delegate(self):
+        """D8-A: the alias refuses on its own, in dry-run as in live."""
+        from core.order_executor import LegacyBulkCancellationRefused
         client = _broker_client()
         ex = _executor(dry_run=True, client=client)
-        with pytest.raises(DryRunMutationError):
+        with pytest.raises(LegacyBulkCancellationRefused):
             ex.cancel_all()
         assert not client.cancel_all_orders.called
 
     def test_cancel_all_still_delegates_rather_than_duplicating_the_gate(self):
         """
-        cancel_all has no independent broker reach, so it is deliberately NOT
-        gated itself — one attempted action must produce one refusal record,
-        not two.
+        REWRITTEN FOR D8-A. The alias no longer delegates at all -- it
+        raises the refusal itself, so it cannot become a bypass if the
+        delegate ever changes. It still carries no dry-run gate of its own,
+        so no duplicate dry-run CRITICAL can arise.
         """
         src = inspect.getsource(OrderExecutor.cancel_all)
-        assert "_refuse_if_dry_run" not in src, (
-            "cancel_all gates itself as well as its delegate, which would emit "
-            "a duplicate CRITICAL for a single attempted action"
-        )
-        assert "self.cancel_all_orders()" in src
+        assert "_refuse_if_dry_run" not in src
+        assert "self.cancel_all_orders()" not in src, (
+            "the retired alias delegates again; it must refuse on its own")
+        assert "raise LegacyBulkCancellationRefused(" in src
 
     def test_wrapper_emits_exactly_one_critical(self):
+        """
+        REWRITTEN FOR D8-A. One attempted action still produces one
+        refusal -- now the raised `LegacyBulkCancellationRefused` -- and no
+        dry-run CRITICAL record, because no dry-run gate is reached.
+        """
+        from core.order_executor import LegacyBulkCancellationRefused
         log = MagicMock(name="TradeLogger")
         ex = _executor(dry_run=True, logger=log)
-        with pytest.raises(DryRunMutationError):
+        with pytest.raises(LegacyBulkCancellationRefused):
             ex.cancel_all()
-        assert log.critical.call_count == 1, (
-            f"expected one refusal record, got {log.critical.call_count}"
-        )
+        assert log.critical.call_count == 0
 
     def test_cancel_all_works_in_live_mode(self):
+        """INVERTED, NOT DELETED (D8-A): live mode refuses too."""
+        from core.order_executor import LegacyBulkCancellationRefused
         client = _broker_client()
         client.cancel_all_orders.return_value = 3
         ex = _executor(dry_run=False, client=client)
-        assert ex.cancel_all() == 3
-        assert client.cancel_all_orders.called
+        with pytest.raises(LegacyBulkCancellationRefused):
+            ex.cancel_all()
+        assert not client.cancel_all_orders.called
 
 
 # ---------------------------------------------------------------------------
@@ -633,12 +654,15 @@ class TestObservability:
 
     def test_message_states_dry_run_and_no_broker_call(self, caplog):
         ex = _executor(dry_run=True, logger=None)
+        # D8-A: `cancel_all_orders` is retired and reaches no dry-run gate,
+        # so the gate's message is exercised through a still-gated
+        # boundary instead.
         with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
             with pytest.raises(DryRunMutationError):
-                ex.cancel_all_orders()
+                ex.close_position("SPY", reason="test")
         text = caplog.text
         assert "[DRY RUN]" in text
-        assert "cancel_all_orders" in text
+        assert "close_position" in text
         assert "OrderExecutor boundary" in text
         assert "no broker call was made" in text
 
@@ -662,7 +686,8 @@ class TestObservability:
     def test_live_mode_emits_no_refusal_record(self):
         log = MagicMock(name="TradeLogger")
         ex = _executor(dry_run=False, logger=log)
-        ex.cancel_all_orders()
+        # D8-A: exercised through a still-gated, local-only boundary.
+        ex.modify_stop("SPY", 99.0)
         assert not log.critical.called, "live mode logged a dry-run refusal"
 
 
@@ -790,11 +815,19 @@ class TestLiveModeUnaffected:
         assert _mutation_calls(client) == []
 
     def test_live_shutdown_cancel_all_orders_reaches_broker(self):
+        """
+        INVERTED, NOT DELETED (D8-A containment). The unjournalled bulk
+        cancel no longer reaches the broker outside dry-run either: it
+        refuses with zero client contact and returns no count.
+        """
+        from core.order_executor import LegacyBulkCancellationRefused
         client = _broker_client()
         client.cancel_all_orders.return_value = 3
         ex = _executor(dry_run=False, client=client)
-        assert ex.cancel_all_orders() == 3
-        assert client.cancel_all_orders.called
+        with pytest.raises(LegacyBulkCancellationRefused):
+            ex.cancel_all_orders()
+        assert not client.cancel_all_orders.called
+        assert _mutation_calls(client) == []
 
     def test_live_modify_stop_is_local_only(self):
         """
@@ -1146,7 +1179,13 @@ class TestSurfaceIsComplete:
         # both refuse unconditionally, and an individual cancellation
         # reaches the broker only through `_protected_cancel`. Pinned below
         # so a restored raw DELETE fails here.
-        assert len(derived) == 8, f"detector found {len(derived)} boundaries"
+        # SEVEN SINCE D8-A. `cancel_all_orders` stopped naming the client's
+        # bulk DELETE: it refuses unconditionally, and shutdown no longer
+        # calls it. Pinned below so a restored raw bulk cancel fails here.
+        assert len(derived) == 7, f"detector found {len(derived)} boundaries"
+        assert "cancel_all_orders" not in derived, (
+            "cancel_all_orders names a broker mutator again -- the retired "
+            "unjournalled bulk cancellation has come back")
         for retired in ("cancel_order", "cancel_order_by_id"):
             assert retired not in derived, (
                 f"{retired} names a broker mutator again -- the retired "

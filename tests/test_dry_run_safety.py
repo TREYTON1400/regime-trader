@@ -212,15 +212,23 @@ class TestShutdownDryRun:
         )
 
     def test_live_shutdown_still_cancels_orders(self):
-        """The guard must not disable cancellation outside dry-run."""
+        """
+        INVERTED, NOT DELETED (D8-A containment, owner-approved). A
+        non-dry-run shutdown now performs NO broker cancellation either:
+        the unjournalled bulk cancel is gone and nothing replaces it yet.
+        Shutdown still runs to completion.
+        """
         orc = self._shutdown_orchestrator(dry_run=False)
 
         orc.shutdown()
 
         self._assert_shutdown_completed(orc)
-        assert orc.order_executor.cancel_all_orders.called, (
-            "non-dry-run shutdown must still cancel pending orders"
+        assert not orc.order_executor.cancel_all_orders.called, (
+            "non-dry-run shutdown issued the retired unjournalled bulk cancel"
         )
+        assert not orc.order_executor.cancel_all.called
+        assert not orc.order_executor.close_all_positions.called
+        assert not orc.order_executor.close_position.called
 
     def test_dry_run_shutdown_closes_no_positions(self):
         orc = self._shutdown_orchestrator(dry_run=True)
@@ -513,7 +521,10 @@ class TestMutationSurfaceHasNotDrifted:
         # EIGHT SINCE F17 RAW-CANCEL CONTAINMENT: `cancel_order` and
         # `cancel_order_by_id` refuse unconditionally and no longer name a
         # raw DELETE. Pinned by name so a restored raw cancel fails here.
-        assert len(derived) >= 8, f"detector found only {len(derived)} boundaries"
+        # SEVEN SINCE D8-A: `cancel_all_orders` refuses unconditionally and
+        # no longer names the client's bulk DELETE. Pinned by name.
+        assert len(derived) >= 7, f"detector found only {len(derived)} boundaries"
+        assert "cancel_all_orders" not in derived, sorted(derived)
         assert "cancel_order" not in derived, sorted(derived)
         assert "cancel_order_by_id" not in derived, sorted(derived)
         assert "modify_stop" not in derived, sorted(derived)
@@ -546,13 +557,22 @@ class TestMutationSurfaceHasNotDrifted:
 
     def test_wrapper_reaches_a_gated_delegate(self):
         """
-        cancel_all has no independent broker reach and is intentionally not
-        gated itself, so prove it cannot bypass the guard on its delegate.
+        REWRITTEN FOR D8-A. `cancel_all` used to reach the broker only via
+        its gated delegate. Both are retired now, and the alias refuses ON
+        ITS OWN rather than delegating, so it cannot become a bypass: its
+        body is a docstring and one raise, and neither route names a broker
+        mutator.
         """
+        import ast
         import inspect
 
         from core.order_executor import OrderExecutor
-        src = inspect.getsource(OrderExecutor.cancel_all)
-        assert "self.cancel_all_orders()" in src
-        assert "_refuse_if_dry_run" not in src
-        assert self._derive().get("cancel_all_orders") is True
+        for name in ("cancel_all", "cancel_all_orders"):
+            fn = ast.parse(inspect.cleandoc(
+                "\n" + inspect.getsource(getattr(OrderExecutor, name))
+            )).body[0]
+            assert len(fn.body) == 2 and isinstance(fn.body[1], ast.Raise), (
+                name)
+            assert ast.unparse(fn.body[1].exc).startswith(
+                "LegacyBulkCancellationRefused("), name
+            assert name not in self._derive()

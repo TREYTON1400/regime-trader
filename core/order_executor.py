@@ -129,6 +129,15 @@ class LegacyLiquidationRefused(RuntimeError):
     """
 
 
+class LegacyBulkCancellationRefused(RuntimeError):
+    """
+    A retired unjournalled bulk-cancellation route was called (D8-A).
+    Nothing was sent and no local order record was changed: there is no
+    protected bulk cancellation yet, so these routes refuse rather than
+    issue an unrecorded `DELETE /orders`.
+    """
+
+
 class LegacyCancellationRefused(RuntimeError):
     """
     A retired raw individual-cancellation route was called. Nothing was
@@ -2201,22 +2210,28 @@ class OrderExecutor:
 
     def cancel_all_orders(self) -> int:
         """
-        Cancel all open orders via the broker and mark in-flight records.
+        RETIRED (D8-A shutdown containment): refuses unconditionally, at entry.
 
-        Returns:
-            Number of orders cancelled as reported by the broker.
+        This was an unjournalled bulk `DELETE /orders` -- no durable intent,
+        no outcome record, no lease and no permit -- that then marked every
+        in-flight local record CANCELLED on the broker's say-so. Its one
+        production caller was ordinary shutdown, which no longer calls it.
+        There is no protected bulk-cancellation replacement yet (D8 remains
+        OPEN), so this route refuses rather than send an unrecorded mutation.
+
+        Refuses in EVERY mode -- dry-run, PAPER and LIVE -- before touching
+        the client, the SDK or the order log. No count is returned, because
+        none would be true. There is no fallback and no retry.
+        `AlpacaClient.cancel_all_orders` itself is unchanged, kept for a
+        future reviewed protected adapter.
+
+        Raises:
+            LegacyBulkCancellationRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("cancel_all_orders")
-
-        count = self._client.cancel_all_orders()
-
-        # Mark any in-flight records so local state is consistent
-        for record in self._order_log.values():
-            if record.status in (OrderStatus.SUBMITTED, OrderStatus.PENDING,
-                                 OrderStatus.PARTIALLY_FILLED):
-                record.status = OrderStatus.CANCELLED
-
-        return count
+        raise LegacyBulkCancellationRefused(
+            "OrderExecutor.cancel_all_orders is retired (D8-A); there is no "
+            "protected bulk cancellation yet. Nothing was sent and no order "
+            "record was changed.")
 
     # ------------------------------------------------------------------
     # Position closing
@@ -4129,12 +4144,18 @@ class OrderExecutor:
 
     def cancel_all(self) -> int:
         """
-        Cancel all open orders (backward-compat alias for cancel_all_orders).
+        RETIRED (D8-A): the backward-compat alias refuses on its own.
 
-        Returns:
-            Number of orders cancelled.
+        It raises directly rather than delegating to `cancel_all_orders`, so
+        the alias cannot become a bypass if that method ever changes.
+
+        Raises:
+            LegacyBulkCancellationRefused: always. Nothing was sent.
         """
-        return self.cancel_all_orders()
+        raise LegacyBulkCancellationRefused(
+            "OrderExecutor.cancel_all is retired (D8-A); there is no "
+            "protected bulk cancellation yet. Nothing was sent and no order "
+            "record was changed.")
 
     def get_order_status(self, order_id: str) -> OrderResult:
         """

@@ -90,14 +90,55 @@ python main.py --mode status
 ## 3. Stopping the Bot
 
 ```bash
-# Graceful shutdown — sends SIGTERM, triggers snapshot save + order cleanup
+# Graceful shutdown — sends SIGTERM, triggers snapshot save and local cleanup
 kill -TERM $(cat regime_trader.pid)
 
 # Wait ~5–10 seconds, then verify
 python main.py --mode status   # should report "no snapshot" or show stale timestamp
 ```
 
-> **Do NOT use `kill -9`.** SIGKILL bypasses the shutdown handler. The snapshot may be incomplete and open orders will not be cancelled. If SIGTERM hangs after 30 seconds, investigate the logs before forcing.
+> **Shutdown does NOT cancel orders or close positions (D8-A, temporary containment).**
+> Graceful shutdown no longer issues any broker cancellation: the old automatic
+> bulk cancel was unjournalled, and there is no protected replacement yet. A
+> non-dry-run shutdown logs a `WARNING` beginning:
+>
+> `SHUTDOWN: automatic broker cancellation was NOT performed`
+>
+> After every live or paper shutdown:
+>
+> 1. Assume working orders may remain at the broker and may fill after the bot stops.
+> 2. Existing positions were not closed.
+> 3. Check open orders and positions in the Alpaca dashboard, and decide there
+>    what to cancel or close. The bot does not verify broker state at shutdown.
+>
+> A dry-run shutdown never mutates the broker, and it does not check live broker
+> state either. D8 remains **OPEN** until a protected shutdown cancellation is
+> designed and certified.
+
+> **How shutdown proceeds, and when it is finished.** `SIGTERM` / `Ctrl-C`
+> only *request* shutdown; the bot stops admitting work at once and its main
+> thread runs the cleanup. If cleanup cannot finish yet — the risk-off worker
+> is still running (an account read may be in flight), a protected liquidation
+> is still executing, or a component did not stop — the process **stays up**,
+> logs `CRITICAL SHUTDOWN INCOMPLETE … retrying every 5s`, keeps its journal and
+> its PID file (live mode; dry-run writes none), and retries until cleanup completes. That can take
+> indefinitely long: account reads have no proven time bound. Sending
+> `SIGTERM` again does not force an exit and does not delete the PID file.
+>
+> Shutdown is finished only when `System offline` is logged; the PID file is
+> then removed (only if it still names this process) and the process exits 0.
+> If the session ended because of a fatal error, the process still exits
+> **nonzero** after cleanup. A PID file left behind therefore means cleanup
+> was not confirmed — check `logs/main.log` and the broker.
+
+> **Do NOT use `kill -9` unless you accept losing orderly cleanup.** SIGKILL (or
+> any forced process death) runs no shutdown code: the snapshot may be stale,
+> in-memory state is lost, and the PID file is left behind. The next start
+> treats that file as **stale** when its PID is no longer running (a reused PID
+> can make it look live — verify by hand). The journal's lock is released by
+> the OS, and the next start's journal verification decides what is
+> outstanding. Orders are not cancelled on any path. If cleanup keeps logging
+> `SHUTDOWN INCOMPLETE`, read the reason it gives before forcing anything.
 
 ---
 
@@ -164,7 +205,7 @@ python main.py --mode live
 
 **Symptoms:** Repeated `api_retry` log entries; eventual `api_failure_shutdown`.
 
-**Behavior:** Automatic exponential backoff with 10 retry attempts. On final failure the bot performs a graceful shutdown (snapshot saved, open orders cancelled).
+**Behavior:** Automatic exponential backoff with 10 retry attempts. On final failure the bot performs a graceful shutdown (snapshot saved). **Open orders are NOT cancelled and positions are not closed** (D8-A containment, see §3) — check the broker separately once it is reachable.
 
 **Action:**
 1. Check Alpaca status: https://status.alpaca.markets

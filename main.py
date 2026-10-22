@@ -62,9 +62,25 @@ def write_pid_file(path: str) -> None:
     pid_path.write_text(str(os.getpid()), encoding="utf-8")
 
 
-def delete_pid_file(path: str) -> None:
-    """Remove the PID file at *path*, silently ignoring a missing file."""
-    Path(path).unlink(missing_ok=True)
+def release_pid_file(path: str, pid: int = None) -> bool:
+    """
+    Remove *path* ONLY if it still names this process. Returns whether it
+    was removed.
+
+    VERIFIED OWNERSHIP, NOT A BLIND UNLINK. A marker that now holds another
+    PID belongs to another process (a later start overwrote it) and is left
+    alone; so is an unreadable one. A missing file is simply not removed.
+    """
+    pid = os.getpid() if pid is None else pid
+    pid_path = Path(path)
+    try:
+        owner = int(pid_path.read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError, OSError):
+        return False
+    if owner != pid:
+        return False
+    pid_path.unlink(missing_ok=True)
+    return True
 
 
 def check_running_instance(pid_file: str) -> tuple[bool, int]:
@@ -99,20 +115,51 @@ def check_running_instance(pid_file: str) -> tuple[bool, int]:
         return (False, 0)
 
 
-def register_signal_handlers(orchestrator, pid_file: str, logger) -> None:
-    """Attach SIGINT and SIGTERM handlers that gracefully shut down the orchestrator."""
+def register_signal_handlers(orchestrator) -> None:
+    """
+    Attach SIGINT and SIGTERM handlers that REQUEST shutdown (D8-A).
+
+    A handler only calls `orchestrator.request_shutdown()`, which sets one
+    flag. It does no cleanup, no logging, no PID work and no `sys.exit`:
+    the main loop observes the request and the ONE cleanup owner
+    (`run_live`'s `finally`) does the work. A second signal during cleanup
+    is therefore a harmless no-op -- it cannot interrupt the owner, delete
+    the PID marker, or report success. Nothing here waits for anything.
+    """
 
     def _handler(signum, frame):
-        try:
-            logger.log_error("Shutdown signal received", {"signal": signum})
-        except Exception:
-            pass
-        orchestrator.shutdown()
-        delete_pid_file(pid_file)
-        sys.exit(0)
+        orchestrator.request_shutdown()
 
     signal.signal(signal.SIGINT, _handler)
     signal.signal(signal.SIGTERM, _handler)
+
+
+def run_live_process(orchestrator, *, dry_run: bool, show_dashboard: bool,
+                     pid_file: str = None) -> None:
+    """
+    Run a live or dry-run session and own its process-level exit.
+
+    `run_live` returns only after shutdown COMPLETED, or raises (startup
+    failure, a fatal runtime error re-raised after cleanup). Either way the
+    PID marker is released only when the orchestrator CONFIRMS cleanup and
+    the marker still names this process; otherwise it is kept, so an
+    incomplete shutdown is never presented as a clean exit. An original
+    error always propagates (nonzero exit, traceback intact) even when
+    cleanup itself succeeded.
+    """
+    try:
+        orchestrator.run_live(dry_run=dry_run, show_dashboard=show_dashboard)
+    finally:
+        if pid_file is not None:
+            if orchestrator.cleanup_confirmed():
+                release_pid_file(pid_file)
+            else:
+                print(
+                    f"WARNING: shutdown cleanup was not confirmed complete "
+                    f"(state={orchestrator.shutdown_state.value}); PID file "
+                    f"{pid_file} retained. Check logs/main.log and the broker.",
+                    file=sys.stderr,
+                )
 
 
 def print_banner(config: dict, mode: str, session_id: str) -> None:
@@ -177,7 +224,6 @@ if __name__ == "__main__":
     session_id = str(uuid.uuid4())
 
     orchestrator = Orchestrator(config=config, logger_instance=logger, session_id=session_id)
-    register_signal_handlers(orchestrator, config["system"]["pid_file"], logger)
 
     if args.mode == "live":
         is_running, pid = check_running_instance(config["system"]["pid_file"])
@@ -187,16 +233,17 @@ if __name__ == "__main__":
                 file=sys.stderr,
             )
             sys.exit(1)
+        register_signal_handlers(orchestrator)
         write_pid_file(config["system"]["pid_file"])
         print_banner(config, "LIVE", session_id)
-        try:
-            orchestrator.run_live(dry_run=False, show_dashboard=not args.no_dashboard)
-        finally:
-            delete_pid_file(config["system"]["pid_file"])
+        run_live_process(orchestrator, dry_run=False,
+                         show_dashboard=not args.no_dashboard,
+                         pid_file=config["system"]["pid_file"])
 
     elif args.mode == "dry-run":
+        register_signal_handlers(orchestrator)
         print_banner(config, "DRY RUN", session_id)
-        orchestrator.run_live(dry_run=True, show_dashboard=True)
+        run_live_process(orchestrator, dry_run=True, show_dashboard=True)
 
     elif args.mode == "backtest":
         orchestrator.run_backtest()

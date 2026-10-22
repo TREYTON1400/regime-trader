@@ -972,16 +972,18 @@ class TestShutdownOwnership:
 
     def test_26_runtime_closes_after_the_shutdown_cancel(self, monkeypatch):
         """
-        ORDERING IS THE SAFETY PROPERTY. `cancel_all_orders` is a real
-        broker mutation and `MutationRuntime.close()` waits for nothing, so
-        closing first would release the journal while a mutation it should
-        record was still in flight.
+        REWRITTEN FOR D8-A, ORDERING STILL PINNED. Shutdown no longer sends
+        a bulk cancel at all: the executor's `cancel_all_orders` is never
+        reached. What remains ordered is the operator warning, then the
+        runtime close -- and the close still happens.
         """
         order = []
         orc = self._live_orc(monkeypatch, order)
+        orc._warn_no_shutdown_cancellation = lambda: order.append(
+            "no_cancel_warning")
         orc.shutdown()
-        assert "cancel_all_orders" in order and "runtime.close" in order
-        assert order.index("cancel_all_orders") < order.index("runtime.close")
+        assert "cancel_all_orders" not in order
+        assert order.index("no_cancel_warning") < order.index("runtime.close")
         assert orc._mutation_runtime is None
 
     def test_27_runtime_closes_before_the_snapshot(self, monkeypatch):
@@ -1005,18 +1007,23 @@ class TestShutdownOwnership:
         assert orc._mutation_runtime is None
 
     def test_29_a_failing_cancel_cannot_skip_the_close(self, monkeypatch):
-        """The cancel is already guarded; prove the close still happens."""
+        """
+        REWRITTEN FOR D8-A. There is no cancel to fail any more: shutdown
+        must not touch the executor at all -- an executor that raises on
+        ANY attribute access is never reached -- and the close still runs.
+        """
         order = []
         orc = self._live_orc(monkeypatch, order)
 
         class _Exec:
-            def cancel_all_orders(self_inner):
-                order.append("cancel_attempt")
-                raise RuntimeError("cancel failed")
+            def __getattribute__(self_inner, name):
+                order.append("executor." + name)
+                raise RuntimeError("executor touched: %s" % name)
 
         orc.order_executor = _Exec()
         orc.shutdown()
-        assert order.index("cancel_attempt") < order.index("runtime.close")
+        assert not any(e.startswith("executor.") for e in order), order
+        assert "runtime.close" in order
         assert orc._mutation_runtime is None
 
     def test_30_double_shutdown_does_not_resurrect_the_runtime(self,

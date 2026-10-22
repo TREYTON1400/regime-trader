@@ -990,9 +990,10 @@ class TestMutationPathCensus:
             ("alpaca_client.py", "cancel_all_orders", "_mutate_once"),
             ("alpaca_client.py", "cancel_order", "_mutate_once"),
             ("alpaca_client.py", "liquidate_all", "_mutate_once"),
-            # reachable, exposure-REDUCING
-            ("orchestrator.py", "shutdown", "cancel_all_orders"),
-            ("order_executor.py", "cancel_all_orders", "cancel_all_orders"),
+            # D8-A REMOVED THE SHUTDOWN BULK CANCEL: `shutdown` no longer
+            # calls `cancel_all_orders`, and the executor route no longer
+            # names the client's bulk DELETE (it refuses unconditionally).
+            # Either reappearing fails here.
             # circuit-breaker L2-D2B: the ONE bulk-liquidation site is the
             # protected boundary's bound adapter. Exposure-REDUCING, behind
             # the boundary's lease, journalled PREPARED and outcome, and
@@ -1003,7 +1004,7 @@ class TestMutationPathCensus:
             ("orchestrator.py", "_on_bar", "submit_order"),
             ("orchestrator.py", "_on_crypto_bar", "submit_order"),
             # latent -- zero production callers
-            ("order_executor.py", "cancel_all", "cancel_all_orders"),
+            # D8-A: `cancel_all` raises on its own; it no longer delegates.
             # F17 RAW-CANCEL CONTAINMENT REMOVED TWO SITES HERE:
             # `cancel_order` and `cancel_order_by_id` no longer name
             # `_trading.cancel_order_by_id` -- both refuse unconditionally.
@@ -1023,6 +1024,10 @@ class TestShutdownIsNotStranded:
     D8 REMAINS SEPARATE DEBT, and this slice must not make it worse. The
     shutdown cancel-all is ungated, so a revoked authority cannot strand
     it -- proved structurally rather than by running teardown.
+
+    D8-A UPDATE: the bulk route is now RETIRED -- it refuses before any
+    gate or broker contact -- and shutdown no longer calls it. "Not
+    stranded" now means a halt cannot block teardown, which still holds.
     """
 
     def test_shutdown_cancel_all_does_not_pass_through_the_gate(self):
@@ -1037,15 +1042,24 @@ class TestShutdownIsNotStranded:
 
     def test_a_revoked_authority_still_permits_the_shutdown_cancel(self,
                                                                    runtime):
+        """
+        INVERTED FOR D8-A. There is no shutdown cancel left to strand: the
+        executor bulk routes refuse unconditionally -- revoked authority or
+        not -- and send nothing. Shutdown itself no longer calls them; that
+        it still completes under revoked authority is pinned in
+        tests/test_d8a_shutdown_containment.py.
+        """
+        from core.order_executor import LegacyBulkCancellationRefused
         client = _client(answer=ACK)
         ex = _executor(runtime, client)
         _reconcile(ex)
         assert runtime.mutation_authority.state is (
             MutationAuthorityState.REVOKED)
-        # It RAN -- that is the assertion. A halt must not strand cleanup.
-        before = client.mutate_calls
-        assert ex.cancel_all_orders() == 0
-        assert client.mutate_calls == before + 1
+        before = (client.mutate_calls, client.cancel_calls)
+        for route in ("cancel_all_orders", "cancel_all"):
+            with pytest.raises(LegacyBulkCancellationRefused):
+                getattr(ex, route)()
+        assert (client.mutate_calls, client.cancel_calls) == before
 
 
 class TestReadOnlyOperationsSurviveRevocation:

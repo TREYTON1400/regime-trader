@@ -389,13 +389,13 @@ The system is designed to recover gracefully:
 | PID file | Not deleted (stale PID remains) | Next startup detects stale PID; operator verifies no duplicate before proceeding |
 | Snapshot | May reflect state from last completed bar save | Atomic write (`rename()`) minimizes corruption; worst case: one bar of state lost |
 | Open positions | Alpaca holds positions regardless of bot state | `tracker.reconcile()` runs on startup; compares internal state vs Alpaca actual state |
-| Pending orders | Remain open in Alpaca | `cancel_all_orders()` is called during graceful shutdown; crash may leave orders open |
+| Pending orders | Remain open in Alpaca | Graceful shutdown does **not** cancel them either (D8-A temporary containment; D8 remains OPEN) — orders may remain working and may fill after shutdown |
 
 **On restart after a crash:**
 1. The stale PID file will be detected — verify no duplicate process is running before proceeding
 2. Reconciliation runs automatically and logs any discrepancies
 3. Review `logs/main.log` for the crash cause (look for `CRITICAL` or `EXCEPTION` entries)
-4. Review open orders in Alpaca dashboard and cancel any stale orders if needed
+4. Review open orders and positions in the Alpaca dashboard and cancel any stale orders if needed — after a crash **and** after a graceful shutdown, which cancels nothing
 
 ---
 

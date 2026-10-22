@@ -1035,11 +1035,21 @@ class TestRiskReductionUnblocked:
             assert forbidden not in names, forbidden
 
     def test_35_cancel_all_orders_available(self):
+        """
+        RETIRED (D8-A containment). The unjournalled bulk cancel refuses with
+        zero client contact, regardless of provenance -- it is not BLOCKED by
+        stale data, it is gone. There is no protected bulk replacement yet
+        (D8 remains OPEN); individual cancellation stays available through
+        `_protected_cancel` (test_34).
+        """
+        from core.order_executor import LegacyBulkCancellationRefused
         client = _broker_client()
         client.cancel_all_orders.return_value = 3
         ex = _executor(client)
-        assert ex.cancel_all_orders() == 3
-        assert client.cancel_all_orders.called
+        for route in ("cancel_all_orders", "cancel_all"):
+            with pytest.raises(LegacyBulkCancellationRefused):
+                getattr(ex, route)()
+        assert not client.cancel_all_orders.called
 
     def test_36_close_position_available(self):
         client = _broker_client()
@@ -1082,10 +1092,19 @@ class TestRiskReductionUnblocked:
             assert forbidden not in names, forbidden
 
     def test_39_shutdown_cancellation_available(self):
+        """
+        INVERTED FOR D8-A. Shutdown cancellation is deliberately NOT
+        available any more -- not because provenance blocks it, but because
+        the unjournalled route is retired. Even with arbitrarily stale data
+        the route refuses identically, so staleness cannot be what decides.
+        """
+        from core.order_executor import LegacyBulkCancellationRefused
         client = _broker_client()
         client.cancel_all_orders.return_value = 2
         ex = _executor(client, now=datetime(2030, 1, 1, tzinfo=UTC))
-        assert ex.cancel_all_orders() == 2
+        with pytest.raises(LegacyBulkCancellationRefused):
+            ex.cancel_all_orders()
+        assert not client.cancel_all_orders.called
 
     def test_sell_side_trade_signal_is_not_gated(self):
         """
@@ -1264,7 +1283,10 @@ class TestDryRunInteraction:
         # FOURTEEN SINCE F17 RAW-CANCEL CONTAINMENT: `cancel_order` and
         # `cancel_order_by_id` left the ring for the same reason -- they
         # refuse unconditionally, in every mode, before any contact.
-        assert len(gated) == 14, sorted(gated)
+        # THIRTEEN SINCE D8-A: `cancel_all_orders` left the ring too -- it
+        # refuses unconditionally, in every mode, before any contact.
+        assert len(gated) == 13, sorted(gated)
+        assert "cancel_all_orders" not in gated, sorted(gated)
         assert "close_all_positions" not in gated, sorted(gated)
         assert "cancel_order" not in gated, sorted(gated)
         assert "cancel_order_by_id" not in gated, sorted(gated)

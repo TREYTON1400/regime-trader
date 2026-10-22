@@ -693,12 +693,27 @@ class TestShutdown:
         assert orchestrator._shutdown_requested is True
 
     def test_shutdown_idempotent(self, orchestrator):
-        orchestrator._shutdown_requested = True
+        """
+        REWRITTEN FOR THE D8-A RETRY CORRECTION. Idempotency is now keyed on
+        COMPLETION, not on the admission flag: forging
+        `_shutdown_requested = True` no longer means "already shut down",
+        because a refused shutdown leaves exactly that state and must stay
+        retryable. A COMPLETED shutdown is still a no-op: the second call
+        tears nothing down again and finalizes nothing again.
+        """
         orchestrator.dashboard = MagicMock()
+        orchestrator.market_data = None
+        orchestrator.tracker = None
 
-        orchestrator.shutdown()
+        with patch.object(orchestrator, "_save_snapshot") as snap, \
+                patch.object(orchestrator, "_print_session_summary") as summ:
+            orchestrator.shutdown()
+            orchestrator.shutdown()
 
-        orchestrator.dashboard.stop.assert_not_called()
+        orchestrator.dashboard.stop.assert_called_once()
+        snap.assert_called_once()
+        summ.assert_called_once()
+        assert orchestrator._shutdown_requested is True
 
     def test_shutdown_does_not_close_positions(self, orchestrator):
         orchestrator.dashboard = None
@@ -713,18 +728,49 @@ class TestShutdown:
 
         orchestrator.order_executor.close_all_positions.assert_not_called()
 
-    def test_shutdown_cancels_pending_orders(self, orchestrator):
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_shutdown_cancels_pending_orders(self, orchestrator, caplog,
+                                             dry_run):
+        """
+        INVERTED, NOT DELETED (D8-A containment). Shutdown used to call the
+        executor's unjournalled bulk cancel and log its count. It now makes
+        NO executor or broker mutation call at all, logs no cancellation
+        count, and says plainly what it did not do.
+        """
         orchestrator.dashboard = None
         orchestrator.market_data = None
         orchestrator.tracker = None
+        orchestrator._dry_run = dry_run
         orchestrator.order_executor = MagicMock()
         orchestrator.order_executor.cancel_all_orders.return_value = 3
 
-        with patch.object(orchestrator, "_save_snapshot"):
-            with patch.object(orchestrator, "_print_session_summary"):
-                orchestrator.shutdown()
+        with patch.object(orchestrator, "_save_snapshot"), \
+                patch.object(orchestrator, "_print_session_summary"), \
+                caplog.at_level("INFO"):
+            orchestrator.shutdown()
 
-        orchestrator.order_executor.cancel_all_orders.assert_called_once()
+        for name in ("cancel_all_orders", "cancel_all", "cancel_order",
+                     "cancel_order_by_id", "close_all_positions",
+                     "close_position", "liquidate_all"):
+            getattr(orchestrator.order_executor, name).assert_not_called()
+        assert "Cancelled" not in caplog.text
+        assert "pending orders on shutdown" not in caplog.text
+        if dry_run:
+            assert "[DRY RUN] Shutdown performed no broker cancellation" \
+                in caplog.text
+            assert "was not checked" in caplog.text
+            assert "SHUTDOWN: automatic broker cancellation" not in caplog.text
+        else:
+            warn = [r for r in caplog.records
+                    if "SHUTDOWN: automatic broker cancellation was NOT "
+                       "performed" in r.getMessage()]
+            assert len(warn) == 1 and warn[0].levelname == "WARNING"
+            text = warn[0].getMessage()
+            for phrase in ("may remain at the broker", "may fill after "
+                           "shutdown", "positions were not closed",
+                           "Check broker orders and positions separately",
+                           "D8 remains OPEN"):
+                assert phrase in text, phrase
 
     def test_shutdown_saves_snapshot(self, orchestrator):
         orchestrator.dashboard = None
@@ -820,8 +866,11 @@ class TestRiskWorkerRuntimeCloseBarrier:
         assert runtime.close.call_count == 0
         assert "close" not in events
         assert orchestrator._mutation_runtime is runtime
-        # the exposure-reducing cancel still ran while the journal was open
-        orchestrator.order_executor.cancel_all_orders.assert_called_once()
+        # D8-A: shutdown sends no cancellation even while the journal is
+        # still open; the operator warning was still emitted.
+        orchestrator.order_executor.cancel_all_orders.assert_not_called()
+        assert "SHUTDOWN: automatic broker cancellation was NOT performed" \
+            in caplog.text
         assert "System offline" not in caplog.text
         assert any(r.levelname == "CRITICAL" for r in caplog.records)
 
