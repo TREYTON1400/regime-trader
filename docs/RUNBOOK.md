@@ -119,7 +119,9 @@ python main.py --mode status   # should report "no snapshot" or show stale times
 > only *request* shutdown; the bot stops admitting work at once and its main
 > thread runs the cleanup. If cleanup cannot finish yet — the risk-off worker
 > is still running (an account read may be in flight), a protected liquidation
-> is still executing, or a component did not stop — the process **stays up**,
+> is still executing (an enforced guard; liquidation is not wired into
+> production today, so this case does not arise in normal operation), or a
+> component did not stop — the process **stays up**,
 > logs `CRITICAL SHUTDOWN INCOMPLETE … retrying every 5s`, keeps its journal and
 > its PID file (live mode; dry-run writes none), and retries until cleanup completes. That can take
 > indefinitely long: account reads have no proven time bound. Sending
@@ -156,6 +158,8 @@ The circuit breaker tripped due to intraday or weekly loss thresholds.
   tail -f logs/main.log | python -m json.tool
   ```
 - The bot continues running but issues no new orders while halted
+- **Positions are not closed automatically.** A halt performs no liquidation in this build; existing
+  positions and any working orders stay as they are. Review them in the Alpaca dashboard.
 
 ---
 
@@ -621,12 +625,14 @@ SELL:  no quote fetched, no gate, no network
 The SELL bypass is a safety property, not a shortcut: **a bad feed or a wide market must never
 trap the system in exposure it is trying to reduce.** It is sound only because the strategy is
 long-only (`Direction` is `LONG` or `FLAT`), so a sell can never be opening a position. It matches
-the R2-A3 backstop, which is likewise BUY-only, and `execute_rebalance`, which drops buy legs while
-keeping sell legs.
+the R2-A3 backstop, which is likewise BUY-only.
 
-Also unaffected, and deliberately so: trailing-stop tightening, `close_position`,
-`close_all_positions`, and the circuit-breaker liquidation path. None of these route through the
-risk chain, so the gate cannot reach them.
+Also outside the gate: trailing-stop tightening, which is local bookkeeping only and sends no broker
+order. The executor routes `close_position`, `close_all_positions` and `execute_rebalance` are
+**retired** — they refuse immediately (`LegacySubmissionRefused` / `LegacyLiquidationRefused`) and
+never reach the broker — and no automatic circuit-breaker liquidation runs in this build. There is
+currently **no supported in-app way to close a position**; do not improvise one through
+`submit_order`. Close positions, if needed, in the Alpaca dashboard.
 
 ### Thresholds
 
@@ -747,8 +753,8 @@ crypto holdings until the config is fixed.
 ### Initial BUY quote-evidence invariant (R2-B4)
 
 The production initial BUY limit is the **validated decision-time ask, verbatim** (`signal.ask`).
-Production **SELL** and the bracket path still use `entry_price ± limit_order_offset_pct`; the offset
-no longer prices BUYs.
+Production **SELL** still uses `entry_price × (1 - limit_order_offset_pct)`; the offset no longer
+prices BUYs. (The bracket path that also used it is retired.)
 
 If an approved BUY reaches the executor with unusable stored quote evidence, it is **refused with
 zero submissions**. These are **internal invariant violations, not market conditions** — B2 proves

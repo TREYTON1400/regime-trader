@@ -187,7 +187,9 @@ Current known findings, by their identifiers in `docs/AUDIT-2026-09-08.md`:
 - ~~F15 — `_with_retry` permanent-4xx classification~~ — **RESOLVED** `ea1a2a7`
 - F17 (Medium, provisional) — broker mutation retries lack idempotency protection
 - F12 (Medium) — backtest / live allocation equivalence
-- F13 (Medium, latent) — `close_position` crypto symbol form
+- F13 (Medium, latent) — `close_position` crypto symbol form. The executor route was retired in
+  `df2721c` (it now refuses immediately), so the defect is unreachable but **not repaired**; F13
+  remains OPEN, and no supported executor per-position close exists
 - ~~F16 — `get_order_history` returns open orders, not history~~ — **RESOLVED** `3387b38`
   (historical query semantics only; the deferred startup sweep below and F17's reconciliation
   dependency are unaffected)
@@ -271,6 +273,13 @@ Before any future live decision, verify the operator can:
 - identify broker connectivity failure
 
 Document the emergency shutdown procedure in the RUNBOOK.
+
+Current state (2026-10-22), recorded so this checklist is not read as already satisfied: the
+application has **no** supported in-app way to cancel outstanding orders in bulk or to close
+positions. The executor's bulk-cancellation, per-position close and liquidation routes are retired
+and refuse; shutdown cancels nothing, so working orders may remain and fill; positions are not
+closed automatically; and liquidation/recovery are not wired into production. D8 remains OPEN
+until a protected cancellation replacement exists.
 
 ---
 

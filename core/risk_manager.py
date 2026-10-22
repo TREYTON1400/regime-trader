@@ -687,10 +687,12 @@ class RiskManager:
         # the opposite of a safety property.
         #
         # This is the same discrimination the repository already makes at the
-        # execution boundary: OrderExecutor.submit_order and
-        # _submit_market_retry apply the R2-A3 freshness backstop on the BUY
-        # side only, and execute_rebalance drops buy legs while keeping sell
-        # legs. B2b reuses that rule rather than inventing a second one.
+        # execution boundary: OrderExecutor.submit_order and the bounded BUY
+        # retry (_submit_bounded_retry) apply the R2-A3 freshness backstop on
+        # the BUY side only, the unpriced _submit_market_retry is SELL-only
+        # and refuses a BUY outright, and execute_rebalance dropped buy legs
+        # while keeping sell legs before it was retired. B2b reuses that rule
+        # rather than inventing a second one.
         if str(getattr(signal, "side", "")).lower() == "buy":
             gate = self._quote_and_spread_gate(signal, cb.status)
             if gate is not None:

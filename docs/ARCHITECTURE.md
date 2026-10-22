@@ -42,8 +42,8 @@ The system is long-only by design. The edge is in avoiding large drawdowns by re
 │         ↓                                                        │
 │  ┌──────────────┐  ┌──────────────┐  ┌────────────────────┐    │
 │  │OrderExecutor │  │PositionTrack │  │   CircuitBreaker   │    │
-│  │(limit/bracket│  │ (WebSocket   │  │  (6-state machine) │    │
-│  │  orders)     │  │  fill feed)  │  │                    │    │
+│  │ (protected   │  │ (WebSocket   │  │  (6-state machine) │    │
+│  │ limit submit)│  │  fill feed)  │  │                    │    │
 │  └──────────────┘  └──────────────┘  └────────────────────┘    │
 └─────────────────────────────────────────────────────────────────┘
            ↕                                     ↕
@@ -240,7 +240,7 @@ A six-state severity machine integrated into `RiskManager`. Severity can only es
 
 ### 6. OrderExecutor (`core/order_executor.py`)
 
-Handles all order creation, submission, modification, and cancellation. Only receives signals pre-approved by `RiskManager`.
+Handles protected order submission, retry reconciliation with protected cancellation, and local trailing-stop bookkeeping; legacy routes are retired (see *Retired executor routes* below). Only receives signals pre-approved by `RiskManager`.
 
 **Limit order flow.** Orders are submitted as limit orders. The two sides are priced from
 **different evidence**, and since R2-B4 that asymmetry is deliberate:
@@ -249,18 +249,49 @@ Handles all order creation, submission, modification, and cancellation. Only rec
 |---|---|---|
 | **Production BUY** (`submit_order`) | `signal.ask`, **verbatim** | The B1/B2-validated **decision-time quote** |
 | **Production SELL** (`submit_order`) | `entry_price × (1 - limit_order_offset_pct)` | The daily **bar close** |
-| **Bracket** (`submit_bracket_order`, no production caller) | `entry_price × (1 ± limit_order_offset_pct)` | The daily **bar close** |
 
 `limit_order_offset_pct` (0.1%) therefore no longer prices production BUYs. If the order is not
 filled within `order_timeout_seconds` (30s) it is cancelled, order state is reconciled (R2-B3a), and
 at most **one** bounded retry follows — priced from a **new** validated quote for BUY (R2-B3b), or
 as a market order for SELL.
 
-**Bracket orders.** For new entries, the executor submits bracket orders (limit entry + stop-loss leg + take-profit leg) using Alpaca's `OrderClass.BRACKET`. The take-profit is set at `entry + rr_ratio × |entry - stop|` (default 2×R).
+**No bracket orders.** Production entries are plain limit orders sent through the protected
+`submit_order` path. No venue stop-loss or take-profit leg is placed. The former
+`submit_bracket_order` route is retired (see *Retired executor routes* below).
 
-**Trailing stop management.** The orchestrator calls `modify_stop()` each bar to tighten trailing stops. The executor only submits a modification if the new stop is strictly higher than the current stop (tighten-only invariant). Widening stops is never allowed.
+**Trailing stop management.** The orchestrator calls `modify_stop()` each bar to tighten trailing stops. The new stop is accepted only if it is strictly higher than the current one (tighten-only invariant); widening is never allowed. Since the trailing-stop replacement was retired, `modify_stop()` updates the **local order record only** — it sends no broker modification, so the stop is not broker-enforced and does not survive a restart.
 
 **Order record lifecycle.** Each order is tracked in an `OrderRecord` dataclass with fields: order_id, symbol, side, qty, status, submitted_at, filled_at, filled_avg_price, error. Status transitions: PENDING → SUBMITTED → FILLED / CANCELLED / FAILED.
+
+**Retired executor routes (as of 2026-10-22).** These `OrderExecutor` methods keep their
+signatures but refuse immediately, in every mode (dry-run, paper, live; allowed or revoked
+authority). They read no position, submit nothing, poll nothing, cancel nothing, and do not
+reroute to `submit_order` or to any protected boundary.
+
+| Executor method | Raises | Retired in |
+|---|---|---|
+| `submit_bracket_order`, `submit_market_order`, `submit_limit_order`, `execute_rebalance` | `LegacySubmissionRefused` | F17 legacy-submission containment (`531a9d2`) |
+| `close_position` (per-position close) | `LegacySubmissionRefused` | F17 close-position containment (`df2721c`) |
+| `close_all_positions` (bulk liquidation wrapper) | `LegacyLiquidationRefused` | circuit-breaker L2-D2B |
+| `cancel_all_orders`, `cancel_all` (bulk cancellation) | `LegacyBulkCancellationRefused` | D8-A |
+| `cancel_order`, `cancel_order_by_id` (raw individual cancellation) | `LegacyCancellationRefused` | F17 raw-cancel containment |
+
+This is about the **executor** methods only. The similarly named SDK and client methods
+(`TradingClient.close_position`, `TradingClient.close_all_positions`,
+`AlpacaClient.cancel_all_orders`, `AlpacaClient.liquidate_all`) still exist; the executor no
+longer calls them. `AlpacaClient.liquidate_all` is reached only through the protected
+`LiquidationBoundary`, which has no production caller.
+
+What remains supported is the protected `submit_order` path, with its protected retries and
+protected individual cancellation during retry reconciliation. Consequences for operators:
+
+- **No supported executor per-position close exists.** `IntentKind.CLOSE` remains in the order
+  identity vocabulary so historical journals keep decoding and a future protected close can use
+  it; its presence does **not** mean a protected close is implemented.
+- **Positions are not closed automatically** — not on a circuit-breaker halt and not on shutdown.
+- **Shutdown cancels nothing.** Working orders may remain at the broker and may fill (D8 remains
+  OPEN until a protected cancellation replacement exists).
+- **Liquidation and recovery are not wired into production.**
 
 ---
 
@@ -339,7 +370,7 @@ Each iteration is triggered by a WebSocket bar event for the primary symbol. All
 5. `StrategyOrchestrator.compute_allocation()` maps regime to target weights
 6. For each symbol with weight drift > `rebalance_threshold`: build a `TradeSignal`, run all 15 risk checks, submit approved orders via `OrderExecutor`
 7. Update trailing stops via `_update_trailing_stops()` — tighten-only, ATR multiplier varies by regime vol tier
-8. Compute daily/weekly/peak drawdown figures and call `CircuitBreaker.evaluate()`; if newly halted, close all positions
+8. Report a circuit-breaker halt once (observation only). The risk-off worker is the sole breaker evaluator; a halt blocks new strategy exposure, and **no positions are closed** — there is no automatic liquidation in this build
 9. If today is `retrain_day` and not already retrained today: start background retrain thread
 10. Write atomic snapshot to `state_snapshot.json` (write-to-.tmp then rename)
 11. Push updated state to `TerminalDashboard`
@@ -644,8 +675,8 @@ threshold would be this rule with every number halved.
 Side *will* matter in R2-B2b, but only for **whether the gate applies** — BUY / new exposure is
 gated, SELL / reduction bypasses it, so bad market data can never trap the bot in a position. This
 follows the precedent already set by the R2-A3 backstop in `OrderExecutor.submit_order`, which is
-likewise BUY-only, and by `execute_rebalance`, which drops buy legs and keeps sell legs. Side never
-changes what the threshold *is*.
+likewise BUY-only (and by `execute_rebalance`, which dropped buy legs and kept sell legs before it
+was retired). Side never changes what the threshold *is*.
 
 ### Two asset classes, two different kinds of claim
 
@@ -840,9 +871,9 @@ is the one an operator must act on:
 | BUY / new or increased exposure | **Yes** |
 | SELL / reduction | No — and no quote is fetched at all |
 | Trailing-stop tightening (`modify_stop`) | No — never routes through the risk chain |
-| `close_position` / `close_all_positions` | No |
-| Circuit-breaker liquidation | No |
-| `execute_rebalance` sell legs | No — buy legs drop, sell legs proceed (R2-A3) |
+| `close_position` / `close_all_positions` | Not applicable — both executor routes are retired and refuse before any contact |
+| Circuit-breaker liquidation | Not applicable — no automatic liquidation runs; the protected boundary has no production caller |
+| `execute_rebalance` | Not applicable — retired; refuses before any contact |
 
 Sound **only** because the strategy is long-only: `regime_strategies.Direction` has `LONG` and
 `FLAT` and no `SHORT`, so `side == "sell"` can never be opening a position. That assumption is

@@ -362,7 +362,7 @@ regime-trader/
 │   ├── feature_engineering.py  # 14 OHLCV features, 252-bar rolling z-score
 │   ├── regime_strategies.py    # Strategy tiers mapped by volatility rank
 │   ├── risk_manager.py         # Validation chain + CircuitBreaker
-│   ├── order_executor.py       # Limit/bracket orders, timeout-cancel-retry
+│   ├── order_executor.py       # Protected limit-order submit, timeout-cancel-retry
 │   ├── position_tracker.py     # REST sync + WebSocket fill updates
 │   ├── alpaca_client.py        # Alpaca REST + WebSocket wrapper
 │   ├── market_data.py          # Bar subscription and historical fetch

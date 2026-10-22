@@ -1,6 +1,8 @@
 """
 order_executor.py
-Handles order creation, submission, modification, and cancellation.
+Handles protected order submission, retry reconciliation with protected
+cancellation, and local trailing-stop bookkeeping. Legacy submission, close,
+liquidation and raw cancellation routes are retired and refuse.
 All orders must be pre-approved by RiskManager before reaching this module.
 """
 
@@ -323,7 +325,7 @@ class OrderRecord:
 
 @dataclass
 class FillResult:
-    """Result returned to the caller after submit_order / submit_bracket_order."""
+    """Result returned to the caller after submit_order."""
     trade_id: str
     order_record: OrderRecord
     success: bool
@@ -420,9 +422,11 @@ class OrderExecutor:
     Submits, tracks, and cancels orders via AlpacaClient.
     Enforces that every signal-driven order has a valid RiskDecision approval.
 
-    execute_rebalance() computes the delta between current and target weights,
-    determines buy/sell order sizes, and submits them in a safe sequence
-    (sells before buys to free up buying power).
+    The only supported order route is the protected `submit_order` path
+    (with its protected retries and protected cancellation). The legacy
+    bracket, market, limit, rebalance and per-position-close routes, the
+    bulk liquidation wrapper and the raw cancellation routes are retired:
+    each refuses immediately and reaches nothing.
 
     RETRY SAFETY (R2-B3a + R2-B3b):
 
@@ -1503,8 +1507,8 @@ class OrderExecutor:
         risks holding exposure, while selling blind risks manufacturing a
         position class the strategy cannot reason about.
 
-        Read-only. `close_position` and `close_all_positions` are untouched
-        and remain position-based, so neither can oversell.
+        Read-only. `close_position` and `close_all_positions` are retired and
+        refuse before any read or send, so neither can oversell.
 
         BROKER IDENTITY, NOT DOMAIN IDENTITY (R2-B7). *symbol* arrives as the
         CANONICAL tradable symbol -- the caller passes `signal.symbol` -- and
@@ -2263,13 +2267,13 @@ class OrderExecutor:
 
         NOT THE PRODUCTION BUY RULE. Since R2-B4 the production initial BUY
         is priced by `_initial_buy_limit_from_evidence` -- the validated
-        decision-time ask, verbatim. This method's remaining callers are:
+        decision-time ask, verbatim. This method's remaining caller is:
 
           * `submit_order`, SELL side only. SELL bypasses B2 and so has no
             validated quote to price from.
-          * `submit_bracket_order`, BOTH sides. That method has no production
-            caller, so its BUY branch is why this stays generic rather than
-            becoming SELL-only.
+
+        `submit_bracket_order` also used it, on BOTH sides, before that route
+        was retired; the BUY branch is kept unchanged rather than narrowed.
 
         NO CLAIM OF IMMEDIATE EXECUTABILITY. The previous docstring said this
         made an order "likely to fill immediately", and measurement falsified
