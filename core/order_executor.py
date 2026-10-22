@@ -132,8 +132,8 @@ class LegacyLiquidationRefused(RuntimeError):
 class LegacySubmissionRefused(RuntimeError):
     """
     A retired legacy submission route was called (bracket, backward-compat
-    market or limit order, or rebalance). Nothing was sent: new orders go
-    only through the protected `submit_order` path.
+    market or limit order, rebalance, or per-position close). Nothing was
+    sent: new orders go only through the protected `submit_order` path.
     """
 
 
@@ -2132,139 +2132,29 @@ class OrderExecutor:
 
     def close_position(self, symbol: str, reason: str = "manual") -> FillResult:
         """
-        Close the entire open position for *symbol* with a market order.
+        RETIRED (F17 close-position containment): refuses unconditionally.
 
-        Args:
-            symbol: Ticker symbol.
-            reason: Human-readable reason logged alongside the closure.
+        This route closed a position outside the reviewed boundaries. It read
+        the position with `get_position`, built a `MarketOrderRequest` with no
+        client-order identity, and sent it through `_mutate_once` with no
+        durable intent, no lease and no permit. Any exception -- including
+        one where the venue may already have accepted the order -- was
+        recorded as FAILED instead of being retained as debt.
 
-        Returns:
-            FillResult indicating success or failure.
+        It has no production caller. It refuses at entry in EVERY mode --
+        dry-run, PAPER, LIVE, allowed or revoked authority -- before reading
+        its arguments and before the dry-run gate, any client or SDK access,
+        position read, identity generation, order-log change, trade log,
+        lease, permit, authority or journal access, fill wait or
+        cancellation. It is NOT rerouted to `submit_order` or to the
+        protected liquidation boundary, and it never returns a result.
+
+        Raises:
+            LegacySubmissionRefused: always. Nothing was sent.
         """
-        self._refuse_if_dry_run("close_position", f"{symbol} (reason={reason})")
-
-        position = self._client.get_position(symbol)
-        if position is None:
-            trade_id = self._generate_trade_id()
-            empty_record = OrderRecord(
-                trade_id=trade_id,
-                symbol=symbol,
-                side="sell",
-                order_type="market",
-                qty=0.0,
-                limit_price=None,
-                stop_loss=0.0,
-                take_profit=None,
-                submitted_at=datetime.utcnow(),
-                filled_at=None,
-                filled_qty=0.0,
-                filled_avg_price=0.0,
-                status=OrderStatus.FAILED,
-                alpaca_order_id=None,
-                regime_at_entry="",
-                confidence_at_entry=0.0,
-                risk_decision_id="",
-                error="no position",
-            )
-            return FillResult(
-                trade_id=trade_id,
-                order_record=empty_record,
-                success=False,
-                message="no position",
-            )
-
-        # Determine closing side
-        is_long = position.side.lower() in ("long", "buy")
-        close_side = alpaca_OrderSide.SELL if is_long else alpaca_OrderSide.BUY
-        close_side_str = "sell" if is_long else "buy"
-        qty = abs(position.qty)
-
-        trade_id = self._generate_trade_id()
-        order_req = MarketOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=close_side,
-            time_in_force=self._time_in_force_for(symbol),
-        )
-
-        try:
-            order = self._client._mutate_once(
-                self._client._trading.submit_order,
-                order_data=order_req,
-            )
-        except Exception as exc:
-            record = OrderRecord(
-                trade_id=trade_id,
-                symbol=symbol,
-                side=close_side_str,
-                order_type="market",
-                qty=qty,
-                limit_price=None,
-                stop_loss=0.0,
-                take_profit=None,
-                submitted_at=datetime.utcnow(),
-                filled_at=None,
-                filled_qty=0.0,
-                filled_avg_price=0.0,
-                status=OrderStatus.FAILED,
-                alpaca_order_id=None,
-                regime_at_entry="",
-                confidence_at_entry=0.0,
-                risk_decision_id="",
-                error=str(exc),
-            )
-            self._order_log[trade_id] = record
-            if self._logger:
-                self._logger.log_error(
-                    f"close_position failed for {symbol} (reason={reason}): {exc}"
-                )
-            return FillResult(
-                trade_id=trade_id,
-                order_record=record,
-                success=False,
-                message=str(exc),
-            )
-
-        alpaca_id = str(order.id)
-        record = OrderRecord(
-            trade_id=trade_id,
-            symbol=symbol,
-            side=close_side_str,
-            order_type="market",
-            qty=qty,
-            limit_price=None,
-            stop_loss=0.0,
-            take_profit=None,
-            submitted_at=datetime.utcnow(),
-            filled_at=None,
-            filled_qty=0.0,
-            filled_avg_price=0.0,
-            status=OrderStatus.SUBMITTED,
-            alpaca_order_id=alpaca_id,
-            regime_at_entry="",
-            confidence_at_entry=0.0,
-            risk_decision_id="",
-        )
-        self._order_log[trade_id] = record
-
-        if self._logger:
-            self._logger.log_trade(
-                f"close_position: {symbol} qty={qty} side={close_side_str} reason={reason}"
-            )
-
-        final_status = self._poll_for_fill(alpaca_id, timeout_seconds=60)
-
-        if final_status == OrderStatus.FILLED:
-            return self._finalize_fill(record, alpaca_id, success=True,
-                                       message=f"position closed ({reason})")
-
-        record.status = final_status
-        return FillResult(
-            trade_id=trade_id,
-            order_record=record,
-            success=False,
-            message=f"close_position: fill not confirmed within 60s (reason={reason})",
-        )
+        raise LegacySubmissionRefused(
+            "OrderExecutor.close_position is retired; new orders go only "
+            "through the protected submit_order path. Nothing was sent.")
 
     def close_all_positions(self, reason: str = "circuit_breaker") -> tuple:
         """

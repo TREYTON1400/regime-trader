@@ -90,7 +90,9 @@ MUTATION_BOUNDARIES = (
     # no longer cause a broker mutation in ANY mode -- each refuses with
     # `LegacyCancellationRefused` before touching anything, so they are not
     # dry-run-gated boundaries but retired ones. Pinned separately below.
-    "close_position",
+    # `close_position` LEFT THIS INVENTORY IN F17 CLOSE-POSITION CONTAINMENT
+    # for the same reason: it refuses with `LegacySubmissionRefused` in every
+    # mode before the dry-run gate or any contact. Pinned separately below.
     # `close_all_positions` LEFT THIS INVENTORY IN CIRCUIT-BREAKER L2-D2B: it
     # no longer causes a broker mutation in ANY mode -- it refuses with
     # `LegacyLiquidationRefused` before touching the client, so it is not a
@@ -430,11 +432,26 @@ class TestRefusalPrecedesPreparatoryReads:
     """
 
     def test_close_position_refuses_before_get_position(self):
-        client = _broker_client()
-        ex = _executor(dry_run=True, client=client)
-        with pytest.raises(DryRunMutationError):
-            ex.close_position("SPY", reason="test")
-        assert not client.get_position.called, "queried the position anyway"
+        """
+        INVERTED, NOT DELETED (F17 close-position containment). The refusal
+        is no longer the dry-run gate but an unconditional one, in both
+        modes, and it still precedes the position read -- and the gate
+        itself, so no dry-run CRITICAL is emitted.
+        """
+        from core.order_executor import LegacySubmissionRefused
+        for dry_run in (True, False):
+            client = _broker_client()
+            log = MagicMock(name="TradeLogger")
+            ex = _executor(dry_run=dry_run, client=client, logger=log)
+            log_before = dict(ex._order_log)
+            with pytest.raises(LegacySubmissionRefused):
+                ex.close_position("SPY", reason="test")
+            assert not client.get_position.called, "queried the position anyway"
+            assert _mutation_calls(client) == []
+            assert not client._trading.get_order_by_id.called
+            assert not log.critical.called, "reached the dry-run gate"
+            assert not log.log_trade.called
+            assert ex._order_log == log_before
 
     def test_close_all_positions_refuses_before_get_positions(self):
         """
@@ -469,9 +486,13 @@ class TestRefusalPrecedesPreparatoryReads:
 
     @pytest.mark.parametrize("method", ["submit_bracket_order",
                                         "submit_market_order",
-                                        "submit_limit_order"])
+                                        "submit_limit_order",
+                                        "close_position"])
     def test_retired_submission_routes_refuse_before_any_read(self, method):
-        """RETIRED (F17 legacy-submission containment), in both modes."""
+        """
+        RETIRED (F17 legacy-submission containment), in both modes.
+        `close_position` joined in F17 close-position containment.
+        """
         from core.order_executor import LegacySubmissionRefused
         for dry_run in (True, False):
             client = _broker_client()
@@ -679,18 +700,42 @@ class TestObservability:
         assert any(r.levelno == logging.CRITICAL for r in caplog.records)
 
     def test_message_states_dry_run_and_no_broker_call(self, caplog):
-        ex = _executor(dry_run=True, logger=None)
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client, logger=None)
         # D8-A: `cancel_all_orders` is retired and reaches no dry-run gate,
         # so the gate's message is exercised through a still-gated
         # boundary instead.
+        # F17 CLOSE-POSITION CONTAINMENT: `close_position`, the boundary
+        # this used, is retired too. The protected `submit_order` entry is
+        # gated and stays gated, so the message is exercised there.
         with caplog.at_level(logging.CRITICAL, logger="core.order_executor"):
             with pytest.raises(DryRunMutationError):
-                ex.close_position("SPY", reason="test")
+                ex.submit_order(_signal(), _decision(), intent=entry_intent())
         text = caplog.text
         assert "[DRY RUN]" in text
-        assert "close_position" in text
+        assert "submit_order" in text
         assert "OrderExecutor boundary" in text
         assert "no broker call was made" in text
+        assert _mutation_calls(client) == []
+
+    def test_retired_close_refuses_before_the_dry_run_gate(self, caplog):
+        """
+        F17 close-position containment: under dry-run the retired close
+        raises `LegacySubmissionRefused`, not `DryRunMutationError`, and
+        the gate's CRITICAL record is never written -- the refusal comes
+        first.
+        """
+        from core.order_executor import LegacySubmissionRefused
+        client = _broker_client()
+        ex = _executor(dry_run=True, client=client, logger=None)
+        with caplog.at_level(logging.DEBUG, logger="core.order_executor"):
+            with pytest.raises(LegacySubmissionRefused) as info:
+                ex.close_position("SPY", reason="test")
+        assert not isinstance(info.value, DryRunMutationError)
+        assert "[DRY RUN]" not in caplog.text
+        assert caplog.records == []
+        assert _mutation_calls(client) == []
+        assert not client.get_position.called
 
     def test_message_carries_no_credentials(self, caplog):
         ex = _executor(dry_run=True, logger=None)
@@ -872,10 +917,20 @@ class TestLiveModeUnaffected:
         assert not client._mutate_once.called
 
     def test_live_close_position_reaches_broker(self):
+        """
+        INVERTED, NOT DELETED (F17 close-position containment). The live
+        positive control for the raw per-position close: an armed live
+        executor no longer reaches the broker, reads the position, or
+        returns a result.
+        """
+        from core.order_executor import LegacySubmissionRefused
         client = _broker_client()
         ex = _executor(dry_run=False, client=client)
-        ex.close_position("SPY", reason="manual")
-        assert client._trading.submit_order.called
+        with pytest.raises(LegacySubmissionRefused):
+            ex.close_position("SPY", reason="manual")
+        assert not client._trading.submit_order.called
+        assert not client._mutate_once.called
+        assert not client.get_position.called
 
     def test_live_execute_rebalance_reaches_broker(self):
         """
@@ -1220,9 +1275,16 @@ class TestSurfaceIsComplete:
         # stopped naming a broker mutator: each refuses unconditionally. What
         # remains is exactly the protected send, the protected cancel and the
         # per-position close. Pinned below so a restored raw route fails here.
-        assert len(derived) == 3, f"detector found {len(derived)} boundaries"
-        assert set(derived) == {"_protected_submit", "_protected_cancel",
-                                "close_position"}, sorted(derived)
+        # TWO SINCE F17 CLOSE-POSITION CONTAINMENT. `close_position` stopped
+        # naming `_mutate_once`/`_trading.submit_order`: it refuses
+        # unconditionally. What remains is exactly the protected send and
+        # the protected cancel. Pinned below so a restored raw close fails.
+        assert len(derived) == 2, f"detector found {len(derived)} boundaries"
+        assert set(derived) == {"_protected_submit",
+                                "_protected_cancel"}, sorted(derived)
+        assert "close_position" not in derived, (
+            "close_position names a broker mutator again -- the retired "
+            "unjournalled per-position close has come back")
         for retired in ("submit_bracket_order", "submit_market_order",
                         "submit_limit_order", "execute_rebalance"):
             assert retired not in derived, (

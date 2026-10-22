@@ -944,8 +944,14 @@ class TestEntryMethodsProtected:
         # callers already made that decision against the signal before
         # building a request. Categorised with the reducing submitters for
         # the same reason `_protected_initial_submit` is, below.
-        reducing = {"close_position", "_submit_market_retry",
-                    "_protected_submit"}
+        # F17 CLOSE-POSITION CONTAINMENT: `close_position` LEFT this set.
+        # It refuses unconditionally and no longer names the SDK send, so it
+        # is no longer an allowed submitter; a restored raw close now fails
+        # the subset check below instead of being absorbed here.
+        reducing = {"_submit_market_retry", "_protected_submit"}
+        assert "close_position" not in submitters, (
+            "close_position names _trading.submit_order again -- the retired "
+            "raw per-position close has come back")
         # F17-6. `_protected_initial_submit` is where `submit_order`'s initial
         # send now names the broker mutator, so the sweep finds it. It is NOT
         # an entry gate: it carries no A3 freshness check and must not, because
@@ -1058,10 +1064,21 @@ class TestRiskReductionUnblocked:
         assert not client.cancel_all_orders.called
 
     def test_36_close_position_available(self):
+        """
+        RETIRED (F17 close-position containment). INVERTED, NOT DELETED.
+        The raw per-position close refuses with zero client contact,
+        regardless of provenance -- it is not BLOCKED by stale data, it is
+        gone. There is no protected per-position close yet; positions are
+        not closed automatically.
+        """
+        from core.order_executor import LegacySubmissionRefused
         client = _broker_client()
         ex = _executor(client)
-        ex.close_position("SPY", reason="manual")
-        assert client._trading.submit_order.called
+        with pytest.raises(LegacySubmissionRefused):
+            ex.close_position("SPY", reason="manual")
+        assert not client._trading.submit_order.called
+        assert not client._mutate_once.called
+        assert not client.get_position.called
 
     def test_37_close_all_positions_available(self):
         """
@@ -1325,7 +1342,11 @@ class TestDryRunInteraction:
         # NINE SINCE F17 LEGACY-SUBMISSION CONTAINMENT: `submit_bracket_order`,
         # `submit_market_order`, `submit_limit_order` and `execute_rebalance`
         # left the ring -- each refuses unconditionally, before any contact.
-        assert len(gated) == 9, sorted(gated)
+        # EIGHT SINCE F17 CLOSE-POSITION CONTAINMENT: `close_position` left
+        # the ring -- it refuses unconditionally, before the gate or any
+        # contact.
+        assert len(gated) == 8, sorted(gated)
+        assert "close_position" not in gated, sorted(gated)
         for retired in RETIRED_ENTRY_METHODS:
             assert retired not in gated, (retired, sorted(gated))
         assert "cancel_all_orders" not in gated, sorted(gated)

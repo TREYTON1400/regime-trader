@@ -1415,7 +1415,9 @@ class TestExistingBehaviourFrozen:
         # site (`lookup_order_by_broker_order_id`). No mutation site moved.
         # FIVE mutate_once sites since F17 legacy-submission containment
         # retired four routes' own sends; both zeroes are unchanged.
-        assert _topology() == (21, 0, 5, 0)
+        # FOUR since F17 close-position containment retired the
+        # per-position close's raw send; both zeroes are unchanged.
+        assert _topology() == (21, 0, 4, 0)
 
     def test_69_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

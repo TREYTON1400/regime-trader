@@ -927,7 +927,9 @@ class TestNotWired:
         # StopLoss/parent and the compat and rebalance requests retired).
         # Exact, so the census can neither lose its subjects nor gain an
         # unreviewed one.
-        assert built == 4, "request census moved (%d)" % built
+        # THREE SINCE F17 CLOSE-POSITION CONTAINMENT: the retired
+        # per-position close no longer builds a MarketOrderRequest.
+        assert built == 3, "request census moved (%d)" % built
 
     def test_50_journal_writer_exists_reconciler_does_not(self):
         """

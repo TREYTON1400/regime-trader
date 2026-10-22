@@ -314,7 +314,10 @@ class TestSiteCensus:
         # backward-compat market and limit, and the rebalance routes were
         # retired and each lost its own `_mutate_once` call. A restored
         # route would show up here as six or more.
-        assert len(c["_mutate_once"]) == 5, c["_mutate_once"]
+        # FOUR SINCE F17 CLOSE-POSITION CONTAINMENT: the per-position close
+        # was retired and lost its raw `_mutate_once` send. A restored close
+        # would show up here as five.
+        assert len(c["_mutate_once"]) == 4, c["_mutate_once"]
         # TWENTY-ONE SINCE THE EXACT ORDER-READ PRIMITIVE. Exactly one site
         # was added -- `lookup_order_by_broker_order_id`, a bounded READ that
         # carries no mutation. `test_16` is what proves it is a read: if it
@@ -329,7 +332,21 @@ class TestSiteCensus:
         # TWO SINCE F17 LEGACY-SUBMISSION CONTAINMENT: the four retired
         # routes' submit sends are gone; what remains is the protected relay
         # and the per-position close.
-        assert len(submits) == 2, submits
+        # ONE SINCE F17 CLOSE-POSITION CONTAINMENT: the per-position close's
+        # raw send is gone; only the protected relay remains. Pinned by
+        # function so a restored close send fails here by name.
+        assert len(submits) == 1, submits
+        tree = ast.parse(
+            (pathlib.Path(__file__).resolve().parent.parent
+             / "core" / "order_executor.py").read_text())
+        close = next(n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef)
+                     and n.name == "close_position")
+        assert not any(isinstance(n, ast.Attribute)
+                       and n.attr in ("_mutate_once", "submit_order")
+                       for n in ast.walk(close)), (
+            "close_position names a broker send again -- the retired raw "
+            "close has come back")
 
 
 # ---------------------------------------------------------------------------

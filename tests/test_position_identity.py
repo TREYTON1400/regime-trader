@@ -1171,7 +1171,8 @@ class TestPreservation:
             code = _code_only(_read(path))
             assert "asset_id" not in code, path
 
-    def test_66c_b7_symbol_resolution_invariant(self):
+    def test_66c_b7_symbol_resolution_invariant(self, tmp_path,
+                                                monkeypatch):
         """
         Replaces `test_66c_close_position_and_bracket_untouched`, a scope
         tripwire that AST-compared four order-path functions against
@@ -1199,7 +1200,29 @@ class TestPreservation:
         covered the order half, which is what this pins: an order-submitting
         path must NOT translate, and the module must translate in exactly
         one place.
+
+        RE-ANCHORED (F17 close-position containment). This used to drive the
+        order half through `close_position`, which is now retired and sends
+        nothing. It is driven instead through the ACTIVE protected path --
+        the public `submit_order`, its protected initial send and the shared
+        `SubmissionBoundary` -- over a real `MutationRuntime` whose journal
+        lives under this test's `tmp_path`. The assertions are on the
+        request object the venue double actually RECEIVED and on the
+        durable PREPARED record written before it, not on anything the
+        executor reports. Only evidence/pricing helpers ahead of the
+        boundary are stubbed (as `test_protected_submit` PS18 does); no
+        symbol handling is.
         """
+        import json
+        import pathlib as _pathlib
+
+        from core.mutation_journal import JournalMode
+        from core.mutation_journal_session import open_journal_session
+        from core.mutation_runtime import MutationRuntime
+        from tests.conftest import entry_intent
+
+        account = "acct-b7-order-half"
+
         class _Trading:
             def __init__(self):
                 self.submitted = []
@@ -1208,40 +1231,80 @@ class TestPreservation:
                 self.submitted.append(order_data)
                 # F17-6: echo the submitted identity, as a broker does.
                 return SimpleNamespace(
-                    id="o1", status="filled",
-                    qty=getattr(order_data, "qty", 0),
-                    filled_qty=getattr(order_data, "qty", 0),
-                    filled_avg_price=100.0,
+                    id="o%d" % len(self.submitted), status="new",
+                    qty=getattr(order_data, "qty", 0), filled_qty="0",
+                    filled_avg_price="0",
                     client_order_id=getattr(order_data, "client_order_id", None))
 
-            def get_order_by_id(self, oid):
-                return SimpleNamespace(id=oid, status="filled", qty="1",
-                                       filled_qty="1", filled_avg_price=100.0)
+        class _ProtectedClient:
+            """Single-attempt relay + the two facts F17 asks of a client.
+            Deliberately has NO `get_position`: the order half must not
+            read a position at all."""
 
-        class _SubmittingClient(FakeClient):
-            def __init__(self, held):
-                super().__init__(position_map=held)
+            def __init__(self):
                 self._trading = _Trading()
-
-            def _with_retry(self, fn, *a, **k):
-                return fn(*a, **k)
+                self.is_paper = True
+                self.mutate_calls = 0
 
             def _mutate_once(self, fn, *a, **k):
+                self.mutate_calls += 1
                 return fn(*a, **k)
 
-        held = SimpleNamespace(qty=2.0, side="long")
-        for canonical in CRYPTO:
-            client = _SubmittingClient({canonical: held})
-            ex = _executor(client)
-            ex.close_position(canonical, reason="test")
+            def account_identity(self):
+                return account
 
-            assert client._trading.submitted, f"{canonical}: nothing submitted"
-            req = client._trading.submitted[0]
-            assert req.symbol == canonical, (
-                f"an ORDER must carry the canonical tradable pair; got "
-                f"{req.symbol!r} for {canonical!r}")
-            assert "/" in req.symbol, (
-                "the slash form is what the order endpoint accepts")
+        journal = tmp_path / "mj" / "paper" / "journal.jsonl"
+        session = open_journal_session(
+            mode=JournalMode.PAPER, account_id=account, base=str(tmp_path),
+            path=str(journal), allow_create=True)
+        rt = MutationRuntime(session=session)
+        try:
+            client = _ProtectedClient()
+            ex = OrderExecutor(
+                client, object(),
+                config={"broker": {"paper_trading": True}},
+                dry_run=False,
+                submission_boundary=rt.submission_boundary,
+                mutation_lease_manager=rt.mutation_lease_manager)
+            monkeypatch.setattr(ex, "_refuse_if_stale_for_new_exposure",
+                                lambda *a, **k: None)
+            monkeypatch.setattr(ex, "_resolve_shares", lambda s, d: 0.25)
+            monkeypatch.setattr(ex, "_initial_buy_limit_from_evidence",
+                                lambda *a, **k: (100.5, None))
+            monkeypatch.setattr(ex, "_crypto_quantity_refusal",
+                                lambda *a, **k: None)
+            monkeypatch.setattr(ex, "_poll_for_fill", lambda *a, **k: "new")
+            decision = SimpleNamespace(approved=True)
+
+            for n, canonical in enumerate(CRYPTO, start=1):
+                signal = SimpleNamespace(
+                    symbol=canonical, side="buy", entry_price=100.0,
+                    stop_loss=95.0, regime_name="NEUTRAL", confidence=0.8,
+                    market_data_asof=pd.Timestamp(NOW),
+                    regime_asof=pd.Timestamp(NOW))
+                ex.submit_order(signal, decision, intent=entry_intent())
+
+                assert client.mutate_calls == n, (
+                    f"{canonical}: expected exactly one protected attempt")
+                req = client._trading.submitted[n - 1]
+                assert req.symbol == canonical, (
+                    f"an ORDER must carry the canonical tradable pair; got "
+                    f"{req.symbol!r} for {canonical!r}")
+                assert "/" in req.symbol, (
+                    "the slash form is what the order endpoint accepts")
+                assert req.client_order_id, (
+                    "the boundary must stamp the request it sends")
+
+            payloads = [json.loads(line)["payload"] for line in
+                        _pathlib.Path(journal).read_text().splitlines()]
+            prepared = [p for p in payloads
+                        if p.get("record_type") == "prepared"]
+            assert [p["symbol"] for p in prepared] == CRYPTO, (
+                "the durable PREPARED record must carry the canonical pair")
+            assert [p["client_order_id"] for p in prepared] == [
+                r.client_order_id for r in client._trading.submitted]
+        finally:
+            rt.close()
 
         # Exactly one translation point in the module: the position lookup
         # inside _clamp_sell_retry_qty. An order path that started calling

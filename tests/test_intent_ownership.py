@@ -1003,11 +1003,15 @@ class TestNoPrematureWiring:
         # rebalance shape left with their retired routes, as did the
         # backward-compat market and limit requests. A restored route
         # reappears here.
+        # THREE SINCE F17 CLOSE-POSITION CONTAINMENT: the per-position
+        # close's MarketOrderRequest left with its retired route. Both
+        # shapes remain (the protected relay builds both); a restored close
+        # request shows up here as four.
         assert shapes == [
             ("limit_price", "qty", "side", "symbol", "time_in_force"),
             ("qty", "side", "symbol", "time_in_force"),
         ], shapes
-        assert len(census) == 4, "submission request census moved: %d" % len(census)
+        assert len(census) == 3, "submission request census moved: %d" % len(census)
 
     @pytest.mark.parametrize("path", PRODUCTION)
     def test_33_no_encoding_and_no_journal_and_no_permit(self, path):
@@ -1139,8 +1143,10 @@ class TestRetrySafetyCheckpointPreserved:
         # backward-compat market and limit, and rebalance routes each gave
         # up their `_mutate_once` call when they were retired. `mor == 0`
         # is unchanged.
+        # FOUR SINCE F17 CLOSE-POSITION CONTAINMENT: the retired
+        # per-position close gave up its raw `_mutate_once` send.
         _, _, mo, mor = _topology()
-        assert (mo, mor) == (5, 0), (
+        assert (mo, mor) == (4, 0), (
             "_mutate_once topology moved: %d sites, %d reads" % (mo, mor))
 
     def test_39_sdk_retry_codes_remain_empty(self):

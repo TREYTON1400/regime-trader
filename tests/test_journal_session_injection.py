@@ -577,7 +577,9 @@ class TestRetrySafetyPreserved:
         # -- is the invariant and has not moved.
         # Five since F17 legacy-submission containment retired four routes'
         # own `_mutate_once` calls; `mor == 0` is unchanged.
-        assert (mo, mor) == (5, 0)
+        # Four since F17 close-position containment retired the
+        # per-position close's raw send; `mor == 0` is unchanged.
+        assert (mo, mor) == (4, 0)
 
     def test_29_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

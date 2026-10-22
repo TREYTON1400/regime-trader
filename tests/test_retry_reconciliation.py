@@ -987,10 +987,16 @@ class TestPreservation:
         for name in ("def close_position", "def close_all_positions",
                      "def modify_stop"):
             assert name in code
-        # close_position / close_all_positions remain POSITION-based, so
-        # neither can oversell.
+        # F17 CLOSE-POSITION CONTAINMENT: INVERTED, not deleted.
+        # `close_position` was POSITION-based (it read `get_position`); it is
+        # now retired and refuses before any read or send, so it can neither
+        # oversell nor sell at all. A restored position read or raw send
+        # fails here.
         cp = _code_only(inspect.getsource(OrderExecutor.close_position))
-        assert "get_position" in cp
+        assert "LegacySubmissionRefused" in cp
+        assert "get_position" not in cp
+        assert "_mutate_once" not in cp
+        assert "submit_order(" not in cp
         assert "_reconcile_for_retry" not in cp
         cap = _code_only(inspect.getsource(OrderExecutor.close_all_positions))
         # L2-D2B: retired -- it refuses, and names no broker call at all.

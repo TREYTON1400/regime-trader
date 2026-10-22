@@ -527,11 +527,17 @@ class TestMutationSurfaceHasNotDrifted:
         # backward-compat market/limit and rebalance routes refuse
         # unconditionally and no longer name a broker mutator. Pinned by
         # name, so a restored raw route fails here rather than being absorbed.
-        assert len(derived) >= 3, f"detector found only {len(derived)} boundaries"
+        # TWO SINCE F17 CLOSE-POSITION CONTAINMENT: `close_position` stopped
+        # naming the SDK send (it refuses unconditionally). The protected
+        # send and the protected cancel remain and are pinned below.
+        assert len(derived) >= 2, f"detector found only {len(derived)} boundaries"
         for retired in ("submit_bracket_order", "submit_market_order",
                         "submit_limit_order", "execute_rebalance"):
             assert retired not in derived, sorted(derived)
-        assert "close_position" in derived, sorted(derived)
+        # F17 CLOSE-POSITION CONTAINMENT: INVERTED, not deleted --
+        # `close_position` refuses unconditionally and no longer names the
+        # SDK send. Pinned by name so a restored raw close fails here.
+        assert "close_position" not in derived, sorted(derived)
         assert "cancel_all_orders" not in derived, sorted(derived)
         assert "cancel_order" not in derived, sorted(derived)
         assert "cancel_order_by_id" not in derived, sorted(derived)
