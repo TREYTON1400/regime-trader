@@ -1383,6 +1383,12 @@ class TestApiAndWiring:
         # `create`, never reads `next_seq`, and appends only through the one
         # recovery-observation atomic API.
         expected.add("liquidation_recovery")
+        # AN EIGHTH, F17 SLICE B. The submission-recovery OBSERVER imports
+        # ONLY the PURE `account_fingerprint`, to bind the client's own
+        # account to the journal's before any lookup. It holds no writer,
+        # appends nothing and has zero production callers; pinned by name
+        # just below.
+        expected.add("submission_recovery_observer")
         assert importers == expected, sorted(importers)
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
@@ -1392,6 +1398,14 @@ class TestApiAndWiring:
                  and n.module == "core.mutation_journal" for a in n.names}
         assert names == {"risk_trip_source_key",
                          "require_risk_trip_key_matches"}, names
+        observer = ast.parse((pathlib.Path(__file__).resolve().parent.parent
+                              / "core" / "submission_recovery_observer.py"
+                              ).read_text())
+        observer_names = {a.name for n in ast.walk(observer)
+                          if isinstance(n, ast.ImportFrom)
+                          and n.module == "core.mutation_journal"
+                          for a in n.names}
+        assert observer_names == {"account_fingerprint"}, observer_names
 
     def test_75c_the_journal_layer_ends_in_a_leaf(self):
         """

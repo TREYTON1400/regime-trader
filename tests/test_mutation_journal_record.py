@@ -1600,12 +1600,21 @@ class TestNotWired:
         # Like the startup cancel reconciler, it is a read-only-toward-the-
         # broker writer: it builds ONLY non-resolving recovery observations
         # and calls ONLY the exact order lookup on its client.
+        # F17 SLICE B ADDS `submission_recovery_observer`, THE TWELFTH, AND
+        # IT BUILDS NO RECORD AT ALL. It names vocabulary -- `JournalState`,
+        # `JournalMode`, `JournalOrderType`, `RECONCILIATION_STATES`,
+        # `JournalRecordError` -- and the read-only `verify_prepared_identity`
+        # check, to validate the obligations it observes. It imports no
+        # serializer, no record constructor and no writer, appends nothing
+        # and has zero production callers (pinned in
+        # tests/test_submission_recovery_observer.py).
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
                           "cancel_boundary", "cancel_reconciler",
                           "risk_off_worker", "risk_trip_coordinator",
                           "liquidation_permit", "liquidation_boundary",
-                          "liquidation_recovery"}, (
+                          "liquidation_recovery",
+                          "submission_recovery_observer"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))
