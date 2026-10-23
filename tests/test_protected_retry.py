@@ -63,7 +63,7 @@ from alpaca.trading.enums import OrderSide as AlpacaSide
 
 from core.market_data import Quote
 from core.mutation_authority import MutationAuthorityState, MutationHaltError
-from core.mutation_journal import JournalMode
+from core.mutation_journal import JournalMode, MutationJournalError
 from core.cancel_boundary import (CancelDisposition,
                                   CancelTargetDisposition)
 from core.mutation_journal_record import (CancelJournalState,
@@ -78,7 +78,7 @@ from core.order_executor import (
     ProtectedSubmissionError,
     RetryPreflightRefusal,
 )
-from core.order_intent import IntentKind, OrderIntent
+from core.order_intent import IntentKind, OrderIntent, encode_client_order_id
 from core.submission_permit import SubmissionPermitError
 
 ACCOUNT = "acct-test-0001"
@@ -509,9 +509,17 @@ class TestBoundedRetryProtection:
 
         _bounded(ex, intent=intent)
         assert client.mutate_calls == 1
+        before = pathlib.Path(path).read_bytes()
 
-        with pytest.raises(SubmissionPermitError):
+        # F17 SLICE A: refused at the writer, before the permit and before
+        # any byte -- the parent build durably wrote a duplicate PREPARED
+        # here first. The permit for the identity stays spent.
+        with pytest.raises(MutationJournalError):
             _bounded(ex, intent=intent)
+        assert pathlib.Path(path).read_bytes() == before
+        with pytest.raises(SubmissionPermitError):
+            rt.submission_boundary.registry.grant(
+                encode_client_order_id(intent))
 
         assert client.mutate_calls == 1, (
             "the second use of one retry identity reached the broker")

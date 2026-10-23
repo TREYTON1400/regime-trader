@@ -63,6 +63,7 @@ from core.mutation_journal_record import (
     CancelPreparedRecord,
     CancelTransitionRecord,
     JournalMode,
+    JournalState,
     EMPTY_RISK_BASELINES,
     LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
@@ -73,6 +74,8 @@ from core.mutation_journal_record import (
     TransitionRecord,
     apply_liquidation_recovery,
     apply_risk_baseline,
+    deserialize_prepared,
+    deserialize_transition,
     liquidation_attempt_key_material,
     liquidation_outcome_error,
     liquidation_prepared_error,
@@ -553,6 +556,30 @@ class _CancelWriteState(NamedTuple):
     state: CancelJournalState
 
 
+class _SubmissionWriteState(NamedTuple):
+    """
+    The minimum the writer must remember about one submission intent to
+    refuse an append that replay would later reject. Internal; never
+    serialised.
+
+    EXACTLY WHAT REPLAY CHECKS, AND NOTHING MORE. Replay refuses a duplicate
+    PREPARED, a transition for an identity with no PREPARED, a transition
+    whose `prev_state` is not the reconstructed state, and a change to a
+    broker order id once known. Those four rules need these two fields. The
+    PREPARED's order parameters, `last_seq` and `transition_count` are not an
+    append precondition and stay replay's concern.
+
+    THIS IS NOT A SECOND STATE MACHINE. `LEGAL_TRANSITIONS` is the record
+    layer's, and edge legality is checked by running the record through that
+    layer's own deserializer -- the same code replay runs.
+    """
+
+    #: Where this intent currently stands, per durable records so far.
+    state: JournalState
+    #: The broker order id once one is durably known; None until then.
+    broker_order_id: Optional[str]
+
+
 class MutationJournalWriter:
     """
     Exclusive, durable, append-only writer for ONE new journal.
@@ -583,7 +610,8 @@ class MutationJournalWriter:
                  liquidation_outcome: Optional[LiquidationOutcomeRecord]
                  = None,
                  liquidation_recovery: Tuple[
-                     LiquidationRecoveryObservationRecord, ...] = ()
+                     LiquidationRecoveryObservationRecord, ...] = (),
+                 submission_states: Optional[Mapping[str, Any]] = None,
                  ) -> None:
         self._path = path
         self._mode = mode
@@ -636,6 +664,27 @@ class MutationJournalWriter:
         self._liquidation_recovery: Tuple[
             LiquidationRecoveryObservationRecord, ...] = tuple(
                 liquidation_recovery)
+        # SUBMISSION INTENTS, HYDRATED THE SAME WAY AND FOR THE SAME REASON
+        # AS `cancel_states`. A writer that did not know an intent's current
+        # state would accept a duplicate PREPARED, a transition for an
+        # unknown identity, a stale `prev_state` or a changed broker order
+        # id -- each of which replay refuses, leaving a journal no process
+        # can resume. Copied, not aliased. A replayed state that is not a
+        # `JournalState` member is refused rather than defaulted: a guess
+        # here would let an illegal append through.
+        self._submission_states: Dict[str, _SubmissionWriteState] = {}
+        for client_order_id, replayed in (submission_states or {}).items():
+            state = getattr(replayed, "state", None)
+            if not isinstance(state, JournalState):
+                raise MutationJournalError(
+                    f"cannot hydrate submission intent {client_order_id!r}: "
+                    f"its replayed state {state!r} is not a JournalState "
+                    f"member."
+                )
+            self._submission_states[client_order_id] = _SubmissionWriteState(
+                state=state,
+                broker_order_id=getattr(replayed, "broker_order_id", None),
+            )
 
     # -- introspection -------------------------------------------------
 
@@ -825,7 +874,8 @@ class MutationJournalWriter:
                liquidation_attempt: Optional[LiquidationPreparedRecord] = None,
                liquidation_outcome: Optional[LiquidationOutcomeRecord] = None,
                liquidation_recovery: Tuple[
-                   LiquidationRecoveryObservationRecord, ...] = ()
+                   LiquidationRecoveryObservationRecord, ...] = (),
+               submission_states: Optional[Mapping[str, Any]] = None,
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -846,7 +896,12 @@ class MutationJournalWriter:
             adopted writer knows which cancellations already exist and where
             they stand. Passed HERE rather than set afterwards for the
             reason given in `__init__`: there must be no moment at which an
-            adopted writer would accept a duplicate PREPARED.
+            adopted writer would accept a duplicate PREPARED;
+          * *submission_states* is that same replay's `intents`, for the
+            same reason. It is REQUIRED here, not defaulted: an adopted
+            journal may hold submission intents, and a writer adopted
+            without them would believe it holds none. An empty mapping is
+            the explicit answer for a journal with no intents.
 
         Underscore-prefixed and absent from `__all__` on purpose: `create`
         must not become create-or-reopen, and no public caller may supply a
@@ -863,12 +918,20 @@ class MutationJournalWriter:
                 f"next_seq must be an int >= {FIRST_RECORD_SEQ}, got "
                 f"{next_seq!r}."
             )
+        if submission_states is None:
+            raise MutationJournalError(
+                "submission_states is required to adopt a journal: pass the "
+                "verified replay's intents (an empty mapping if it has "
+                "none). Adopting without them would let this writer accept "
+                "appends replay refuses."
+            )
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
                    next_seq=next_seq, cancel_states=cancel_states,
                    risk_baselines=risk_baselines, risk_trip=risk_trip,
                    liquidation_attempt=liquidation_attempt,
                    liquidation_outcome=liquidation_outcome,
-                   liquidation_recovery=liquidation_recovery)
+                   liquidation_recovery=liquidation_recovery,
+                   submission_states=submission_states)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1187,17 +1250,33 @@ class MutationJournalWriter:
         Append one PREPARED record.
 
         Returns only when the line is durable. A raise means the caller must
-        not treat the record as recorded.
+        not treat the record as recorded. A record replay would refuse --
+        malformed, or a second PREPARED for a known identity -- is refused
+        here first, with nothing written and the writer still READY.
         """
-        self._append_payload(serialize_prepared(record), record.seq)
+        payload = serialize_prepared(record)
+        with self._lock:
+            self._require_ready()
+            self._require_submission_prepared_locked(record, payload)
+            self._append_payload_locked(payload, record.seq)
+            self._publish_submission_prepared_locked(record)
 
     def append_transition(self, record: TransitionRecord) -> None:
         """
         Append one transition record.
 
-        Returns only when the line is durable.
+        Returns only when the line is durable. A transition replay would
+        refuse -- an illegal edge, an unknown identity, a stale or forged
+        `prev_state`, a changed broker order id -- is refused here first,
+        with nothing written and the writer still READY.
         """
-        self._append_payload(serialize_transition(record), record.seq)
+        payload = serialize_transition(record)
+        with self._lock:
+            self._require_ready()
+            current = self._require_submission_transition_locked(
+                record, payload)
+            self._append_payload_locked(payload, record.seq)
+            self._publish_submission_transition_locked(record, current)
 
     # -- atomic appends: this journal assigns the sequence ---------------
     #
@@ -1245,7 +1324,10 @@ class MutationJournalWriter:
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
-            self._append_payload_locked(serialize_prepared(record), record.seq)
+            payload = serialize_prepared(record)
+            self._require_submission_prepared_locked(record, payload)
+            self._append_payload_locked(payload, record.seq)
+            self._publish_submission_prepared_locked(record)
             return record
 
     def append_transition_at_next_seq(self, record: TransitionRecord
@@ -1253,14 +1335,110 @@ class MutationJournalWriter:
         """
         Append one submission transition at this journal's next sequence.
 
-        Returns the durable record. See `append_prepared_at_next_seq`.
+        Returns the durable record. See `append_prepared_at_next_seq`. Every
+        check the exact-sequence form makes is made here too, inside the
+        same critical section.
         """
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
-            self._append_payload_locked(serialize_transition(record),
-                                        record.seq)
+            payload = serialize_transition(record)
+            current = self._require_submission_transition_locked(
+                record, payload)
+            self._append_payload_locked(payload, record.seq)
+            self._publish_submission_transition_locked(record, current)
             return record
+
+    # -- submission preconditions ---------------------------------------
+    #
+    # THE WRITER REFUSES WHAT REPLAY WOULD REFUSE, BEFORE ANY BYTE. Replay
+    # never repairs: a submission record it cannot fold makes the whole
+    # journal unreadable. These checks are shared by both append forms of
+    # each record so the two can never drift apart, run under the append
+    # lock, and raise `MutationJournalError` -- a caller's mistake, not a
+    # durability failure, so nothing is written, no sequence is consumed and
+    # the writer stays READY. Tracked state advances only in the publish
+    # helpers, which run after the durable append returned.
+
+    def _require_submission_prepared_locked(
+            self, record: PreparedRecord, payload: Mapping[str, Any]
+            ) -> None:
+        """
+        Every precondition for a submission PREPARED. Lock must be held.
+        """
+        # The record layer's own deserializer -- the code replay runs --
+        # decides whether these stored primitives are a valid PREPARED.
+        deserialize_prepared(payload)
+        if record.client_order_id in self._submission_states:
+            known = self._submission_states[record.client_order_id]
+            raise MutationJournalError(
+                f"submission intent {record.client_order_id!r} is already "
+                f"recorded in this journal (state {known.state.value}). A "
+                f"second PREPARED for one identity is what replay refuses to "
+                f"read, so it is refused here while the journal is still "
+                f"readable."
+            )
+
+    def _publish_submission_prepared_locked(
+            self, record: PreparedRecord) -> None:
+        """
+        Record that this intent now exists. Lock must be held; called only
+        after the durable append returned.
+        """
+        self._submission_states[record.client_order_id] = (
+            _SubmissionWriteState(state=JournalState.PREPARED,
+                                  broker_order_id=None))
+
+    def _require_submission_transition_locked(
+            self, record: TransitionRecord, payload: Mapping[str, Any]
+            ) -> "_SubmissionWriteState":
+        """
+        Every precondition for a submission transition, returning the state
+        it moves from. Lock must be held.
+        """
+        # Edge legality, the ACKNOWLEDGED broker-id rule and field formats:
+        # decided by the record layer's own deserializer, exactly as replay
+        # decides them. A record built without `new_transition_record` gets
+        # no easier path to the file.
+        deserialize_transition(payload)
+        current = self._submission_states.get(record.client_order_id)
+        if current is None:
+            raise MutationJournalError(
+                f"submission intent {record.client_order_id!r} has no "
+                f"PREPARED record in this journal, so there is no intent for "
+                f"this transition to describe."
+            )
+        if record.prev_state is not current.state:
+            raise MutationJournalError(
+                f"submission intent {record.client_order_id!r} is currently "
+                f"{current.state.value}, but this transition claims a "
+                f"previous state of {record.prev_state.value}. A stale or "
+                f"forged predecessor is refused rather than written."
+            )
+        if (current.broker_order_id is not None
+                and record.broker_order_id is not None
+                and record.broker_order_id != current.broker_order_id):
+            raise MutationJournalError(
+                f"submission intent {record.client_order_id!r} already has "
+                f"broker order id {current.broker_order_id!r}; this "
+                f"transition names {record.broker_order_id!r}. A broker "
+                f"order id is immutable once known."
+            )
+        return current
+
+    def _publish_submission_transition_locked(
+            self, record: TransitionRecord,
+            current: "_SubmissionWriteState") -> None:
+        """
+        Advance the intent to the state just made durable. Lock must be
+        held; called only after the durable append returned. The broker
+        order id carries forward exactly as replay carries it.
+        """
+        self._submission_states[record.client_order_id] = (
+            _SubmissionWriteState(
+                state=record.state,
+                broker_order_id=(record.broker_order_id
+                                 or current.broker_order_id)))
 
     # -- cancellation records -------------------------------------------
     #
@@ -1268,9 +1446,11 @@ class MutationJournalWriter:
     # cancellation and a submission are different records with different
     # contextual preconditions, and one entry point taking either would make
     # the call site the only place the difference is visible. These also
-    # carry validation the submit pair does not: a submission's identity is
-    # derived from the intent, while a cancellation's identity is supplied,
-    # so the writer has to check what the caller claims about this journal.
+    # carry a check the submit pair does not need: a submission's identity
+    # is derived from the intent, while a cancellation's identity and
+    # journal context are supplied, so the writer has to check what the
+    # caller claims about this journal. Both families share the
+    # duplicate-PREPARED, known-identity and current-predecessor checks.
     #
     # NOTHING HERE REACHES A BROKER. No client, no lookup, no permit, no
     # authority, no lease. These record what a caller intends to do and what

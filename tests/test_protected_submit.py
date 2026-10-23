@@ -40,7 +40,7 @@ from alpaca.trading.enums import TimeInForce as AlpacaTIF
 from alpaca.trading.requests import LimitOrderRequest
 
 from core.mutation_authority import MutationAuthorityState, MutationHaltError
-from core.mutation_journal import JournalMode
+from core.mutation_journal import JournalMode, MutationJournalError
 from core.mutation_journal_record import JournalState
 from core.mutation_journal_session import open_journal_session
 from core.mutation_runtime import MutationRuntime
@@ -597,13 +597,27 @@ class TestAfterRevocation:
         """
         rt, path = runtime
         intent = _intent()
-        ex = _executor(rt)
+        trading = _Trading()
+        ex = _executor(rt, client=_Client(trading))
         ex._protected_initial_submit(intent=intent, order_req=_request())
+        before = pathlib.Path(path).read_bytes()
 
-        with pytest.raises(SubmissionPermitError) as excinfo:
+        # F17 SLICE A: refused one step EARLIER than before, and more safely.
+        # The parent build wrote a second durable PREPARED for this identity
+        # and only then refused at the permit -- a journal replay refuses to
+        # read. The writer now refuses that duplicate before any byte, so no
+        # permit is touched and nothing reaches the venue.
+        with pytest.raises(MutationJournalError) as excinfo:
             ex._protected_initial_submit(intent=intent, order_req=_request())
-        assert excinfo.value.state is PermitState.CONSUMED
-        assert excinfo.value.client_order_id == encode_client_order_id(intent)
+        assert encode_client_order_id(intent) in str(excinfo.value)
+        assert pathlib.Path(path).read_bytes() == before
+        assert len(trading.submitted) == 1
+        assert _states(path) == ["prepared", "acknowledged"]
+        # The identity's permit was spent by the first send and stays spent.
+        with pytest.raises(SubmissionPermitError) as permit_exc:
+            rt.submission_boundary.registry.grant(
+                encode_client_order_id(intent))
+        assert permit_exc.value.state is PermitState.CONSUMED
 
     def test_ps20_a_callback_that_swallows_the_error_still_cannot_send(
             self, runtime):

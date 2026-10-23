@@ -45,6 +45,7 @@ import pytest
 
 from core.order_intent import encode_client_order_id
 from core.submission_permit import PermitState, SubmissionPermitError
+from core.mutation_journal import MutationJournalError
 
 from core.market_data import Quote
 from core.order_executor import OrderExecutor, OrderRecord, OrderStatus
@@ -613,10 +614,17 @@ class TestDecisionCounting:
         first = ex.submit_order(_signal(), _decision(), intent=intent)
         assert first.trade_id == intent.trade_id
 
-        with pytest.raises(SubmissionPermitError) as excinfo:
+        # F17 SLICE A: refused one step earlier. The parent build wrote a
+        # second durable PREPARED for this identity and only then refused at
+        # the permit, leaving a journal replay refuses to read. The writer
+        # now refuses the duplicate before any byte; the permit stays spent.
+        with pytest.raises(MutationJournalError) as excinfo:
             ex.submit_order(_signal(), _decision(), intent=intent)
-        assert excinfo.value.client_order_id == encode_client_order_id(intent)
-        assert excinfo.value.state is PermitState.CONSUMED
+        assert encode_client_order_id(intent) in str(excinfo.value)
+        with pytest.raises(SubmissionPermitError) as permit_exc:
+            ex._submission_boundary.registry.grant(
+                encode_client_order_id(intent))
+        assert permit_exc.value.state is PermitState.CONSUMED
 
         # THE REFUSAL IS THE POINT: exactly one order reached the broker, and
         # the durable record of it still carries the caller's identity.

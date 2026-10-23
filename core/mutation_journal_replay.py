@@ -1687,7 +1687,12 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             liquidation_outcome=result.liquidation_outcome,
             # And the latest recovery evidence, so the resumed writer's view
             # equals this replay's. Evidence only; it enforces nothing.
-            liquidation_recovery=result.liquidation_recovery_observations)
+            liquidation_recovery=result.liquidation_recovery_observations,
+            # And every submission intent's reconstructed state and broker
+            # order id, so a resumed writer refuses a duplicate PREPARED, an
+            # unknown identity, a stale predecessor or a changed broker id
+            # -- each of which the next replay would refuse to read.
+            submission_states=result.intents)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 
