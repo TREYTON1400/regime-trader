@@ -749,6 +749,9 @@ class TestUnwired:
             "append_risk_baseline_at_next_seq",
             # Circuit-breaker L2-B: ONE atomic-only accepted-trip append.
             "append_risk_trip_accepted_at_next_seq",
+            # F17 Slice D: ONE atomic-only, non-resolving submission
+            # observation append. No exact-sequence twin.
+            "append_submission_observation_at_next_seq",
             "append_transition", "append_transition_at_next_seq"], public
         assert "append" not in [n for n in dir(J.MutationJournalWriter)
                                 if not n.startswith("_")]

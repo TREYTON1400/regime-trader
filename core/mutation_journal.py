@@ -68,11 +68,18 @@ from core.mutation_journal_record import (
     LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
     LiquidationRecoveryObservationRecord,
+    EMPTY_SUBMISSION_OBSERVATIONS,
+    JournalRecordError,
+    OwnershipSource,
     PreparedRecord,
     RiskBaselineRecord,
     RiskTripAcceptedRecord,
+    SubmissionObservationState,
+    SubmissionRecoveryObservationRecord,
     TransitionRecord,
     apply_liquidation_recovery,
+    apply_submission_observation,
+    broker_ownership_error,
     apply_risk_baseline,
     deserialize_prepared,
     deserialize_transition,
@@ -91,7 +98,9 @@ from core.mutation_journal_record import (
     serialize_risk_baseline,
     serialize_risk_trip_accepted,
     risk_trip_key_material,
+    serialize_submission_observation,
     serialize_transition,
+    submission_observation_error,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA
 
@@ -121,6 +130,8 @@ __all__ = [
     "canonical_bytes",
     "payload_checksum",
     "frame_record",
+    "SUBMISSION_PREPARED_DIGEST_DOMAIN",
+    "submission_prepared_digest",
     "resolve_paths",
     "MutationJournalWriter",
 ]
@@ -423,6 +434,31 @@ def frame_record(payload: Mapping[str, Any]) -> bytes:
     return line
 
 
+#: Domain of the PREPARED content digest an observation binds to (F17 Slice
+#: D). VERSIONED: a change to the PREPARED key set or its encoding needs a
+#: new version, never a silent change to this one.
+SUBMISSION_PREPARED_DIGEST_DOMAIN: bytes = (
+    b"regime-trader/submission-prepared-digest/v1")
+
+
+def submission_prepared_digest(payload: Mapping[str, Any]) -> str:
+    """
+    The exact content digest of one PREPARED payload, as 64 lower-case hex.
+
+    `sha256(domain || 0x00 || canonical_bytes(payload))` over the payload
+    EXACTLY AS FRAMED -- all sixteen keys, sequence included. Lives here,
+    beside the one canonical encoder, because the record layer cannot import
+    this module; the writer derives it from the payload it frames and replay
+    from the verified payload it read, and a test pins the two equal.
+
+    CONTENT BINDING, NOTHING MORE. No secret is involved, so this is not
+    authentication, and two journals with identical PREPARED content give
+    identical digests, so it is not journal-instance identity either.
+    """
+    return hashlib.sha256(SUBMISSION_PREPARED_DIGEST_DOMAIN + b"\x00"
+                          + canonical_bytes(payload)).hexdigest()
+
+
 def _durability_barrier(fd: int) -> None:
     """
     Force *fd*'s written bytes to durable media.
@@ -612,6 +648,9 @@ class MutationJournalWriter:
                  liquidation_recovery: Tuple[
                      LiquidationRecoveryObservationRecord, ...] = (),
                  submission_states: Optional[Mapping[str, Any]] = None,
+                 prepared_digests: Optional[Mapping[str, str]] = None,
+                 submission_observations: SubmissionObservationState
+                 = EMPTY_SUBMISSION_OBSERVATIONS,
                  ) -> None:
         self._path = path
         self._mode = mode
@@ -673,6 +712,12 @@ class MutationJournalWriter:
         # `JournalState` member is refused rather than defaulted: a guess
         # here would let an illegal append through.
         self._submission_states: Dict[str, _SubmissionWriteState] = {}
+        # F17 SLICE D. Each intent's durable PREPARED and the digest of its
+        # framed payload, so an observation is bound to THIS journal's
+        # content, quantity bound and timestamp floor -- never the caller's.
+        # Kept beside `_submission_states` rather than inside it, so the
+        # transition preconditions stay exactly what replay checks.
+        self._submission_bindings: Dict[str, Tuple[PreparedRecord, str]] = {}
         for client_order_id, replayed in (submission_states or {}).items():
             state = getattr(replayed, "state", None)
             if not isinstance(state, JournalState):
@@ -681,10 +726,39 @@ class MutationJournalWriter:
                     f"its replayed state {state!r} is not a JournalState "
                     f"member."
                 )
+            prepared = getattr(replayed, "prepared", None)
+            digest = (prepared_digests or {}).get(client_order_id)
+            if not isinstance(prepared, PreparedRecord) or digest is None:
+                raise MutationJournalError(
+                    f"cannot hydrate submission intent {client_order_id!r}: "
+                    f"its replayed PREPARED and prepared digest are both "
+                    f"required. Without them an observation could not be "
+                    f"bound to this journal's PREPARED content."
+                )
             self._submission_states[client_order_id] = _SubmissionWriteState(
                 state=state,
                 broker_order_id=getattr(replayed, "broker_order_id", None),
             )
+            self._submission_bindings[client_order_id] = (prepared, digest)
+        # F17 SLICE D. Which intents hold each broker order id through
+        # TRANSITIONS -- a SET per id, because legacy journals may hold one
+        # id on several intents and collapsing them to one owner would
+        # misreport who holds it. Derived from the states just hydrated, and
+        # extended only after a transition is durable.
+        self._transition_holders: Dict[str, set] = {}
+        for client_order_id, held in self._submission_states.items():
+            if held.broker_order_id is not None:
+                self._transition_holders.setdefault(
+                    held.broker_order_id, set()).add(client_order_id)
+        # The submission-observation family: latest summary plus the
+        # PERMANENT ownership index. Hydrated from replay like every family
+        # above, immutable, and replaced only after a durable append.
+        if type(submission_observations) is not SubmissionObservationState:
+            raise MutationJournalError(
+                "submission_observations must be a SubmissionObservationState "
+                "from the verified replay.")
+        self._submission_observations: SubmissionObservationState = (
+            submission_observations)
 
     # -- introspection -------------------------------------------------
 
@@ -766,6 +840,19 @@ class MutationJournalWriter:
         """
         with self._lock:
             return self._liquidation_recovery
+
+    @property
+    def submission_observations(self) -> SubmissionObservationState:
+        """
+        The submission-observation family as durably recorded: the latest
+        observation per intent and the permanent ownership index.
+
+        READ-ONLY EVIDENCE. Set only from verified replay at resume, or
+        after `append_submission_observation_at_next_seq` made a record
+        durable. Nothing in it is debt, permission or resolution.
+        """
+        with self._lock:
+            return self._submission_observations
 
     # -- construction --------------------------------------------------
 
@@ -876,6 +963,9 @@ class MutationJournalWriter:
                liquidation_recovery: Tuple[
                    LiquidationRecoveryObservationRecord, ...] = (),
                submission_states: Optional[Mapping[str, Any]] = None,
+               prepared_digests: Optional[Mapping[str, str]] = None,
+               submission_observations: Optional[
+                   SubmissionObservationState] = None,
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -902,6 +992,11 @@ class MutationJournalWriter:
             journal may hold submission intents, and a writer adopted
             without them would believe it holds none. An empty mapping is
             the explicit answer for a journal with no intents.
+          * *prepared_digests* and *submission_observations* are that same
+            replay's PREPARED digests and observation family state (F17
+            Slice D). REQUIRED for the same reason: a writer adopted without
+            the ownership history would accept an observation or transition
+            replay refuses.
 
         Underscore-prefixed and absent from `__all__` on purpose: `create`
         must not become create-or-reopen, and no public caller may supply a
@@ -925,13 +1020,23 @@ class MutationJournalWriter:
                 "none). Adopting without them would let this writer accept "
                 "appends replay refuses."
             )
+        if prepared_digests is None or submission_observations is None:
+            raise MutationJournalError(
+                "prepared_digests and submission_observations are required "
+                "to adopt a journal: pass the verified replay's values "
+                "(empty if it has none). Adopting without the observation "
+                "ownership history would let this writer accept appends "
+                "replay refuses."
+            )
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
                    next_seq=next_seq, cancel_states=cancel_states,
                    risk_baselines=risk_baselines, risk_trip=risk_trip,
                    liquidation_attempt=liquidation_attempt,
                    liquidation_outcome=liquidation_outcome,
                    liquidation_recovery=liquidation_recovery,
-                   submission_states=submission_states)
+                   submission_states=submission_states,
+                   prepared_digests=prepared_digests,
+                   submission_observations=submission_observations)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1258,8 +1363,9 @@ class MutationJournalWriter:
         with self._lock:
             self._require_ready()
             self._require_submission_prepared_locked(record, payload)
+            digest = submission_prepared_digest(payload)
             self._append_payload_locked(payload, record.seq)
-            self._publish_submission_prepared_locked(record)
+            self._publish_submission_prepared_locked(record, digest)
 
     def append_transition(self, record: TransitionRecord) -> None:
         """
@@ -1326,8 +1432,9 @@ class MutationJournalWriter:
             record = record._replace(seq=self._next_seq)
             payload = serialize_prepared(record)
             self._require_submission_prepared_locked(record, payload)
+            digest = submission_prepared_digest(payload)
             self._append_payload_locked(payload, record.seq)
-            self._publish_submission_prepared_locked(record)
+            self._publish_submission_prepared_locked(record, digest)
             return record
 
     def append_transition_at_next_seq(self, record: TransitionRecord
@@ -1380,14 +1487,16 @@ class MutationJournalWriter:
             )
 
     def _publish_submission_prepared_locked(
-            self, record: PreparedRecord) -> None:
+            self, record: PreparedRecord, digest: str) -> None:
         """
-        Record that this intent now exists. Lock must be held; called only
+        Record that this intent now exists, with its durable PREPARED and the
+        digest of the payload just framed. Lock must be held; called only
         after the durable append returned.
         """
         self._submission_states[record.client_order_id] = (
             _SubmissionWriteState(state=JournalState.PREPARED,
                                   broker_order_id=None))
+        self._submission_bindings[record.client_order_id] = (record, digest)
 
     def _require_submission_transition_locked(
             self, record: TransitionRecord, payload: Mapping[str, Any]
@@ -1424,6 +1533,24 @@ class MutationJournalWriter:
                 f"transition names {record.broker_order_id!r}. A broker "
                 f"order id is immutable once known."
             )
+        # F17 SLICE D. The SHARED ownership rule, transition side: a
+        # transition may not assign an id other than one this intent's
+        # observation reserved (R1), nor one another intent's observation
+        # reserved (R3). Transition-versus-transition duplicates across
+        # intents stay accepted -- legacy behaviour, unchanged here.
+        observations = self._submission_observations
+        error = broker_ownership_error(
+            intent_id=record.client_order_id,
+            broker_order_id=record.broker_order_id,
+            source=OwnershipSource.TRANSITION,
+            transition_broker_order_id=current.broker_order_id,
+            transition_holders=self._transition_holders,
+            observation_owners=observations.owners,
+            observation_reservations=observations.reservations)
+        if error is not None:
+            raise MutationJournalError(
+                f"submission transition for {record.client_order_id!r} "
+                f"refused before any byte was written: {error}")
         return current
 
     def _publish_submission_transition_locked(
@@ -1434,11 +1561,13 @@ class MutationJournalWriter:
         held; called only after the durable append returned. The broker
         order id carries forward exactly as replay carries it.
         """
+        broker_order_id = record.broker_order_id or current.broker_order_id
         self._submission_states[record.client_order_id] = (
-            _SubmissionWriteState(
-                state=record.state,
-                broker_order_id=(record.broker_order_id
-                                 or current.broker_order_id)))
+            _SubmissionWriteState(state=record.state,
+                                  broker_order_id=broker_order_id))
+        if broker_order_id is not None:
+            self._transition_holders.setdefault(
+                broker_order_id, set()).add(record.client_order_id)
 
     # -- cancellation records -------------------------------------------
     #
@@ -1966,6 +2095,90 @@ class MutationJournalWriter:
                 # replay of its own file would contradict.
                 if self._next_seq != record.seq \
                         and self._liquidation_recovery is not published:
+                    self._poison()
+                raise
+            return record
+
+    def append_submission_observation_at_next_seq(
+            self, record: SubmissionRecoveryObservationRecord
+            ) -> SubmissionRecoveryObservationRecord:
+        """
+        Durably record ONE read-only lookup of ONE submission obligation
+        (F17 Slice D). EVIDENCE ONLY, NON-RESOLVING, UNWIRED.
+
+        ATOMIC, UNDER THE ONE APPEND LOCK, against THIS writer's state --
+        never a caller-supplied replay:
+
+            READY -> next seq assigned -> full field-domain validation ->
+            journal account and mode -> bound to THIS writer's durable
+            PREPARED (sequence AND content digest), current blocking state,
+            time floor, quantity bounds -> the shared ownership rule for the
+            attributed id and any check-only candidate -> next family state
+            built, UNPUBLISHED -> the shared framing and complete-frame
+            length check -> write + barrier -> publish
+
+        No observation changes an intent's state, a debt tuple, HALT or
+        authority. Pre-write refusal -- semantic or size -- writes nothing,
+        consumes no sequence, publishes nothing and leaves the writer READY.
+        Once a write may have begun the shared helper poisons on failure,
+        and a failure after durability but before publication poisons here.
+
+        Raises:
+            MutationJournalError: malformed record (field-specific message),
+                writer not READY, wrong journal context, no or mismatched
+                PREPARED, ineligible state, ownership conflict, or a framed
+                line over `MAX_RECORD_BYTES`. Journal untouched.
+            JournalDurabilityError: write or barrier failed; POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            try:
+                payload = serialize_submission_observation(record)
+            except JournalRecordError as exc:
+                raise MutationJournalError(
+                    f"submission observation refused before any byte was "
+                    f"written: {exc}") from exc
+            self._require_journal_context(
+                mode=record.mode,
+                fingerprint=record.account_fingerprint,
+                what="submission observation",
+            )
+            held = self._submission_states.get(record.client_order_id)
+            prepared, digest = self._submission_bindings.get(
+                record.client_order_id, (None, None))
+            error = submission_observation_error(
+                prepared=prepared, prepared_digest=digest,
+                current_state=None if held is None else held.state,
+                record=record)
+            observations = self._submission_observations
+            for claimed in (record.broker_order_id,
+                            record.candidate_broker_order_id):
+                if error is None:
+                    error = broker_ownership_error(
+                        intent_id=record.client_order_id,
+                        broker_order_id=claimed,
+                        source=OwnershipSource.OBSERVATION,
+                        transition_broker_order_id=held.broker_order_id,
+                        transition_holders=self._transition_holders,
+                        observation_owners=observations.owners,
+                        observation_reservations=observations.reservations)
+            if error is not None:
+                raise MutationJournalError(
+                    f"submission observation refused before any byte was "
+                    f"written: {error}")
+            published = apply_submission_observation(observations, record)
+            try:
+                self._append_payload_locked(payload, record.seq)
+                # Durable first, then published.
+                self._submission_observations = published
+            except BaseException:
+                # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION. An advanced
+                # sequence means the record may be durable, and a READY
+                # writer must never hold ownership history that replay of
+                # its own file would contradict.
+                if self._next_seq != record.seq \
+                        and self._submission_observations is not published:
                     self._poison()
                 raise
             return record

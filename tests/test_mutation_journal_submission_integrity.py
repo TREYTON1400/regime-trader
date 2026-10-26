@@ -469,7 +469,11 @@ class TestAdoptionHydration:
                 MutationJournalWriter._adopt(
                     path=_path(tmp_path), mode=JournalMode.PAPER,
                     fingerprint="0" * 32, fd=fd, next_seq=2,
-                    submission_states={"x": _Bogus()})
+                    submission_states={"x": _Bogus()},
+                    # F17 Slice D: also required now; empty, so the state
+                    # check under test is still what refuses.
+                    prepared_digests={},
+                    submission_observations=R.EMPTY_SUBMISSION_OBSERVATIONS)
         finally:
             os.close(fd)
 

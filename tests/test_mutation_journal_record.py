@@ -1317,8 +1317,11 @@ class TestPurity:
     # `target_broker_order_id`. It is neither I/O, broker, clock nor hash:
     # only `uuid.UUID(...)` PARSING is used, never a generator -- `test_97`
     # bans the calls and the cancel suite pins that no uuid1/uuid4 appears.
+    # F17 Slice D adds `types` for `MappingProxyType` -- the read-only
+    # mapping that keeps the observation ownership index immutable. Pure
+    # stdlib; no I/O, clock or broker reach.
     ALLOWED_IMPORTS = {"__future__", "datetime", "math", "enum", "typing",
-                       "core", "uuid"}
+                       "core", "uuid", "types"}
 
     def test_96_module_imports_no_io_or_broker_modules(self):
         """X/Y: proven from the AST, not from behaviour."""

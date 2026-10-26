@@ -104,6 +104,7 @@ from core.mutation_journal import (
     require_liquidation_attempt_id_matches,
     require_risk_trip_key_matches,
     resolve_paths,
+    submission_prepared_digest,
 )
 from core.mutation_journal_record import (
     RECONCILIATION_STATES,
@@ -136,6 +137,13 @@ from core.mutation_journal_record import (
     RiskTripAcceptedRecord,
     deserialize_transition,
     prepared_records_conflict,
+    EMPTY_SUBMISSION_OBSERVATIONS,
+    OwnershipSource,
+    SubmissionObservationState,
+    apply_submission_observation,
+    broker_ownership_error,
+    deserialize_submission_observation,
+    submission_observation_error,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA, OrderIntentError
 
@@ -433,6 +441,17 @@ class ReplayResult(NamedTuple):
     #: was observed terminal. Defaulted for the same compatibility reason.
     liquidation_recovery_observations: Tuple[
         LiquidationRecoveryObservationRecord, ...] = ()
+    #: F17 SLICE D. The submission-observation family: the LATEST durable
+    #: observation per intent (a bounded diagnostic summary) plus the
+    #: PERMANENT broker-id ownership index, which no later record removes.
+    #: EVIDENCE ONLY -- never debt, never resolution, and absent from every
+    #: blocking tuple. Defaulted for the same compatibility reason as above.
+    submission_observations: SubmissionObservationState = (
+        EMPTY_SUBMISSION_OBSERVATIONS)
+    #: The content digest of each intent's PREPARED, derived from the
+    #: verified on-disk payload. Binding evidence for observations; nothing
+    #: else reads it. Defaulted for the same compatibility reason.
+    prepared_digests: Mapping[str, str] = MappingProxyType({})
 
     @property
     def mutation_reconciliation_required(self) -> bool:
@@ -970,6 +989,60 @@ def _fold_liquidation_recovery(recoveries: list, attempts: list,
     recoveries[0] = apply_liquidation_recovery(recoveries[0], record)
 
 
+def _fold_submission_observation(observations: list, intents: dict,
+                                 digests: dict, holders: dict,
+                                 payload: Mapping[str, Any], offset: int, *,
+                                 header_fingerprint: str,
+                                 header_mode_value: str) -> None:
+    """
+    Fold one `submission_recovery_observation` (F17 Slice D).
+
+    Provenance first, then the SAME pure rules the writer applies --
+    `submission_observation_error` against the intent as folded so far and
+    `broker_ownership_error` for the attributed id and any check-only
+    candidate. The intent itself is NEVER touched: no state, broker id,
+    sequence or debt changes. Only the family state advances.
+    """
+    record = _deserialize(deserialize_submission_observation, payload,
+                          offset, "submission_recovery_observation")
+    if record.account_fingerprint != header_fingerprint:
+        raise JournalIntegrityError(
+            f"submission_recovery_observation at offset {offset} carries an "
+            f"account fingerprint that does not match this journal's header.")
+    if record.mode.value != header_mode_value:
+        raise JournalIntegrityError(
+            f"submission_recovery_observation at offset {offset} claims mode "
+            f"{record.mode.value!r}, but this journal's header is "
+            f"{header_mode_value!r}.")
+    current = intents.get(record.client_order_id)
+    error = submission_observation_error(
+        prepared=None if current is None else current.prepared,
+        prepared_digest=digests.get(record.client_order_id),
+        current_state=None if current is None else current.state,
+        record=record)
+    observed = observations[0]
+    for claimed in (record.broker_order_id, record.candidate_broker_order_id):
+        if error is None:
+            error = broker_ownership_error(
+                intent_id=record.client_order_id,
+                broker_order_id=claimed,
+                source=OwnershipSource.OBSERVATION,
+                transition_broker_order_id=current.broker_order_id,
+                transition_holders=holders,
+                observation_owners=observed.owners,
+                observation_reservations=observed.reservations)
+    if error is not None:
+        raise JournalIntegrityError(
+            f"submission_recovery_observation at offset {offset} cannot "
+            f"follow the history before it: {error}")
+    try:
+        observations[0] = apply_submission_observation(observed, record)
+    except JournalRecordError as exc:
+        raise JournalIntegrityError(
+            f"submission_recovery_observation at offset {offset}: {exc}"
+        ) from exc
+
+
 def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
                           offset: int, *, header_fingerprint: str,
                           header_mode_value: str) -> None:
@@ -1095,7 +1168,10 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                  trips: Optional[list] = None,
                  attempts: Optional[list] = None,
                  outcomes: Optional[list] = None,
-                 recoveries: Optional[list] = None) -> None:
+                 recoveries: Optional[list] = None,
+                 digests: Optional[dict] = None,
+                 holders: Optional[dict] = None,
+                 observations: Optional[list] = None) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -1174,6 +1250,11 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
             last_seq=record.seq,
             transition_count=0,
         )
+        if digests is not None:
+            # From the VERIFIED ON-DISK payload, never re-serialised from
+            # the record: the binding is to what the file holds.
+            digests[record.client_order_id] = submission_prepared_digest(
+                payload)
         return
 
     if record_type == "transition":
@@ -1204,13 +1285,33 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                 f"{record.broker_order_id!r}. A broker order id is "
                 f"immutable once known."
             )
+        # F17 SLICE D: the shared ownership rule, transition side (R1/R3),
+        # in file order -- so an observation that came first binds the
+        # transition exactly as it binds the writer.
+        observed = (EMPTY_SUBMISSION_OBSERVATIONS if observations is None
+                    else observations[0])
+        error = broker_ownership_error(
+            intent_id=record.client_order_id,
+            broker_order_id=record.broker_order_id,
+            source=OwnershipSource.TRANSITION,
+            transition_broker_order_id=current.broker_order_id,
+            transition_holders={} if holders is None else holders,
+            observation_owners=observed.owners,
+            observation_reservations=observed.reservations)
+        if error is not None:
+            raise JournalIntegrityError(
+                f"transition at offset {offset} conflicts with recorded "
+                f"observation ownership: {error}")
+        broker_order_id = record.broker_order_id or current.broker_order_id
         intents[record.client_order_id] = current._replace(
             state=record.state,
-            broker_order_id=(record.broker_order_id
-                             or current.broker_order_id),
+            broker_order_id=broker_order_id,
             last_seq=record.seq,
             transition_count=current.transition_count + 1,
         )
+        if holders is not None and broker_order_id is not None:
+            holders.setdefault(broker_order_id, set()).add(
+                record.client_order_id)
         return
 
     if record_type == "cancel_prepared":
@@ -1275,6 +1376,18 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                                    offset,
                                    header_fingerprint=header_fingerprint,
                                    header_mode_value=header_mode_value)
+        return
+
+    if record_type == "submission_recovery_observation":
+        if digests is None or holders is None or observations is None:
+            raise JournalIntegrityError(
+                f"submission_recovery_observation at offset {offset} cannot "
+                f"be folded: no digest, holder or observation accumulator "
+                f"was supplied.")
+        _fold_submission_observation(
+            observations, intents, digests, holders, payload, offset,
+            header_fingerprint=header_fingerprint,
+            header_mode_value=header_mode_value)
         return
 
     # UNCHANGED, AND STILL THE LAST WORD. Two known types were added above by
@@ -1544,6 +1657,12 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         attempts: list = [None]
         outcomes: list = [None]
         recoveries: list = [()]
+        #: F17 Slice D: PREPARED digests, transition holder SETS per broker
+        #: id (legacy duplicates keep every holder), and the observation
+        #: family state. Same lifetime rules as `cancels`.
+        digests: dict = {}
+        holders: dict = {}
+        observations: list = [EMPTY_SUBMISSION_OBSERVATIONS]
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1585,7 +1704,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                         header_mode_value=mode.value,
                         baselines=baselines, trips=trips,
                         attempts=attempts, outcomes=outcomes,
-                        recoveries=recoveries)
+                        recoveries=recoveries, digests=digests,
+                        holders=holders, observations=observations)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1644,6 +1764,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                 () if attempts[0] is None else (attempts[0].attempt_id,)),
             liquidation_outcome=outcomes[0],
             liquidation_recovery_observations=recoveries[0],
+            submission_observations=observations[0],
+            prepared_digests=MappingProxyType(dict(digests)),
         )
 
         if tail is not None:
@@ -1692,7 +1814,13 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             # order id, so a resumed writer refuses a duplicate PREPARED, an
             # unknown identity, a stale predecessor or a changed broker id
             # -- each of which the next replay would refuse to read.
-            submission_states=result.intents)
+            submission_states=result.intents,
+            # F17 Slice D: the PREPARED digests and the observation family
+            # -- including the PERMANENT ownership index -- so a resumed
+            # writer refuses exactly the observations and transitions the
+            # next replay would refuse.
+            prepared_digests=result.prepared_digests,
+            submission_observations=result.submission_observations)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

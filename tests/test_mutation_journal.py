@@ -1298,6 +1298,12 @@ class TestApiAndWiring:
                           # order evidence. Grants and clears nothing.
                           "append_liquidation_recovery_observation_at_next_seq",
                           "liquidation_recovery_observations",
+                          # F17 Slice D: one non-resolving submission
+                          # observation append and its read-only evidence
+                          # (latest summary + ownership index). Grants and
+                          # clears nothing.
+                          "append_submission_observation_at_next_seq",
+                          "submission_observations",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 

@@ -111,6 +111,7 @@ import datetime as _datetime
 import math
 import uuid as _uuid
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple, Optional, Tuple
 
 from core.order_intent import (
@@ -219,6 +220,29 @@ __all__ = [
     "apply_liquidation_recovery",
     "serialize_liquidation_recovery",
     "deserialize_liquidation_recovery",
+    # -- submission recovery observation (F17 Slice D) -----------------------
+    "SubmissionObservationKind",
+    "SubmissionOrderStatus",
+    "OwnershipSource",
+    "SUBMISSION_MISMATCH_FIELDS",
+    "SUBMISSION_OBSERVATION_KEYS",
+    "SUBMISSION_EVIDENCE_KEYS",
+    "SUBMISSION_HTTP_STATUS_MIN",
+    "SUBMISSION_HTTP_STATUS_MAX",
+    "SUBMISSION_BROKER_CODE_MIN",
+    "SUBMISSION_BROKER_CODE_MAX",
+    "MAX_SUBMISSION_OBSERVATION_SEQ",
+    "MAX_SUBMISSION_OBSERVATION_FRAME_BYTES",
+    "MAX_SUBMISSION_OBSERVED_AT_TEXT",
+    "SubmissionLookupEvidence",
+    "SubmissionRecoveryObservationRecord",
+    "SubmissionObservationState",
+    "EMPTY_SUBMISSION_OBSERVATIONS",
+    "submission_observation_error",
+    "broker_ownership_error",
+    "apply_submission_observation",
+    "serialize_submission_observation",
+    "deserialize_submission_observation",
 ]
 
 
@@ -3767,4 +3791,669 @@ def deserialize_liquidation_recovery(
         seq=_require_positive_int(mapping["seq"], "seq"),
     )
     _validate_liquidation_recovery(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Submission recovery observation (F17 Slice D) -- DURABLE EVIDENCE, UNWIRED
+# ---------------------------------------------------------------------------
+#
+# ONE READ-ONLY LOOKUP OF ONE SUBMISSION OBLIGATION, RECORDED. A separate
+# record family, NOT a submission transition: it never moves an intent's
+# state, never enters a debt tuple, never clears anything, and no production
+# caller writes it yet. Every kind -- even TERMINAL_FILLED -- leaves the
+# obligation exactly as blocking as it was.
+#
+# THREE STRUCTURES, KEPT SEPARATE ON PURPOSE (design B1):
+#
+#   * the LATEST observation per intent -- a diagnostic summary, replaced by
+#     each later read, never consulted for ownership;
+#   * the OBSERVATION OWNER INDEX `broker_order_id -> client_order_id` --
+#     every id ever attributed by a consistent observation, for the life of
+#     the journal. Entries are never removed or replaced, so a later ID-less
+#     read cannot erase a reservation. Bounded by the number of unique ids
+#     recorded, not by a constant;
+#   * each intent's ESTABLISHED broker id -- from its transitions or from its
+#     one observation reservation. `broker_ownership_error` keeps the two
+#     from ever disagreeing.
+#
+# LEGACY COMPATIBILITY, STATED EXACTLY (design B2, option iii). Journals can
+# already hold one broker id on two intents through transitions alone, and
+# today's writer and replay accept that. This family does NOT make broker
+# ids repository-wide unique: transition-versus-transition duplicates keep
+# their current behaviour. What it refuses is any conflict in which at least
+# one side is an OBSERVATION. A journal with no observation records behaves
+# exactly as before.
+#
+# PREPARED BINDING (design B3). `prepared_digest` is a versioned,
+# domain-separated SHA-256 over the canonical bytes of the PREPARED payload
+# exactly as framed (sequence included). It is CONTENT BINDING ONLY: not
+# authentication -- anyone able to fabricate records can compute it -- and
+# not journal-instance identity -- two journals with identical PREPARED
+# content produce identical digests. The digest itself is computed by the
+# storage layer, which owns the canonical encoder; this module compares it.
+#
+# SIZE (final design §5). Every field below has an exact type and a finite
+# domain, so a permitted record frames to at most
+# `MAX_SUBMISSION_OBSERVATION_FRAME_BYTES`, far under the journal's
+# `MAX_RECORD_BYTES`. Out-of-domain input is REFUSED -- never truncated,
+# clamped, wrapped, nulled or relabelled -- and type and range are checked
+# before anything encodes a value.
+
+
+class SubmissionObservationKind(Enum):
+    """
+    What one exact lookup established. MIRRORS, by VALUE, the observer's
+    `ObservationKind` (a test pins the two); defined here because the record
+    layer must not import the observer. EVERY MEMBER LEAVES THE OBLIGATION
+    BLOCKING.
+    """
+
+    TERMINAL_FILLED = "terminal_filled"
+    TERMINAL_DEAD = "terminal_dead"
+    WORKING = "working"
+    UNKNOWN_STATUS = "unknown_status"
+    INCONSISTENT_FIELDS = "inconsistent_fields"
+    ABSENT = "absent"
+    LOOKUP_INCONCLUSIVE = "lookup_inconclusive"
+    LOOKUP_PERMANENT_FAILURE = "lookup_permanent_failure"
+
+
+class SubmissionOrderStatus(Enum):
+    """
+    The observed status of a FOUND, consistent order, in a CLOSED vocabulary
+    equal to `order_executor._FILLED_STATUSES`, `_TERMINAL_DEAD_STATUSES`,
+    `cancel_reconciler._KNOWN_LIVE_STATUSES` and UNRECOGNIZED (a test pins
+    it). A dedicated enum rather than the liquidation one, so the two
+    families can never be widened through each other. A status is not a
+    conclusion.
+    """
+
+    NEW = "new"
+    ACCEPTED = "accepted"
+    PARTIALLY_FILLED = "partially_filled"
+    PENDING_CANCEL = "pending_cancel"
+    PENDING_REPLACE = "pending_replace"
+    REPLACED = "replaced"
+    SUSPENDED = "suspended"
+    STOPPED = "stopped"
+    DONE_FOR_DAY = "done_for_day"
+    FILLED = "filled"
+    CANCELED = "canceled"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+    #: The status the observer could not recognise. Establishes nothing.
+    UNRECOGNIZED = "unrecognized"
+
+
+class OwnershipSource(Enum):
+    """Which kind of record is claiming a broker order id."""
+
+    OBSERVATION = "observation"
+    TRANSITION = "transition"
+
+
+#: The observer's closed vocabulary of compared-field names (a test pins it).
+SUBMISSION_MISMATCH_FIELDS: frozenset = frozenset({
+    "client_order_id", "filled_avg_price", "filled_qty", "id",
+    "limit_price", "order", "qty", "side", "stop_price", "symbol",
+    "time_in_force", "type",
+})
+
+SUBMISSION_OBSERVATION_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "client_order_id", "prepared_seq",
+    "prepared_digest", "observed_state", "account_fingerprint", "mode",
+    "kind", "broker_order_id", "candidate_broker_order_id", "order_status",
+    "filled_quantity", "mismatched_fields", "evidence", "observed_at", "seq",
+})
+
+SUBMISSION_EVIDENCE_KEYS: frozenset = frozenset({
+    "http_status", "broker_code", "exception_type",
+})
+
+#: HTTP status domain: exactly what CPython's `http.client` admits, so no
+#: status a real response can carry is refused.
+SUBMISSION_HTTP_STATUS_MIN: int = 100
+SUBMISSION_HTTP_STATUS_MAX: int = 999
+#: Broker-code domain: signed 64-bit. Wide enough to store any plausible
+#: venue code VERBATIM; an unrepresentable one is refused, never nulled.
+SUBMISSION_BROKER_CODE_MIN: int = -(2 ** 63)
+SUBMISSION_BROKER_CODE_MAX: int = 2 ** 63 - 1
+#: Ceiling on this family's sequence fields. A journal this long is
+#: physically unreachable; the bound exists only to make the frame provable,
+#: and applies to this record type alone.
+MAX_SUBMISSION_OBSERVATION_SEQ: int = 2 ** 63 - 1
+#: The conservative complete-frame bound (final design §5.1): payload 1067 +
+#: envelope 58 + newline 1. A test re-derives it from the field domains and
+#: frames the maximal record of every kind against it.
+MAX_SUBMISSION_OBSERVATION_FRAME_BYTES: int = 1126
+#: Domain of `observed_at` text: canonical `isoformat()` of an aware UTC
+#: datetime, at most `9999-12-31T23:59:59.999999+00:00`.
+MAX_SUBMISSION_OBSERVED_AT_TEXT: int = 32
+
+#: Mirrors `mutation_journal.FIRST_RECORD_SEQ`, duplicated for the same
+#: import-cycle reason as `_FINGERPRINT_HEX_LENGTH`; a test pins the two.
+_SUBMISSION_FIRST_RECORD_SEQ: int = 2
+
+# WHOLE-STRING, ASCII-ONLY CHARACTER DOMAINS, checked character by character
+# (no `re`: this module's imports are pinned). A `re.match(...$)` would
+# accept a trailing newline and `str.isidentifier()` accepts non-ASCII
+# letters; neither shortcut is used. Every permitted character needs no JSON
+# escape, so encoded length is length + 2.
+_ASCII_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
+_ASCII_UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_ASCII_DIGITS = frozenset("0123456789")
+#: client_order_id: `[a-z0-9-]{1,128}`.
+_SUBMISSION_CLIENT_ORDER_ID_DOMAIN = (
+    _ASCII_LOWER | _ASCII_DIGITS | frozenset("-"), None, 1, 128)
+#: prepared_digest: `[0-9a-f]{64}`.
+_SUBMISSION_DIGEST_DOMAIN = (
+    _ASCII_DIGITS | frozenset("abcdef"), None, 64, 64)
+#: exception class name: `[A-Za-z_][A-Za-z0-9_.]{0,63}`.
+_SUBMISSION_EXCEPTION_NAME_DOMAIN = (
+    _ASCII_LOWER | _ASCII_UPPER | _ASCII_DIGITS | frozenset("_."),
+    _ASCII_LOWER | _ASCII_UPPER | frozenset("_"), 1, 64)
+
+_SUBMISSION_FOUND_KINDS: frozenset = frozenset({
+    SubmissionObservationKind.TERMINAL_FILLED,
+    SubmissionObservationKind.TERMINAL_DEAD,
+    SubmissionObservationKind.WORKING,
+    SubmissionObservationKind.UNKNOWN_STATUS,
+})
+
+_SUBMISSION_STATUSES_FOR_KIND: "Mapping[SubmissionObservationKind, frozenset]" = {
+    SubmissionObservationKind.TERMINAL_FILLED: frozenset({
+        SubmissionOrderStatus.FILLED}),
+    SubmissionObservationKind.TERMINAL_DEAD: frozenset({
+        SubmissionOrderStatus.CANCELED, SubmissionOrderStatus.CANCELLED,
+        SubmissionOrderStatus.EXPIRED, SubmissionOrderStatus.REJECTED}),
+    SubmissionObservationKind.WORKING: frozenset({
+        SubmissionOrderStatus.NEW, SubmissionOrderStatus.ACCEPTED,
+        SubmissionOrderStatus.PARTIALLY_FILLED,
+        SubmissionOrderStatus.PENDING_CANCEL,
+        SubmissionOrderStatus.PENDING_REPLACE,
+        SubmissionOrderStatus.REPLACED, SubmissionOrderStatus.SUSPENDED,
+        SubmissionOrderStatus.STOPPED, SubmissionOrderStatus.DONE_FOR_DAY}),
+    SubmissionObservationKind.UNKNOWN_STATUS: frozenset({
+        SubmissionOrderStatus.UNRECOGNIZED}),
+}
+
+_SUBMISSION_PERMANENT_FAILURE_HTTP: frozenset = frozenset({
+    400, 401, 403, 422})
+
+
+class SubmissionLookupEvidence(NamedTuple):
+    """
+    Bounded lookup diagnostics. ALWAYS PRESENT on the record; each field is
+    None when the lookup supplied nothing. Exception CLASS NAME only, never
+    its message.
+    """
+
+    http_status: Optional[int] = None
+    broker_code: Optional[int] = None
+    exception_type: Optional[str] = None
+
+
+class SubmissionRecoveryObservationRecord(NamedTuple):
+    """
+    One read-only lookup of one submission obligation. NON-RESOLVING.
+
+    BOUND to the intent's PREPARED by `prepared_seq` AND `prepared_digest`,
+    and to its state at this point in the file by `observed_state`, which
+    must be a reconciliation state. `observed_at` is the caller's clock --
+    diagnostic only; the journal sequence is the sole trusted order.
+    """
+
+    journal_schema: int
+    client_order_id: str
+    prepared_seq: int
+    prepared_digest: str
+    observed_state: JournalState
+    account_fingerprint: str
+    mode: "JournalMode"
+    kind: SubmissionObservationKind
+    broker_order_id: Optional[str]
+    candidate_broker_order_id: Optional[str]
+    order_status: Optional[SubmissionOrderStatus]
+    filled_quantity: Optional[float]
+    mismatched_fields: Tuple[str, ...]
+    evidence: SubmissionLookupEvidence
+    observed_at: _datetime.datetime
+    seq: int
+
+
+class SubmissionObservationState(NamedTuple):
+    """
+    What this family has established so far. IMMUTABLE; rebuilt per append.
+
+    `latest` is the diagnostic summary (one per intent, sorted by
+    client_order_id). `owners` and `reservations` are the two directions of
+    the permanent observation ownership index: GROW-ONLY, never consulted
+    for debt, and never derived from `latest`.
+    """
+
+    latest: Tuple[SubmissionRecoveryObservationRecord, ...] = ()
+    owners: Mapping[str, str] = MappingProxyType({})
+    reservations: Mapping[str, str] = MappingProxyType({})
+
+
+EMPTY_SUBMISSION_OBSERVATIONS = SubmissionObservationState()
+
+
+def _require_exact_int(value: object, field: str, low: int, high: int) -> int:
+    """
+    An EXACT `int` within [low, high]. `bool`, int subclasses, floats such as
+    `404.0` and numeric strings are refused by TYPE before any comparison,
+    so none of them can satisfy an equality check like the ABSENT shape.
+    """
+    if type(value) is not int:
+        raise JournalRecordError(
+            f"{field} must be an exact int, got {type(value).__name__}. "
+            f"Booleans, floats and strings are refused, never coerced.")
+    if value < low or value > high:
+        raise JournalRecordError(
+            f"{field} is outside its domain [{low}, {high}]. It is refused "
+            f"rather than clamped, wrapped or nulled.")
+    return value
+
+
+def _require_ascii_text(value: object, field: str, domain) -> str:
+    """
+    An EXACT `str` whose EVERY character is in *domain*'s ASCII alphabet
+    (and whose first is in its leading alphabet, if any), within its length
+    bounds. Whole-string by construction: there is no anchor to get wrong.
+    """
+    alphabet, leading, min_length, max_length = domain
+    if type(value) is not str:
+        raise JournalRecordError(
+            f"{field} must be an exact str, got {type(value).__name__}.")
+    if not (min_length <= len(value) <= max_length) \
+            or any(c not in alphabet for c in value) \
+            or (leading is not None and value[0] not in leading):
+        raise JournalRecordError(
+            f"{field} is outside its ASCII domain (length {min_length}.."
+            f"{max_length}, restricted characters). It is refused rather "
+            f"than escaped, trimmed or truncated.")
+    return value
+
+
+def _require_filled_quantity(value: object) -> float:
+    """An exact, finite, non-negative float; negative zero is refused."""
+    if type(value) is not float:
+        raise JournalRecordError(
+            f"filled_quantity must be an exact float, got "
+            f"{type(value).__name__}. An int is refused rather than "
+            f"normalised: it would change type across a round trip.")
+    if not math.isfinite(value):
+        raise JournalRecordError("filled_quantity must be finite.")
+    if value < 0.0 or math.copysign(1.0, value) < 0.0:
+        raise JournalRecordError(
+            f"filled_quantity must be >= 0 with a positive sign, got "
+            f"{value!r}. Negative zero is refused, not normalised.")
+    return value
+
+
+def _require_observed_at(value: object) -> _datetime.datetime:
+    """An exact aware-UTC datetime whose canonical text fits its domain."""
+    if type(value) is not _datetime.datetime:
+        raise JournalRecordError(
+            f"observed_at must be an exact datetime, got "
+            f"{type(value).__name__}.")
+    _require_utc(value, "observed_at")
+    text = value.isoformat()
+    if len(text) > MAX_SUBMISSION_OBSERVED_AT_TEXT or not text.isascii():
+        raise JournalRecordError(
+            f"observed_at text {text!r} is outside its domain.")
+    return value
+
+
+def _validate_submission_evidence(value: object) -> SubmissionLookupEvidence:
+    if type(value) is not SubmissionLookupEvidence:
+        raise JournalRecordError(
+            f"evidence must be exactly a SubmissionLookupEvidence, got "
+            f"{type(value).__name__}.")
+    if value.http_status is not None:
+        _require_exact_int(value.http_status, "evidence.http_status",
+                           SUBMISSION_HTTP_STATUS_MIN,
+                           SUBMISSION_HTTP_STATUS_MAX)
+    if value.broker_code is not None:
+        _require_exact_int(value.broker_code, "evidence.broker_code",
+                           SUBMISSION_BROKER_CODE_MIN,
+                           SUBMISSION_BROKER_CODE_MAX)
+    if value.exception_type is not None:
+        _require_ascii_text(value.exception_type, "evidence.exception_type",
+                            _SUBMISSION_EXCEPTION_NAME_DOMAIN)
+    return value
+
+
+def _validate_mismatched_fields(value: object) -> Tuple[str, ...]:
+    if type(value) is not tuple:
+        raise JournalRecordError(
+            f"mismatched_fields must be a tuple, got {type(value).__name__}.")
+    for name in value:
+        if type(name) is not str or name not in SUBMISSION_MISMATCH_FIELDS:
+            raise JournalRecordError(
+                f"mismatched_fields holds {name!r}, which is not in the "
+                f"closed vocabulary {sorted(SUBMISSION_MISMATCH_FIELDS)}.")
+    if any(a >= b for a, b in zip(value, value[1:])):
+        raise JournalRecordError(
+            "mismatched_fields must be strictly ascending (sorted, unique).")
+    return value
+
+
+def _validate_submission_observation(
+        record: "SubmissionRecoveryObservationRecord") -> None:
+    """
+    Validate every field and the kind matrix. SHAPE ONLY: nothing here knows
+    the journal, the PREPARED or the intent's current state.
+    """
+    if type(record) is not SubmissionRecoveryObservationRecord:
+        raise JournalRecordError(
+            f"record must be exactly a SubmissionRecoveryObservationRecord, "
+            f"got {type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_ascii_text(record.client_order_id, "client_order_id",
+                        _SUBMISSION_CLIENT_ORDER_ID_DOMAIN)
+    _require_exact_int(record.prepared_seq, "prepared_seq",
+                       _SUBMISSION_FIRST_RECORD_SEQ,
+                       MAX_SUBMISSION_OBSERVATION_SEQ)
+    _require_ascii_text(record.prepared_digest, "prepared_digest",
+                        _SUBMISSION_DIGEST_DOMAIN)
+    _require_member(record.observed_state, JournalState, "observed_state")
+    if record.observed_state not in RECONCILIATION_STATES:
+        raise JournalRecordError(
+            f"observed_state {record.observed_state.value!r} is not a "
+            f"blocking reconciliation state; only an outstanding submission "
+            f"obligation is observed.")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_member(record.kind, SubmissionObservationKind, "kind")
+    _require_exact_int(record.seq, "seq", _SUBMISSION_FIRST_RECORD_SEQ + 1,
+                       MAX_SUBMISSION_OBSERVATION_SEQ)
+    if not record.prepared_seq < record.seq:
+        raise JournalRecordError(
+            f"an observation (seq {record.seq}) must follow its PREPARED "
+            f"(seq {record.prepared_seq}).")
+    _require_observed_at(record.observed_at)
+    evidence = _validate_submission_evidence(record.evidence)
+    mismatched = _validate_mismatched_fields(record.mismatched_fields)
+    for field in ("broker_order_id", "candidate_broker_order_id"):
+        value = getattr(record, field)
+        if value is not None:
+            _require_canonical_uuid(value, field)
+    if record.order_status is not None:
+        _require_member(record.order_status, SubmissionOrderStatus,
+                        "order_status")
+    if record.filled_quantity is not None:
+        _require_filled_quantity(record.filled_quantity)
+
+    kind = record.kind
+    no_evidence = evidence == SubmissionLookupEvidence()
+    if kind in _SUBMISSION_FOUND_KINDS:
+        if record.broker_order_id is None:
+            raise JournalRecordError(
+                f"a {kind.value} observation must carry the attributed "
+                f"broker_order_id.")
+        if record.candidate_broker_order_id is not None:
+            raise JournalRecordError(
+                f"a {kind.value} observation carries no candidate id; its "
+                f"id is attributed.")
+        if record.order_status not in _SUBMISSION_STATUSES_FOR_KIND[kind]:
+            raise JournalRecordError(
+                f"a {kind.value} observation cannot carry order_status "
+                f"{getattr(record.order_status, 'value', None)!r}.")
+        if record.filled_quantity is None:
+            raise JournalRecordError(
+                f"a {kind.value} observation must carry filled_quantity.")
+        if mismatched or not no_evidence:
+            raise JournalRecordError(
+                f"a {kind.value} observation carries no mismatched fields "
+                f"and no lookup-failure evidence.")
+        return
+    if record.broker_order_id is not None or record.order_status is not None \
+            or record.filled_quantity is not None:
+        raise JournalRecordError(
+            f"a {kind.value} observation attributes no order, so it carries "
+            f"no broker_order_id, order_status or filled_quantity.")
+    if kind is SubmissionObservationKind.INCONSISTENT_FIELDS:
+        if not mismatched:
+            raise JournalRecordError(
+                "an inconsistent_fields observation must name at least one "
+                "mismatched field.")
+        if not no_evidence:
+            raise JournalRecordError(
+                "an inconsistent_fields observation carries no lookup-failure "
+                "evidence.")
+        return
+    if record.candidate_broker_order_id is not None or mismatched:
+        raise JournalRecordError(
+            f"a {kind.value} observation returned no order, so it carries no "
+            f"candidate id and no mismatched fields.")
+    not_found = (evidence.http_status == 404
+                 and evidence.broker_code == _ORDER_NOT_FOUND_BROKER_CODE)
+    if kind is SubmissionObservationKind.ABSENT:
+        if not not_found:
+            raise JournalRecordError(
+                f"an ABSENT observation requires exactly HTTP 404 and broker "
+                f"code {_ORDER_NOT_FOUND_BROKER_CODE}. Necessary, not "
+                f"sufficient: ABSENT stays blocking.")
+    elif kind is SubmissionObservationKind.LOOKUP_INCONCLUSIVE:
+        if not_found:
+            raise JournalRecordError(
+                "an inconclusive observation cannot carry the exact ABSENT "
+                "evidence shape.")
+    elif evidence.http_status not in _SUBMISSION_PERMANENT_FAILURE_HTTP:
+        raise JournalRecordError(
+            f"a permanent-failure observation requires an HTTP status in "
+            f"{sorted(_SUBMISSION_PERMANENT_FAILURE_HTTP)}.")
+
+
+def submission_observation_error(
+        *, prepared: Optional[PreparedRecord],
+        prepared_digest: Optional[str],
+        current_state: Optional[JournalState],
+        record: "SubmissionRecoveryObservationRecord") -> Optional[str]:
+    """
+    Why *record* cannot be appended against this intent now, or None. PURE.
+
+    Shared verbatim by the writer (against its own held state) and replay
+    (against the state folded so far). Ownership is a separate rule --
+    `broker_ownership_error` -- because transitions share it.
+    """
+    if prepared is None or prepared_digest is None or current_state is None:
+        return (f"no durable PREPARED exists for "
+                f"{record.client_order_id!r} in this journal.")
+    if record.prepared_seq != prepared.seq:
+        return (f"the observation binds PREPARED seq {record.prepared_seq}, "
+                f"but the PREPARED is at seq {prepared.seq}.")
+    if record.prepared_digest != prepared_digest:
+        return ("the observation's prepared_digest does not equal the "
+                "digest of this journal's PREPARED content; it describes "
+                "a different PREPARED.")
+    if current_state not in RECONCILIATION_STATES:
+        return (f"the intent is {current_state.value!r}, which is not a "
+                f"blocking reconciliation state.")
+    if record.observed_state is not current_state:
+        return (f"the observation claims state "
+                f"{record.observed_state.value!r}, but the intent is "
+                f"{current_state.value!r}.")
+    if record.observed_at < prepared.created_at:
+        return "the observation is timestamped before its PREPARED."
+    if record.kind in _SUBMISSION_FOUND_KINDS:
+        if prepared.qty is None:
+            return ("a notional-sized PREPARED cannot be compared with an "
+                    "order's quantity, so it is ineligible for a consistent "
+                    "FOUND observation.")
+        if record.filled_quantity > prepared.qty:
+            return "filled_quantity exceeds the PREPARED quantity."
+        if record.kind is SubmissionObservationKind.TERMINAL_FILLED \
+                and record.filled_quantity != prepared.qty:
+            return ("a terminal_filled observation must report "
+                    "filled_quantity equal to the PREPARED quantity.")
+    return None
+
+
+def broker_ownership_error(
+        *, intent_id: str, broker_order_id: Optional[str],
+        source: OwnershipSource,
+        transition_broker_order_id: Optional[str],
+        transition_holders: "Mapping[str, Any]",
+        observation_owners: "Mapping[str, str]",
+        observation_reservations: "Mapping[str, str]") -> Optional[str]:
+    """
+    THE SHARED OWNERSHIP RULE (design §2.4), or None if *broker_order_id* may
+    be claimed by the intent *intent_id* (its client_order_id) now. PURE; used verbatim by the writer
+    and by replay, for observations and for transitions.
+
+      R1  the intent already established a DIFFERENT id (by a transition or
+          by its observation reservation);
+      R2  OBSERVATION: the id is held by any OTHER intent, through a
+          transition (every legacy holder counts) or a reservation;
+      R3  TRANSITION: the id is reserved by another intent's observation.
+
+    Transition-versus-transition cross-intent duplicates are NOT refused:
+    that is legacy behaviour this slice deliberately preserves.
+    """
+    if broker_order_id is None:
+        return None
+    for established in (transition_broker_order_id,
+                        observation_reservations.get(intent_id)):
+        if established is not None and established != broker_order_id:
+            return (f"{intent_id!r} already established a different "
+                    f"broker order id; an intent has one broker id for "
+                    f"life.")
+    owner = observation_owners.get(broker_order_id)
+    if owner is not None and owner != intent_id:
+        return ("that broker order id is reserved by another intent's "
+                "observation.")
+    if source is OwnershipSource.OBSERVATION:
+        others = set(transition_holders.get(broker_order_id, ())) \
+            - {intent_id}
+        if others:
+            return (f"that broker order id is held by {len(others)} other "
+                    f"intent(s) through transitions; observation evidence "
+                    f"never attaches to an ambiguously owned id.")
+    return None
+
+
+def apply_submission_observation(
+        state: SubmissionObservationState,
+        record: "SubmissionRecoveryObservationRecord"
+        ) -> SubmissionObservationState:
+    """
+    The family state after *record*. PURE; builds a new value.
+
+    The summary keeps the LATEST record per intent, by sequence. A
+    consistent FOUND kind adds its id to the grow-only ownership index; no
+    other kind -- and never an inconsistent candidate -- touches it. A
+    conflicting reservation raises: the caller must have applied
+    `broker_ownership_error` first, so reaching it is a defect.
+    """
+    coid = record.client_order_id
+    kept = tuple(o for o in state.latest if o.client_order_id != coid)
+    latest = tuple(sorted(kept + (record,), key=lambda o: o.client_order_id))
+    owners, reservations = state.owners, state.reservations
+    if record.kind in _SUBMISSION_FOUND_KINDS:
+        bid = record.broker_order_id
+        if owners.get(bid, coid) != coid \
+                or reservations.get(coid, bid) != bid:
+            raise JournalRecordError(
+                "observation ownership conflict reached the apply step; the "
+                "ownership rule was not applied first.")
+        owners = MappingProxyType({**owners, bid: coid})
+        reservations = MappingProxyType({**reservations, coid: bid})
+    return SubmissionObservationState(latest=latest, owners=owners,
+                                      reservations=reservations)
+
+
+def serialize_submission_observation(
+        record: "SubmissionRecoveryObservationRecord") -> dict:
+    """Render an observation as JSON-compatible primitives (all 17 keys)."""
+    _validate_submission_observation(record)
+    evidence = record.evidence
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "submission_recovery_observation",
+        "client_order_id": record.client_order_id,
+        "prepared_seq": record.prepared_seq,
+        "prepared_digest": record.prepared_digest,
+        "observed_state": record.observed_state.value,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "kind": record.kind.value,
+        "broker_order_id": record.broker_order_id,
+        "candidate_broker_order_id": record.candidate_broker_order_id,
+        "order_status": (None if record.order_status is None
+                         else record.order_status.value),
+        "filled_quantity": record.filled_quantity,
+        "mismatched_fields": list(record.mismatched_fields),
+        "evidence": {
+            "http_status": evidence.http_status,
+            "broker_code": evidence.broker_code,
+            "exception_type": evidence.exception_type,
+        },
+        "observed_at": record.observed_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_submission_observation(
+        mapping: Mapping[str, Any]) -> "SubmissionRecoveryObservationRecord":
+    """Rebuild an observation from stored primitives; every field re-checked."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored submission_recovery_observation record must be a "
+            f"mapping, got {type(mapping).__name__}.")
+    if mapping.get("record_type") != "submission_recovery_observation":
+        raise JournalRecordError(
+            f"record_type must be 'submission_recovery_observation', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, SUBMISSION_OBSERVATION_KEYS,
+                        "submission_recovery_observation")
+    raw_evidence = mapping["evidence"]
+    if type(raw_evidence) is not dict:
+        raise JournalRecordError("stored evidence must be a JSON object.")
+    _require_exact_keys(raw_evidence, SUBMISSION_EVIDENCE_KEYS,
+                        "submission observation evidence")
+    raw_fields = mapping["mismatched_fields"]
+    if type(raw_fields) is not list:
+        raise JournalRecordError("stored mismatched_fields must be a list.")
+    raw_at = mapping["observed_at"]
+    if type(raw_at) is not str or len(raw_at) > \
+            MAX_SUBMISSION_OBSERVED_AT_TEXT:
+        raise JournalRecordError(
+            "stored observed_at must be ISO-8601 text within its domain.")
+    observed_at = _parse_utc(raw_at, "observed_at")
+    if observed_at.isoformat() != raw_at:
+        raise JournalRecordError(
+            f"stored observed_at {raw_at!r} is not the canonical spelling "
+            f"{observed_at.isoformat()!r}.")
+    order_status = mapping["order_status"]
+    record = SubmissionRecoveryObservationRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        client_order_id=mapping["client_order_id"],
+        prepared_seq=mapping["prepared_seq"],
+        prepared_digest=mapping["prepared_digest"],
+        observed_state=_enum_from_value(
+            mapping["observed_state"], JournalState, "observed_state"),
+        account_fingerprint=mapping["account_fingerprint"],
+        mode=_enum_from_value(mapping["mode"], JournalMode, "mode"),
+        kind=_enum_from_value(mapping["kind"], SubmissionObservationKind,
+                              "kind"),
+        broker_order_id=mapping["broker_order_id"],
+        candidate_broker_order_id=mapping["candidate_broker_order_id"],
+        order_status=(None if order_status is None else _enum_from_value(
+            order_status, SubmissionOrderStatus, "order_status")),
+        filled_quantity=mapping["filled_quantity"],
+        mismatched_fields=tuple(raw_fields),
+        evidence=SubmissionLookupEvidence(
+            http_status=raw_evidence["http_status"],
+            broker_code=raw_evidence["broker_code"],
+            exception_type=raw_evidence["exception_type"]),
+        observed_at=observed_at,
+        seq=mapping["seq"],
+    )
+    _validate_submission_observation(record)
     return record
