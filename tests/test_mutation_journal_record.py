@@ -1611,13 +1611,20 @@ class TestNotWired:
         # serializer, no record constructor and no writer, appends nothing
         # and has zero production callers (pinned in
         # tests/test_submission_recovery_observer.py).
+        # F17 ADDS `submission_observation_recorder`, THE THIRTEENTH. It
+        # builds ONLY `SubmissionRecoveryObservationRecord` and uses only
+        # the pure rules `serialize_submission_observation`,
+        # `submission_observation_error`, `broker_ownership_error` and
+        # `apply_submission_observation`, to pre-check each record with the
+        # record layer's own rules before the writer re-checks it.
         assert direct == {"mutation_journal", "mutation_journal_replay",
                           "submission_boundary", "order_executor",
                           "cancel_boundary", "cancel_reconciler",
                           "risk_off_worker", "risk_trip_coordinator",
                           "liquidation_permit", "liquidation_boundary",
                           "liquidation_recovery",
-                          "submission_recovery_observer"}, (
+                          "submission_recovery_observer",
+                          "submission_observation_recorder"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

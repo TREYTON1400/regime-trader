@@ -1314,6 +1314,11 @@ class TestNoWiring:
         # append -- through exactly the two liquidation atomic APIs, pinned
         # in tests/test_journal_sequence_concurrency.py.
         expected.append("liquidation_boundary.py")
+        # F17 ADDS `submission_observation_recorder`: an exact-type check on
+        # the session it BORROWS, plus `JournalOrigin`. It never opens,
+        # creates or closes one, and nothing imports it (pinned in
+        # tests/test_mutation_journal.py::test_75c).
+        expected.append("submission_observation_recorder.py")
         assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):

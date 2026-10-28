@@ -772,6 +772,10 @@ class TestProductionCallerCensus:
         # open no attempt and record no outcome.
         "append_liquidation_recovery_observation_at_next_seq": {
             "liquidation_recovery.py"},
+        # F17: the observation recorder is the ONE caller of the
+        # non-resolving submission-observation append.
+        "append_submission_observation_at_next_seq": {
+            "submission_observation_recorder.py"},
     }
 
     def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
@@ -820,12 +824,15 @@ class TestProductionCallerCensus:
                 "liquidation_boundary.py"},
             "append_liquidation_recovery_observation_at_next_seq": {
                 "liquidation_recovery.py"},
+            "append_submission_observation_at_next_seq": {
+                "submission_observation_recorder.py"},
         }
         for method in ("append_prepared_at_next_seq",
                        "append_transition_at_next_seq",
                        "append_cancel_prepared_at_next_seq",
                        "append_risk_baseline_at_next_seq",
-                       "append_risk_trip_accepted_at_next_seq"):
+                       "append_risk_trip_accepted_at_next_seq",
+                       "append_submission_observation_at_next_seq"):
             assert len(self.ATOMIC_CALLERS[method]) == 1, method
         assert len(
             self.ATOMIC_CALLERS["append_cancel_transition_at_next_seq"]) == 2
@@ -895,7 +902,9 @@ class TestProductionCallerCensus:
                                       "liquidation_recovery.py",
                                       "risk_off_worker.py",
                                       "risk_trip_coordinator.py",
-                                      "submission_boundary.py"], users
+                                      "submission_boundary.py",
+                                      "submission_observation_recorder.py"
+                                      ], users
         assert users.count("submission_boundary.py") == 2, (
             "exactly two drafts: the PREPARED record and the transition")
         assert users.count("cancel_boundary.py") == 2, (
@@ -920,6 +929,10 @@ class TestProductionCallerCensus:
         # the non-resolving recovery observation.
         assert users.count("liquidation_recovery.py") == 1, (
             "exactly one draft: the recovery observation")
+        # F17: the observation recorder builds ONE draft kind, the
+        # non-resolving submission observation.
+        assert users.count("submission_observation_recorder.py") == 1, (
+            "exactly one draft: the submission observation")
 
     def test_the_defining_module_only_defines_it(self):
         tree = ast.parse(pathlib.Path(

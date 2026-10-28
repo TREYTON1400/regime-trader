@@ -22,8 +22,10 @@ WHAT THIS IS NOT -- and every line below depends on the distinction:
   * NOT AN ADMISSION INPUT. The report carries no admission-safe flag,
     clearance token or authority. Only a fresh replay decides admission,
     and the obligations it reads are untouched by this pass.
-  * UNWIRED. Nothing in production calls or imports this module; a census
-    test pins that. Startup integration is a separate, unapproved slice.
+  * UNWIRED. Its one production importer is the submission-observation
+    recorder (`core/submission_observation_recorder.py`), which is itself
+    unwired; census tests pin both. Startup integration is a separate,
+    unapproved slice.
 
 ABSENT IS NOT PROOF OF NO SUBMISSION. Only the client's narrow ABSENT (HTTP
 404 with Alpaca code 40410000) is reported as `ABSENT`, and it stays
@@ -58,7 +60,10 @@ holds for that intent, that belongs to another intent in the journal, or
 that two observed intents share, is an ownership conflict: the pass ABORTS
 with `SubmissionObservationAborted` and returns no report. Checking an
 inconsistent observation's id is not attributing it: such an observation
-still records no broker id.
+records no ATTRIBUTED broker id. It carries that canonical id only as
+`candidate_broker_order_id`, which is CHECK-ONLY -- evidence a later
+ownership check may compare against, never attribution and never a
+reservation. Every other kind's candidate is None.
 
 COMPLETENESS. Before any client contact -- including on an empty batch --
 every intent in the replay must be well-formed, and the supplied obligations
@@ -186,13 +191,14 @@ class SubmissionObservation:
     """
 
     __slots__ = ("client_order_id", "starting_state", "kind",
-                 "broker_order_id", "status", "filled_quantity",
-                 "mismatched_fields", "http_status", "broker_code",
-                 "exception_type")
+                 "broker_order_id", "candidate_broker_order_id", "status",
+                 "filled_quantity", "mismatched_fields", "http_status",
+                 "broker_code", "exception_type")
 
     def __init__(self, *, client_order_id: str, starting_state: JournalState,
                  kind: ObservationKind,
                  broker_order_id: Optional[str] = None,
+                 candidate_broker_order_id: Optional[str] = None,
                  status: Optional[str] = None,
                  filled_quantity: Optional[float] = None,
                  mismatched_fields: Tuple[str, ...] = (),
@@ -202,7 +208,9 @@ class SubmissionObservation:
         for name, value in (
                 ("client_order_id", client_order_id),
                 ("starting_state", starting_state), ("kind", kind),
-                ("broker_order_id", broker_order_id), ("status", status),
+                ("broker_order_id", broker_order_id),
+                ("candidate_broker_order_id", candidate_broker_order_id),
+                ("status", status),
                 ("filled_quantity", filled_quantity),
                 ("mismatched_fields", tuple(mismatched_fields)),
                 ("http_status", http_status), ("broker_code", broker_code),
@@ -250,7 +258,9 @@ class SubmissionObservationReport:
 # Pure helpers
 # ---------------------------------------------------------------------------
 
-_EXCEPTION_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}$")
+# WHOLE-STRING, via `fullmatch`. A `match` with `$` would also accept one
+# trailing newline, which the durable record's domain refuses.
+_EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,63}")
 
 
 def _bounded_int(value: Any) -> Optional[int]:
@@ -258,7 +268,7 @@ def _bounded_int(value: Any) -> Optional[int]:
 
 
 def _bounded_exception_name(value: Any) -> Optional[str]:
-    if type(value) is str and _EXCEPTION_NAME.match(value):
+    if type(value) is str and _EXCEPTION_NAME.fullmatch(value):
         return value
     return None
 
@@ -331,7 +341,8 @@ def classify_observation(*, client_order_id: str, starting_state: JournalState,
     CANONICAL broker order id -- consistent fields or not -- that id, for the
     caller's ownership checks; otherwise None. Returning it for an
     INCONSISTENT_FIELDS observation is deliberate and is NOT attribution:
-    the observation itself still records no broker id. An inconsistent
+    the observation records no ATTRIBUTED broker id, only the same id as
+    its check-only `candidate_broker_order_id`. An inconsistent
     symbol, quantity, price or status must never hide an ownership conflict
     the id alone would reveal.
 
@@ -380,10 +391,12 @@ def classify_observation(*, client_order_id: str, starting_state: JournalState,
                 AbortReason.IDENTITY_MISMATCH,
                 client_order_id=client_order_id)
         # Unattributed -- but a canonical id it carries still goes to the
-        # ownership checks, for the same reason as any inconsistent field.
+        # ownership checks, for the same reason as any inconsistent field,
+        # and is kept on the observation as a check-only candidate.
+        candidate = _canonical_uuid(order.get("id"))
         return _obs(ObservationKind.INCONSISTENT_FIELDS,
-                    mismatched_fields=("client_order_id",)), \
-            _canonical_uuid(order.get("id"))
+                    candidate_broker_order_id=candidate,
+                    mismatched_fields=("client_order_id",)), candidate
 
     broker_order_id = _canonical_uuid(order.get("id"))
     mismatched = list(_mismatched_fields(prepared, order))
@@ -418,6 +431,7 @@ def classify_observation(*, client_order_id: str, starting_state: JournalState,
 
     if mismatched:
         return _obs(ObservationKind.INCONSISTENT_FIELDS,
+                    candidate_broker_order_id=broker_order_id,
                     mismatched_fields=tuple(mismatched)), broker_order_id
 
     if status in _FILLED_STATUSES:
@@ -554,8 +568,13 @@ def observe_submission_debt(*, replay: Any, client: Any
     verify the client's own account/mode provenance, and only then make at
     most one lookup invocation per obligation, in sorted `client_order_id`
     order. A complete pass returns a report; an identity or ownership
-    conflict aborts with no report. Interrupts and unexpected exceptions
-    propagate unchanged; nothing is swallowed or converted to an outcome.
+    conflict aborts with no report. Whatever the client's lookup RAISES
+    propagates unchanged, except `OrderLookupIdentityError`, which aborts
+    as IDENTITY_MISMATCH. Nothing raised is swallowed or converted to an
+    outcome HERE. Note that the genuine `AlpacaClient` converts an ordinary
+    exception raised inside its own `_trading` call into a returned
+    INCONCLUSIVE result before this function sees it; such a result is
+    classified like any other. Interrupts are never converted by it.
 
     A clean journal (no obligations) returns an empty report with no client
     contact at all.

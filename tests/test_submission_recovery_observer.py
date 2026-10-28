@@ -443,7 +443,8 @@ class TestAbsentAndFailures:
         assert client.calls == order[:2]
 
     @pytest.mark.parametrize("bad", ["Has Space", "x" * 80, "a;rm", 7,
-                                     "line\nbreak"])
+                                     "line\nbreak", "Foo\n",
+                                     "X" * 64 + "\n"])
     def test_24_exception_type_is_bounded(self, tmp_path, bad):
         _, obs = _observe_one(tmp_path, lambda c: OrderLookupResult(
             outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
@@ -459,6 +460,110 @@ class TestAbsentAndFailures:
                                           for s in obs.__slots__))
         assert "PKSECRET" not in rendered and "123.45" not in rendered
         assert ACCOUNT not in rendered
+        assert "candidate_broker_order_id" in obs.__slots__
+        assert obs.candidate_broker_order_id is None
+
+    # -- O4: exception-name boundaries and the check-only candidate slot --
+
+    @pytest.mark.parametrize("name,kept", [
+        ("X" * 64, True), ("X" * 65, False), ("_", True), ("a.b_C9", True),
+        ("9abc", False), ("", False), ("X" * 63 + "\n", False)],
+        ids=["64", "65", "underscore", "dotted", "leading-digit", "empty",
+             "63+newline"])
+    def test_24b_exception_name_length_boundaries(self, tmp_path, name, kept):
+        _, obs = _observe_one(tmp_path, lambda c: OrderLookupResult(
+            outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
+            exception_type=name))
+        assert obs.exception_type == (name if kept else None)
+
+    def test_24c_exception_name_agrees_exactly_with_the_record_domain(self):
+        """
+        Cross-layer property: the observer keeps a name iff the durable
+        record's domain admits it, so the recorder never meets a kept name
+        it must refuse for its spelling alone.
+        """
+        import random
+        from core.mutation_journal_record import (
+            JournalRecordError, _SUBMISSION_EXCEPTION_NAME_DOMAIN,
+            _require_ascii_text)
+        alphabet = ("abcXYZ019_." + " \n\t-;é\x00")
+        rng = random.Random(20261028)
+        samples = ["", "\n", "A\n", "A" * 64, "A" * 65, "A" * 64 + "\n",
+                   "é", "a b", "_a", ".a", "1a"]
+        samples += ["".join(rng.choice(alphabet)
+                            for _ in range(rng.randint(0, 66)))
+                    for _ in range(4000)]
+        for value in samples:
+            try:
+                _require_ascii_text(value, "exception_type",
+                                    _SUBMISSION_EXCEPTION_NAME_DOMAIN)
+                admitted = True
+            except JournalRecordError:
+                admitted = False
+            assert (OBS._bounded_exception_name(value) == value) is admitted, \
+                repr(value)
+
+    @pytest.mark.parametrize("over,mismatched", [
+        (dict(qty=2.0), ("qty",)),
+        (dict(symbol="QQQ", status="filled", filled_qty=1.0),
+         ("symbol",)),
+        (dict(client_order_id=""), ("client_order_id",)),
+    ], ids=["qty", "symbol", "unechoed-identity"])
+    def test_25b_inconsistent_carries_a_check_only_candidate(
+            self, tmp_path, over, mismatched):
+        cid, obs = _observe_one(tmp_path, lambda c: _found(c, **over))
+        assert obs.kind is ObservationKind.INCONSISTENT_FIELDS
+        assert obs.mismatched_fields == mismatched
+        assert obs.broker_order_id is None
+        canonical = str(uuid.uuid5(uuid.NAMESPACE_URL, cid))
+        assert obs.candidate_broker_order_id == canonical
+        assert str(uuid.UUID(obs.candidate_broker_order_id)) == canonical
+
+    @pytest.mark.parametrize("answer", [
+        lambda c: _found(c, id="not-a-uuid"),
+        lambda c: _found(c, id=str(uuid.uuid4()).upper()),
+        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
+                                    client_order_id=c, order=None),
+    ], ids=["non-uuid", "non-canonical-uuid", "no-body"])
+    def test_25c_inconsistent_without_a_canonical_id_has_no_candidate(
+            self, tmp_path, answer):
+        _, obs = _observe_one(tmp_path, answer)
+        assert obs.kind is ObservationKind.INCONSISTENT_FIELDS
+        assert obs.broker_order_id is None
+        assert obs.candidate_broker_order_id is None
+
+    @pytest.mark.parametrize("answer,kind", [
+        (lambda c: _found(c, status="filled", filled_qty=1.0),
+         ObservationKind.TERMINAL_FILLED),
+        (lambda c: _found(c, status="canceled"), ObservationKind.TERMINAL_DEAD),
+        (lambda c: _found(c, status="new"), ObservationKind.WORKING),
+        (lambda c: _found(c, status="mystery"), ObservationKind.UNKNOWN_STATUS),
+        (lambda c: OrderLookupResult(
+            outcome=OrderLookupOutcome.ABSENT, client_order_id=c,
+            http_status=404, broker_code=40410000),
+         ObservationKind.ABSENT),
+        (lambda c: OrderLookupResult(
+            outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
+            http_status=503), ObservationKind.LOOKUP_INCONCLUSIVE),
+        (lambda c: OrderLookupResult(
+            outcome=OrderLookupOutcome.PERMANENT_FAILURE, client_order_id=c,
+            http_status=403), ObservationKind.LOOKUP_PERMANENT_FAILURE),
+    ], ids=lambda v: getattr(v, "value", "answer"))
+    def test_25d_every_other_kind_has_no_candidate(self, tmp_path, answer,
+                                                    kind):
+        _, obs = _observe_one(tmp_path, answer)
+        assert obs.kind is kind
+        assert obs.candidate_broker_order_id is None
+
+    def test_25e_candidate_observation_holds_no_payload(self, tmp_path):
+        cid, obs = _observe_one(tmp_path, lambda c: _found(
+            c, qty=2.0, filled_avg_price=123.45, extra_secret="PKSECRET"))
+        assert obs.kind is ObservationKind.INCONSISTENT_FIELDS
+        rendered = repr(obs) + repr(tuple(getattr(obs, s)
+                                          for s in obs.__slots__))
+        assert "PKSECRET" not in rendered and "123.45" not in rendered
+        assert ACCOUNT not in rendered
+        assert "candidate" not in repr(obs)
 
 
 # ===========================================================================
@@ -1056,8 +1161,13 @@ def _production_files():
 
 class TestCensus:
 
-    def test_70_zero_production_integration(self):
-        """Only the definition exists; nothing imports or calls it."""
+    def test_70_only_the_recorder_integrates_the_observer(self):
+        """
+        The observer has exactly one production consumer: the unwired
+        submission-observation recorder. Its hits are exactly one import of
+        this module and references to `observe_submission_debt` -- never
+        `classify_observation`. Every other production file has none.
+        """
         hits = []
         for f in _production_files():
             if not f.exists() or f.name == "submission_recovery_observer.py":
@@ -1079,7 +1189,25 @@ class TestCensus:
                         "core.submission_recovery_observer",
                         "submission_recovery_observer"):
                     hits.append((f.name, n.lineno))
-        assert hits == [], hits
+        recorder = "submission_observation_recorder.py"
+        assert {name for name, _ in hits} == {recorder}, hits
+        tree = ast.parse((REPO / "core" / recorder).read_text())
+        imports = [n for n in ast.walk(tree)
+                   if isinstance(n, ast.ImportFrom) and n.module
+                   and "submission_recovery_observer" in n.module]
+        assert len(imports) == 1, imports
+        assert imports[0].module == "core.submission_recovery_observer"
+        assert not any(isinstance(n, ast.Import) and any(
+            "submission_recovery_observer" in a.name for a in n.names)
+            for n in ast.walk(tree))
+        named = {getattr(n, "id", getattr(n, "attr", None))
+                 for n in ast.walk(tree)
+                 if isinstance(n, (ast.Name, ast.Attribute))}
+        assert "observe_submission_debt" in named
+        assert "classify_observation" not in named
+        assert not any(isinstance(n, ast.Constant) and n.value in (
+            "core.submission_recovery_observer",
+            "submission_recovery_observer") for n in ast.walk(tree))
 
     def test_71_transitive_production_import_closure_excludes_observer(self):
         """No production module reaches the observer, even indirectly."""
@@ -1096,8 +1224,9 @@ class TestCensus:
                     deps.update(a.name for a in n.names)
             graph[mod] = deps
         target = "core.submission_recovery_observer"
+        recorder = "core.submission_observation_recorder"
         for start in graph:
-            if start == target:
+            if start in (target, recorder):
                 continue
             seen, stack = set(), [start]
             while stack:
@@ -1107,6 +1236,9 @@ class TestCensus:
                 seen.add(cur)
                 stack.extend(d for d in graph.get(cur, ()) if d in graph)
             assert target not in seen, start
+            # The recorder itself is unreachable from the rest of
+            # production, so the observer stays unreachable through it.
+            assert recorder not in seen, start
 
     def test_72_module_names_no_write_or_mutation_capability(self):
         tree = ast.parse((REPO / "core" /

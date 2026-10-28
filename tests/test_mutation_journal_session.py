@@ -1063,12 +1063,17 @@ class TestNoWiring:
     #: `liquidation_boundary` is the sixth (circuit-breaker L2-D2B): it
     #: exact-type-checks the session it reads from its owning runtime and
     #: appends ONLY the two liquidation records, through their atomic APIs.
+    #: `submission_observation_recorder` is the seventh (F17): it
+    #: exact-type-checks the `JournalSession` it BORROWS and reads its
+    #: `JournalOrigin`. It never opens, creates or closes a session, and it
+    #: has no production caller.
     SESSION_IMPORTERS = ("cancel_boundary.py",
                          "liquidation_boundary.py",
                          "liquidation_permit.py",
                          "mutation_replay_gate.py",
                          "order_executor.py",
-                         "submission_boundary.py")
+                         "submission_boundary.py",
+                         "submission_observation_recorder.py")
 
     def test_55_only_sanctioned_modules_import_the_session(self):
         """
@@ -1128,7 +1133,9 @@ class TestNoWiring:
                                           "liquidation_permit.py",
                                           "mutation_replay_gate.py",
                                           "order_executor.py",
-                                          "submission_boundary.py"), \
+                                          "submission_boundary.py",
+                                          "submission_observation_recorder.py"
+                                          ), \
             self.SESSION_IMPORTERS
         assert tw.COMPOSITION_ROOT not in self.SESSION_IMPORTERS
         for entry in self.SESSION_IMPORTERS:

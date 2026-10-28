@@ -1395,6 +1395,14 @@ class TestApiAndWiring:
         # appends nothing and has zero production callers; pinned by name
         # just below.
         expected.add("submission_recovery_observer")
+        # A NINTH, F17 OBSERVATION RECORDER. It imports the writer CLASS
+        # only to exact-type-check the writer its borrowed session carries,
+        # `WriterState` for the READY/POISONED checks, `MutationJournalError`
+        # to classify an append's outcome, and the PURE `account_fingerprint`
+        # to bind the client's own account. It never calls `create`, never
+        # reads `next_seq`, and appends only through the one observation
+        # atomic API. Pinned by name just below.
+        expected.add("submission_observation_recorder")
         assert importers == expected, sorted(importers)
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
@@ -1412,6 +1420,16 @@ class TestApiAndWiring:
                           and n.module == "core.mutation_journal"
                           for a in n.names}
         assert observer_names == {"account_fingerprint"}, observer_names
+        recorder = ast.parse((pathlib.Path(__file__).resolve().parent.parent
+                              / "core" / "submission_observation_recorder.py"
+                              ).read_text())
+        recorder_names = {a.name for n in ast.walk(recorder)
+                          if isinstance(n, ast.ImportFrom)
+                          and n.module == "core.mutation_journal"
+                          for a in n.names}
+        assert recorder_names == {"MutationJournalWriter", "WriterState",
+                                  "MutationJournalError",
+                                  "account_fingerprint"}, recorder_names
 
     def test_75c_the_journal_layer_ends_in_a_leaf(self):
         """
@@ -1478,8 +1496,15 @@ class TestApiAndWiring:
         # append -- through exactly the two liquidation atomic APIs, pinned
         # in tests/test_journal_sequence_concurrency.py.
         expected.add("liquidation_boundary")
+        # F17 ADDS `submission_observation_recorder`: an exact-type check on
+        # the session it BORROWS, plus `JournalOrigin`. It never opens,
+        # creates or closes one, and it must itself be a leaf (asserted
+        # below), so the leaf property survives.
+        expected.add("submission_observation_recorder")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
+        assert consumers("submission_observation_recorder") == set(), \
+            sorted(consumers("submission_observation_recorder"))
 
         for module in ("mutation_journal_replay", "mutation_journal_session"):
             reach = _reachable(graph, module)
