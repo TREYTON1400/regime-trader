@@ -1067,12 +1067,19 @@ class TestNoWiring:
     #: exact-type-checks the `JournalSession` it BORROWS and reads its
     #: `JournalOrigin`. It never opens, creates or closes a session, and it
     #: has no production caller.
+    #:
+    #: `submission_observation_command` is the eighth (F17 invocation
+    #: contract REVISION 1, C2): the explicitly invoked PAPER observation
+    #: command opens the EXISTING journal with `allow_create=False`, reads
+    #: `JournalOrigin`, borrows the session for one recorder pass and closes
+    #: it. It builds no runtime and grants no authority.
     SESSION_IMPORTERS = ("cancel_boundary.py",
                          "liquidation_boundary.py",
                          "liquidation_permit.py",
                          "mutation_replay_gate.py",
                          "order_executor.py",
                          "submission_boundary.py",
+                         "submission_observation_command.py",
                          "submission_observation_recorder.py")
 
     def test_55_only_sanctioned_modules_import_the_session(self):
@@ -1134,6 +1141,7 @@ class TestNoWiring:
                                           "mutation_replay_gate.py",
                                           "order_executor.py",
                                           "submission_boundary.py",
+                                          "submission_observation_command.py",
                                           "submission_observation_recorder.py"
                                           ), \
             self.SESSION_IMPORTERS

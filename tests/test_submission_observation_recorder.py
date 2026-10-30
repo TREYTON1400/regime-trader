@@ -2302,7 +2302,12 @@ class TestCensus:
                         n, "id", getattr(n, "attr", "")) == \
                         "record_submission_observations":
                     hits.append(f.name)
-        assert hits == [], hits
+        # F17 OBSERVATION COMMAND (invocation contract REVISION 1, C8): the
+        # ONE sanctioned production caller -- exactly one import of this
+        # module and exactly one reference to the entry point (its single
+        # call), both in the explicitly invoked PAPER command. Nothing else.
+        assert hits == ["submission_observation_command.py",
+                        "submission_observation_command.py"], hits
 
     def test_a24_imports(self):
         modules = {n.module for n in ast.walk(_tree())

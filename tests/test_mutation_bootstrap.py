@@ -1055,6 +1055,11 @@ class TestSurface:
         THE CENSUS THIS SLICE ADDS TO. Provisioning supplies True (creation)
         and False (its verification reopen); bootstrap supplies False and
         nothing else. Ordinary runtime still supplies neither.
+
+        F17 OBSERVATION COMMAND (invocation contract REVISION 1, C1): the
+        explicitly invoked PAPER observation command is the one further,
+        owner-authorised creation-free open -- exactly `["False"]`, never
+        `True`. It builds no runtime and grants no authority.
         """
         setters = {}
         for path in sorted((_repo_root() / "core").glob("*.py")):
@@ -1070,6 +1075,7 @@ class TestSurface:
         assert setters == {
             "core/mutation_journal_provisioning.py": ["True", "False"],
             "core/mutation_bootstrap.py": ["False"],
+            "core/submission_observation_command.py": ["False"],
         }, setters
 
     def test_55_ordinary_runtime_still_opens_no_journal(self):

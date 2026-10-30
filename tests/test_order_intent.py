@@ -1007,9 +1007,13 @@ class TestNotWired:
         expected.add("liquidation_boundary")
         # F17 ADDS `submission_observation_recorder`: an exact-type check on
         # the session it BORROWS, plus `JournalOrigin`. It never opens,
-        # creates or closes one, and nothing imports it (pinned in
-        # tests/test_mutation_journal.py::test_75c).
+        # creates or closes one, and its only importer is the observation
+        # command (pinned in tests/test_mutation_journal.py::test_75c).
         expected.add("submission_observation_recorder")
+        # F17 OBSERVATION COMMAND (invocation contract REVISION 1, C7): the
+        # explicitly invoked PAPER command opens the EXISTING journal with
+        # `allow_create=False` for one recorder pass and closes it.
+        expected.add("submission_observation_command")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

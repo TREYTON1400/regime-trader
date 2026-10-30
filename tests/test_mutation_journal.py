@@ -1403,6 +1403,13 @@ class TestApiAndWiring:
         # reads `next_seq`, and appends only through the one observation
         # atomic API. Pinned by name just below.
         expected.add("submission_observation_recorder")
+        # A TENTH, F17 OBSERVATION COMMAND (invocation contract REVISION 1,
+        # C3). The explicitly invoked PAPER command imports `JournalMode` to
+        # name the mode it opens, and `MutationJournalError`/`JournalLockError`
+        # to report a journal-layer refusal. It never calls `create`, never
+        # holds the writer CLASS and appends nothing: its only journal write
+        # path is the recorder.
+        expected.add("submission_observation_command")
         assert importers == expected, sorted(importers)
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
@@ -1501,10 +1508,20 @@ class TestApiAndWiring:
         # creates or closes one, and it must itself be a leaf (asserted
         # below), so the leaf property survives.
         expected.add("submission_observation_recorder")
+        # F17 OBSERVATION COMMAND (invocation contract REVISION 1, C4): the
+        # explicitly invoked PAPER command opens the EXISTING journal with
+        # `allow_create=False` for one recorder pass and closes it.
+        expected.add("submission_observation_command")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
-        assert consumers("submission_observation_recorder") == set(), \
+        # C5: the recorder has exactly ONE consumer -- that command -- and
+        # nothing consumes the command itself, so the layer still ends in a
+        # leaf one step further out.
+        assert consumers("submission_observation_recorder") == {
+            "submission_observation_command"}, \
             sorted(consumers("submission_observation_recorder"))
+        assert consumers("submission_observation_command") == set(), \
+            sorted(consumers("submission_observation_command"))
 
         for module in ("mutation_journal_replay", "mutation_journal_session"):
             reach = _reachable(graph, module)

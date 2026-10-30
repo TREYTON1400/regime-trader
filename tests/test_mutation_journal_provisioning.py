@@ -1172,6 +1172,11 @@ class TestAllowCreateCensus:
         expected = {"core/mutation_journal_provisioning.py": ["True", "False"]}
         if tw.bootstrap_module_exists():
             expected["core/" + tw.BOOTSTRAP_MODULE] = ["False"]
+        # F17 OBSERVATION COMMAND (C10, owner-authorised 2026-10-29): the
+        # explicitly invoked PAPER observation command opens the EXISTING
+        # journal once, with `False` only. Provisioning stays the only
+        # production `True`.
+        expected["core/submission_observation_command.py"] = ["False"]
         assert setters == expected, setters
 
     def test_65_no_entry_point_passes_allow_create(self):

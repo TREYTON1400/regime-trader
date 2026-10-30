@@ -1316,9 +1316,14 @@ class TestNoWiring:
         expected.append("liquidation_boundary.py")
         # F17 ADDS `submission_observation_recorder`: an exact-type check on
         # the session it BORROWS, plus `JournalOrigin`. It never opens,
-        # creates or closes one, and nothing imports it (pinned in
-        # tests/test_mutation_journal.py::test_75c).
+        # creates or closes one, and its only importer is the observation
+        # command (pinned in tests/test_mutation_journal.py::test_75c).
         expected.append("submission_observation_recorder.py")
+        # F17 OBSERVATION COMMAND (invocation contract REVISION 1, C6): the
+        # explicitly invoked PAPER command opens the EXISTING journal with
+        # `allow_create=False` for one recorder pass and closes it. Nothing
+        # imports the command.
+        expected.append("submission_observation_command.py")
         assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):

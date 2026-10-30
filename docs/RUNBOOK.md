@@ -465,6 +465,91 @@ preserved, never deleted.
 
 ---
 
+## 8c. Recording Broker Observations for Unresolved Submissions (PAPER, evidence only)
+
+When startup refuses because the journal owes **submission** reconciliation, this optional,
+explicitly run command records what the broker currently says about each outstanding
+submission. **It is evidence only.** Every obligation stays blocking afterwards, startup still
+refuses, and nothing is resolved, cleared, admitted, restored or re-armed. It is never run
+automatically, and startup does not call it.
+
+```bash
+# Stop the trading process first. The command refuses while anything else holds the journal.
+python -m core.submission_observation_command \
+    --expected-account <ACCOUNT_ID> \
+    --deadline-seconds <SECONDS> \
+    --max-obligations <N>
+# Optional: --config <path to settings.yaml>   (same default as main.py)
+python -m core.submission_observation_command --help
+```
+
+All three arguments are required, and none has a default:
+
+- `--expected-account`: the broker account the journal is bound to. It is checked against
+  the journal header after the journal is locked, then against the broker's own answer. It is
+  never printed.
+- `--deadline-seconds`: positive and finite. See the deadline limits below.
+- `--max-obligations`: a positive whole number. If more submissions are outstanding than this,
+  the **whole pass is refused before any order lookup**. The pass is never truncated.
+
+**What it touches.**
+
+- **The broker:** reads only. That is one account/health check, then up to one order lookup per
+  outstanding submission. It places, cancels and closes nothing.
+- **The local PAPER journal:** when the pass records, one durable, non-resolving observation
+  record per outstanding submission.
+
+It works only on PAPER and only on an **existing** journal. It never creates, provisions,
+repairs, truncates or deletes one. A missing journal is refused.
+
+**Order of operations (lock first).**
+
+1. The command refuses unless Ctrl-C works, meaning SIGINT is Python's default handler. A
+   process started with SIGINT ignored is refused.
+2. It refuses LIVE before building any broker client.
+3. It opens and **exclusively locks** the existing journal, and checks that it is bound to the
+   stated account. **No broker contact happens before this point.** A journal held by a
+   running trading process is refused, with no broker contact.
+4. It builds the broker client **while holding the lock**. This is the one account/health read.
+   It then requires PAPER and the stated account.
+5. It applies the obligation limit. It then makes one observation pass, closes the journal and
+   exits.
+
+While the command runs, a trading start will refuse with a lock conflict. Let it finish first.
+
+**The deadline is cooperative, not a time limit.** It is checked only when the pass starts and
+after each completed order lookup. It cannot stop an order lookup already in progress (that
+lookup's own retries and back-off apply), the account check, the recording step or cleanup.
+When it fires, **nothing is recorded.** Use Ctrl-C to stop the command. There is no promise of
+a maximum total running time.
+
+**Reading the output.** The output gives counts, the reason, at most one client order id where
+one is needed, the broker contact made, and the exit code. It never prints account ids,
+fingerprints, credentials or raw broker messages.
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| 0 | No outstanding submissions, or all observed and recorded | Debt is still blocking: resolve it by hand |
+| 2 | Refused before any order lookup (arguments, Ctrl-C precondition, config, LIVE, journal missing or locked or wrong account, broker client or identity, the obligation limit, or a recorder refusal) | Read the reason. Nothing was recorded |
+| 3 | Not recorded, or stopped after a **definite** recorded prefix, or the deadline was reached | The report says how many were recorded |
+| 4 | One record's outcome is **UNCERTAIN** | Only a fresh journal replay decides. Start (or rerun) to replay; a damaged final record will be refused |
+| 5 | Observation aborted (for example a broker-id ownership conflict), an internal defect, or an unexpected failure | Investigate manually. Nothing was recorded |
+| 6 | The pass result is shown, but **cleanup failed** | See below |
+
+**Cleanup never proves the lock was released.** The command attempts to close the journal
+exactly once. A normal return does not prove release, because operating-system errors during
+unlock and close are suppressed by the journal writer. The report says so on its own line.
+Process exit releases the lock at the operating-system level. If a later start reports a lock
+conflict, look for a surviving process before anything else. There is no forced release,
+retry, watchdog or automatic repair.
+
+If the command is interrupted (Ctrl-C), the interrupt is re-raised after cleanup. In-memory
+progress is then unknown, and the journal holds between zero and all of this pass's records.
+The next start's fresh replay decides. **Do not delete, re-provision or edit the journal** to
+get past any of these outcomes.
+
+---
+
 ## 9. Credential Rotation
 
 Alpaca broker credentials live in the **project-root `.env`** file, not in

@@ -1190,7 +1190,25 @@ class TestCensus:
                         "submission_recovery_observer"):
                     hits.append((f.name, n.lineno))
         recorder = "submission_observation_recorder.py"
-        assert {name for name, _ in hits} == {recorder}, hits
+        # F17 OBSERVATION COMMAND (invocation contract REVISION 1, C9a): the
+        # command's ONLY observer reference is one import of exactly the
+        # abort exception type it reports. It names neither entry point.
+        command = "submission_observation_command.py"
+        assert {name for name, _ in hits} == {recorder, command}, hits
+        ctree = ast.parse((REPO / "core" / command).read_text())
+        cimports = [n for n in ast.walk(ctree)
+                    if isinstance(n, (ast.Import, ast.ImportFrom))
+                    and ("submission_recovery_observer" in
+                         (getattr(n, "module", None) or "")
+                         or any("submission_recovery_observer" in a.name
+                                for a in n.names))]
+        assert len(cimports) == 1, cimports
+        assert isinstance(cimports[0], ast.ImportFrom)
+        assert cimports[0].module == "core.submission_recovery_observer"
+        assert [(a.name, a.asname) for a in cimports[0].names] == [
+            ("SubmissionObservationAborted", None)]
+        assert [line for name, line in hits if name == command] == [
+            cimports[0].lineno], hits
         tree = ast.parse((REPO / "core" / recorder).read_text())
         imports = [n for n in ast.walk(tree)
                    if isinstance(n, ast.ImportFrom) and n.module
@@ -1225,8 +1243,15 @@ class TestCensus:
             graph[mod] = deps
         target = "core.submission_recovery_observer"
         recorder = "core.submission_observation_recorder"
+        # F17 OBSERVATION COMMAND (invocation contract REVISION 1, C9b): the
+        # explicitly invoked PAPER command reaches the recorder (its one
+        # caller) and imports the observer's abort type. It is skipped as a
+        # START only; it must itself be unreachable from every other start,
+        # so nothing else reaches the observer or the recorder through it.
+        command = "core.submission_observation_command"
+        assert command in graph, sorted(graph)
         for start in graph:
-            if start in (target, recorder):
+            if start in (target, recorder, command):
                 continue
             seen, stack = set(), [start]
             while stack:
@@ -1239,6 +1264,7 @@ class TestCensus:
             # The recorder itself is unreachable from the rest of
             # production, so the observer stays unreachable through it.
             assert recorder not in seen, start
+            assert command not in seen, start
 
     def test_72_module_names_no_write_or_mutation_capability(self):
         tree = ast.parse((REPO / "core" /
