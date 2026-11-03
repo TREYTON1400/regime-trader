@@ -486,9 +486,15 @@ class TestStartupRefusals:
         assert ("The journal was left untouched -- do not delete or "
                 "re-provision it, it is the only record of what is "
                 "unfinished.") in m
-        assert ("Automatic reconciliation is not implemented, so this "
-                "process will not trade until the outstanding intents are "
-                "resolved manually.") in m
+        # C22: no supported submission-debt clearance procedure exists, and
+        # evidence records clear nothing -- so the message must not tell an
+        # operator to resolve anything "manually".
+        assert ("Apart from the single startup cancellation reconciliation "
+                "pass, automatic reconciliation is not implemented, and no "
+                "supported procedure clears outstanding submission debt. "
+                "Recorded submission observations or determinations do not "
+                "clear it or restore mutation authority.") in m
+        assert "manually" not in m and "by hand" not in m
         # OM9 nothing account-identifying leaks.
         assert ACCOUNT_A not in m
 

@@ -560,10 +560,19 @@ get past any of these outcomes.
 ## 8d. Submission Determinations (PAPER, check-only) — NOT AUTHORISED FOR OPERATIONAL USE
 
 > **Do not run this against a real journal yet.** The command exists and is tested offline, but
-> operational use stays blocked until the operator guidance prerequisite (contract item C22) is
-> fully satisfied, including the separately authorised correction of the startup refusal text
-> (`core/orchestrator.py`), which still says the intents must be "resolved manually". **No
-> supported manual resolution procedure exists.**
+> operational use stays blocked until the operator-guidance prerequisite (contract item C22) is
+> accepted and use is **separately authorised**.
+>
+> The startup refusal (`core/orchestrator.py`) no longer suggests manual resolution. It now says:
+> - the outstanding debt keeps the process from trading;
+> - apart from the single startup **cancellation** reconciliation pass, automatic reconciliation
+>   is not implemented. That pass reads target orders from the broker without resending
+>   anything, and writes only local journal records;
+> - no supported procedure clears outstanding **submission** debt;
+> - recorded submission observations or determinations do not clear it or restore mutation
+>   authority.
+>
+> **No supported manual resolution procedure exists.**
 
 `python -m core.submission_determination_command` records **check-only evidence**. For each
 outstanding submission it makes one exact read of the broker order and, only if that read reports

@@ -1013,10 +1013,17 @@ class Orchestrator:
         is a local correlation id; the account is never printed, and
         nothing in this message is a secret.
 
-        IT SUGGESTS NOTHING DESTRUCTIVE. There is no automatic
-        reconciliation yet, and deleting or re-provisioning the journal
-        would discard exactly the evidence that makes the next decision
-        safe, so neither is offered.
+        IT SUGGESTS NOTHING DESTRUCTIVE, AND NOTHING MANUAL. The only
+        automatic reconciliation is the single startup CANCELLATION pass
+        in `_startup`: it runs at most once, only when cancellation debt
+        exists, reads each target order from the broker (read-only -- no
+        cancel is resent) and appends cancellation transitions to the
+        LOCAL journal, after which a fresh replay decides. Nothing clears
+        SUBMISSION debt: there is no supported procedure for it, and
+        recorded submission observations or determinations are evidence
+        only -- they discharge nothing and restore no authority. Deleting
+        or re-provisioning the journal would discard exactly the evidence
+        that makes the next decision safe, so neither is offered.
         """
         submits = tuple(verdict.blocking_client_order_ids)
         cancels = tuple(verdict.blocking_cancel_ids)
@@ -1052,9 +1059,13 @@ class Orchestrator:
             "reconciliation for %d unfinished broker mutation(s). "
             "submission identities: %s. cancellation identities: %s. "
             "liquidation attempt identities: %s. "
-            "Automatic reconciliation is not implemented, so this process "
-            "will not trade until the outstanding intents are resolved "
-            "manually. The journal was left untouched -- do not delete or "
+            "This debt keeps the process from trading while any of it "
+            "remains. Apart from the single startup cancellation "
+            "reconciliation pass, automatic reconciliation is not "
+            "implemented, and no supported procedure clears outstanding "
+            "submission debt. Recorded submission observations or "
+            "determinations do not clear it or restore mutation authority. "
+            "The journal was left untouched -- do not delete or "
             "re-provision it, it is the only record of what is unfinished."
             # `getattr(..., "name", ...)` because this branch exists to
             # handle an eligibility this code does NOT know about. A future
