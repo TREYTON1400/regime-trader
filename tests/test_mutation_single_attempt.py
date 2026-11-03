@@ -323,7 +323,32 @@ class TestSiteCensus:
         # carries no mutation. `test_16` is what proves it is a read: if it
         # had reached a mutator this count would have risen the same way
         # while that test failed, which is why the two live together.
-        assert len(c["_with_retry"]) == 21, c["_with_retry"]
+        # TWENTY-TWO SINCE F17 S1 STAGE 1: exactly one more bounded READ,
+        # named below. `test_16` still proves no mutation reaches the
+        # retrying helper, and the `_mutate_once` count above is unmoved.
+        assert len(c["_with_retry"]) == 22, c["_with_retry"]
+        # F17 S1 STAGE 1 (owner-authorised option (a), 2026-11-01): the 22nd
+        # site is exactly ONE bounded READ -- the additive
+        # `lookup_order_evidence_by_client_order_id`, wrapping
+        # `get_order_by_client_id` -- beside the byte-unchanged
+        # `lookup_order_by_client_order_id`. Named here so the count increase
+        # cannot hide any other new retry use; the zero-mutation half is unmoved.
+        _tree = ast.parse((REPO / "core" / "alpaca_client.py").read_text())
+        _sites = {}
+        for _fn in ast.walk(_tree):
+            if isinstance(_fn, ast.FunctionDef):
+                for _node in ast.walk(_fn):
+                    if (isinstance(_node, ast.Call)
+                            and isinstance(_node.func, ast.Attribute)
+                            and _node.func.attr == "_with_retry" and _node.args
+                            and isinstance(_node.args[0], ast.Attribute)):
+                        _sites.setdefault(_fn.name, []).append(
+                            _node.args[0].attr)
+        assert _sites["lookup_order_evidence_by_client_order_id"] == [
+            "get_order_by_client_id"], _sites
+        assert _sites["lookup_order_by_client_order_id"] == [
+            "get_order_by_client_id"], _sites
+        assert "get_order_by_client_id" not in MUTATION_METHODS
 
     def test_20_submit_order_sites_all_use_the_mutation_path(self):
         submits = [r for r in _census()["_mutate_once"] if r[2] == "submit_order"]

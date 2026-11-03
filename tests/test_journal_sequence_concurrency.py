@@ -776,6 +776,10 @@ class TestProductionCallerCensus:
         # non-resolving submission-observation append.
         "append_submission_observation_at_next_seq": {
             "submission_observation_recorder.py"},
+        # F17 S1 Stage 1: the determination pass is the ONE caller of the
+        # check-only, non-discharging determination append.
+        "append_submission_determination_at_next_seq": {
+            "submission_determination.py"},
     }
 
     def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
@@ -826,13 +830,16 @@ class TestProductionCallerCensus:
                 "liquidation_recovery.py"},
             "append_submission_observation_at_next_seq": {
                 "submission_observation_recorder.py"},
+            "append_submission_determination_at_next_seq": {
+                "submission_determination.py"},
         }
         for method in ("append_prepared_at_next_seq",
                        "append_transition_at_next_seq",
                        "append_cancel_prepared_at_next_seq",
                        "append_risk_baseline_at_next_seq",
                        "append_risk_trip_accepted_at_next_seq",
-                       "append_submission_observation_at_next_seq"):
+                       "append_submission_observation_at_next_seq",
+                       "append_submission_determination_at_next_seq"):
             assert len(self.ATOMIC_CALLERS[method]) == 1, method
         assert len(
             self.ATOMIC_CALLERS["append_cancel_transition_at_next_seq"]) == 2
@@ -903,6 +910,7 @@ class TestProductionCallerCensus:
                                       "risk_off_worker.py",
                                       "risk_trip_coordinator.py",
                                       "submission_boundary.py",
+                                      "submission_determination.py",
                                       "submission_observation_recorder.py"
                                       ], users
         assert users.count("submission_boundary.py") == 2, (
@@ -933,6 +941,10 @@ class TestProductionCallerCensus:
         # non-resolving submission observation.
         assert users.count("submission_observation_recorder.py") == 1, (
             "exactly one draft: the submission observation")
+        # F17 S1 Stage 1: the determination pass builds ONE draft kind, the
+        # check-only, non-discharging submission determination.
+        assert users.count("submission_determination.py") == 1, (
+            "exactly one draft: the submission determination")
 
     def test_the_defining_module_only_defines_it(self):
         tree = ast.parse(pathlib.Path(

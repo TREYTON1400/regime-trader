@@ -144,6 +144,13 @@ from core.mutation_journal_record import (
     broker_ownership_error,
     deserialize_submission_observation,
     submission_observation_error,
+    EMPTY_SUBMISSION_DETERMINATIONS,
+    SubmissionDeterminationState,
+    apply_submission_determination,
+    deserialize_submission_determination,
+    liquidation_created_order_ids,
+    liquidation_sweep_present,
+    submission_determination_error,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA, OrderIntentError
 
@@ -452,6 +459,12 @@ class ReplayResult(NamedTuple):
     #: verified on-disk payload. Binding evidence for observations; nothing
     #: else reads it. Defaulted for the same compatibility reason.
     prepared_digests: Mapping[str, str] = MappingProxyType({})
+    #: F17 S1 STAGE 1. The CHECK-ONLY determination family: the latest
+    #: determination per intent plus its candidate history. EVIDENCE ONLY --
+    #: never ownership, never debt, never resolution or release, and absent
+    #: from every blocking tuple. Defaulted for the same compatibility reason.
+    submission_determinations: SubmissionDeterminationState = (
+        EMPTY_SUBMISSION_DETERMINATIONS)
 
     @property
     def mutation_reconciliation_required(self) -> bool:
@@ -1043,6 +1056,55 @@ def _fold_submission_observation(observations: list, intents: dict,
         ) from exc
 
 
+def _fold_submission_determination(determinations: list, intents: dict,
+                                   digests: dict, holders: dict,
+                                   observations: list, cancels: dict,
+                                   attempts: list, outcomes: list,
+                                   recoveries: list,
+                                   payload: Mapping[str, Any], offset: int,
+                                   *, header_fingerprint: str,
+                                   header_mode_value: str) -> None:
+    """
+    Fold one `submission_determination` (F17 S1 Stage 1).
+
+    The SAME pure rule the writer applies -- `submission_determination_error`
+    -- against the history folded so far, in file order. The intent itself
+    is NEVER touched: no state, broker id, sequence, debt or ownership
+    changes. Only the determination family state advances.
+    """
+    record = _deserialize(deserialize_submission_determination, payload,
+                          offset, "submission_determination")
+    current = intents.get(record.client_order_id)
+    refusal = submission_determination_error(
+        record=record,
+        journal_fingerprint=header_fingerprint,
+        journal_mode=JournalMode(header_mode_value),
+        prepared=None if current is None else current.prepared,
+        prepared_digest=digests.get(record.client_order_id),
+        current_state=None if current is None else current.state,
+        transition_broker_order_id=(
+            None if current is None else current.broker_order_id),
+        transition_holders=holders,
+        observations=observations[0],
+        determinations=determinations[0],
+        cancel_targets={cancel_id: entry.target_broker_order_id
+                        for cancel_id, entry in cancels.items()},
+        liquidation_created=liquidation_created_order_ids(
+            outcomes[0], recoveries[0]),
+        liquidation_sweep=liquidation_sweep_present(attempts[0]))
+    if refusal is not None:
+        reason, message = refusal
+        raise JournalIntegrityError(
+            f"submission_determination at offset {offset} cannot follow the "
+            f"history before it ({reason.value}): {message}")
+    try:
+        determinations[0] = apply_submission_determination(
+            determinations[0], record)
+    except JournalRecordError as exc:
+        raise JournalIntegrityError(
+            f"submission_determination at offset {offset}: {exc}") from exc
+
+
 def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
                           offset: int, *, header_fingerprint: str,
                           header_mode_value: str) -> None:
@@ -1171,7 +1233,8 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                  recoveries: Optional[list] = None,
                  digests: Optional[dict] = None,
                  holders: Optional[dict] = None,
-                 observations: Optional[list] = None) -> None:
+                 observations: Optional[list] = None,
+                 determinations: Optional[list] = None) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -1386,6 +1449,20 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                 f"was supplied.")
         _fold_submission_observation(
             observations, intents, digests, holders, payload, offset,
+            header_fingerprint=header_fingerprint,
+            header_mode_value=header_mode_value)
+        return
+
+    if record_type == "submission_determination":
+        if digests is None or holders is None or observations is None \
+                or determinations is None or attempts is None \
+                or outcomes is None or recoveries is None:
+            raise JournalIntegrityError(
+                f"submission_determination at offset {offset} cannot be "
+                f"folded: a required accumulator was not supplied.")
+        _fold_submission_determination(
+            determinations, intents, digests, holders, observations,
+            cancels, attempts, outcomes, recoveries, payload, offset,
             header_fingerprint=header_fingerprint,
             header_mode_value=header_mode_value)
         return
@@ -1663,6 +1740,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         digests: dict = {}
         holders: dict = {}
         observations: list = [EMPTY_SUBMISSION_OBSERVATIONS]
+        #: F17 S1 Stage 1: the check-only determination family state.
+        determinations: list = [EMPTY_SUBMISSION_DETERMINATIONS]
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1705,7 +1784,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                         baselines=baselines, trips=trips,
                         attempts=attempts, outcomes=outcomes,
                         recoveries=recoveries, digests=digests,
-                        holders=holders, observations=observations)
+                        holders=holders, observations=observations,
+                        determinations=determinations)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1766,6 +1846,7 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             liquidation_recovery_observations=recoveries[0],
             submission_observations=observations[0],
             prepared_digests=MappingProxyType(dict(digests)),
+            submission_determinations=determinations[0],
         )
 
         if tail is not None:
@@ -1820,7 +1901,10 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             # writer refuses exactly the observations and transitions the
             # next replay would refuse.
             prepared_digests=result.prepared_digests,
-            submission_observations=result.submission_observations)
+            submission_observations=result.submission_observations,
+            # F17 S1 Stage 1: the determination family, so a resumed writer
+            # refuses exactly the determinations the next replay refuses.
+            submission_determinations=result.submission_determinations)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

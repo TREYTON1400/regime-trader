@@ -629,6 +629,9 @@ class TestIsolation:
             "append_risk_baseline_at_next_seq",
             # Circuit-breaker L2-B: ONE atomic-only accepted-trip append.
             "append_risk_trip_accepted_at_next_seq",
+            # F17 S1 Stage 1: ONE atomic-only, check-only, non-discharging
+            # submission determination append. No exact-sequence twin.
+            "append_submission_determination_at_next_seq",
             # F17 Slice D: ONE atomic-only, non-resolving submission
             # observation append. No exact-sequence twin.
             "append_submission_observation_at_next_seq",
@@ -722,6 +725,11 @@ class TestIsolation:
             ("mutation_journal.py", "CancelPreparedRecord"),
             ("mutation_journal.py", "CancelTransitionRecord"),
             ("mutation_replay_gate.py", "cancel_reconciliation"),
+            # F17 S1 Stage 1: the check-only determination pass READS
+            # `replay.cancel_states` only to disclose which cancellations
+            # reference a candidate. It names no other cancel symbol,
+            # resolves no cancel debt and appends no cancel record.
+            ("submission_determination.py", "cancel_states"),
         ], users
 
     def test_r37b_the_cancel_boundary_consumes_no_replay(self):

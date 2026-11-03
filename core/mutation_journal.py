@@ -68,15 +68,19 @@ from core.mutation_journal_record import (
     LiquidationOutcomeRecord,
     LiquidationPreparedRecord,
     LiquidationRecoveryObservationRecord,
+    EMPTY_SUBMISSION_DETERMINATIONS,
     EMPTY_SUBMISSION_OBSERVATIONS,
     JournalRecordError,
     OwnershipSource,
     PreparedRecord,
     RiskBaselineRecord,
     RiskTripAcceptedRecord,
+    SubmissionDeterminationRecord,
+    SubmissionDeterminationState,
     SubmissionObservationState,
     SubmissionRecoveryObservationRecord,
     TransitionRecord,
+    apply_submission_determination,
     apply_liquidation_recovery,
     apply_submission_observation,
     broker_ownership_error,
@@ -98,8 +102,12 @@ from core.mutation_journal_record import (
     serialize_risk_baseline,
     serialize_risk_trip_accepted,
     risk_trip_key_material,
+    liquidation_created_order_ids,
+    liquidation_sweep_present,
+    serialize_submission_determination,
     serialize_submission_observation,
     serialize_transition,
+    submission_determination_error,
     submission_observation_error,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA
@@ -651,6 +659,8 @@ class MutationJournalWriter:
                  prepared_digests: Optional[Mapping[str, str]] = None,
                  submission_observations: SubmissionObservationState
                  = EMPTY_SUBMISSION_OBSERVATIONS,
+                 submission_determinations: SubmissionDeterminationState
+                 = EMPTY_SUBMISSION_DETERMINATIONS,
                  ) -> None:
         self._path = path
         self._mode = mode
@@ -759,6 +769,17 @@ class MutationJournalWriter:
                 "from the verified replay.")
         self._submission_observations: SubmissionObservationState = (
             submission_observations)
+        # F17 S1 STAGE 1. The check-only determination family: latest
+        # summary plus its candidate history. Hydrated from replay like every
+        # family above, immutable, replaced only after a durable append, and
+        # never consulted by any other family's accept/refuse rule.
+        if type(submission_determinations) is not \
+                SubmissionDeterminationState:
+            raise MutationJournalError(
+                "submission_determinations must be a "
+                "SubmissionDeterminationState from the verified replay.")
+        self._submission_determinations: SubmissionDeterminationState = (
+            submission_determinations)
 
     # -- introspection -------------------------------------------------
 
@@ -853,6 +874,20 @@ class MutationJournalWriter:
         """
         with self._lock:
             return self._submission_observations
+
+    @property
+    def submission_determinations(self) -> SubmissionDeterminationState:
+        """
+        The check-only submission-determination family as durably recorded:
+        the latest determination per intent and its candidate history.
+
+        READ-ONLY EVIDENCE (F17 S1 Stage 1). Set only from verified replay at
+        resume, or after `append_submission_determination_at_next_seq` made a
+        record durable. Nothing in it is ownership, debt, permission,
+        resolution or release.
+        """
+        with self._lock:
+            return self._submission_determinations
 
     # -- construction --------------------------------------------------
 
@@ -966,6 +1001,8 @@ class MutationJournalWriter:
                prepared_digests: Optional[Mapping[str, str]] = None,
                submission_observations: Optional[
                    SubmissionObservationState] = None,
+               submission_determinations: Optional[
+                   SubmissionDeterminationState] = None,
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -1028,6 +1065,15 @@ class MutationJournalWriter:
                 "ownership history would let this writer accept appends "
                 "replay refuses."
             )
+        # F17 S1 STAGE 1. Checked AFTER the families above, so an adoption
+        # missing an earlier family is refused for that family first.
+        if submission_determinations is None:
+            raise MutationJournalError(
+                "submission_determinations is required to adopt a journal: "
+                "pass the verified replay's value (empty if it has none). "
+                "Adopting without the determination candidate history would "
+                "let this writer accept determinations replay refuses."
+            )
         return cls(path=path, mode=mode, fingerprint=fingerprint, fd=fd,
                    next_seq=next_seq, cancel_states=cancel_states,
                    risk_baselines=risk_baselines, risk_trip=risk_trip,
@@ -1036,7 +1082,8 @@ class MutationJournalWriter:
                    liquidation_recovery=liquidation_recovery,
                    submission_states=submission_states,
                    prepared_digests=prepared_digests,
-                   submission_observations=submission_observations)
+                   submission_observations=submission_observations,
+                   submission_determinations=submission_determinations)
 
     # -- directory / file safety ---------------------------------------
 
@@ -2179,6 +2226,86 @@ class MutationJournalWriter:
                 # its own file would contradict.
                 if self._next_seq != record.seq \
                         and self._submission_observations is not published:
+                    self._poison()
+                raise
+            return record
+
+    def append_submission_determination_at_next_seq(
+            self, record: SubmissionDeterminationRecord
+            ) -> SubmissionDeterminationRecord:
+        """
+        Durably record ONE check-only submission determination (F17 S1
+        Stage 1). EVIDENCE ONLY, NON-DISCHARGING, UNWIRED.
+
+        ATOMIC, UNDER THE ONE APPEND LOCK, against THIS writer's state --
+        never a caller-supplied replay:
+
+            READY -> next seq assigned -> full field-domain validation ->
+            `submission_determination_error` (journal context, PREPARED
+            binding, state, the UNCHANGED ownership rule on the candidate,
+            liquidation creators, candidate history, cancellation-reference
+            snapshot, sweep disclosure) -> next family state built,
+            UNPUBLISHED -> framing and length check -> write + barrier ->
+            publish
+
+        No determination changes an intent's state, a debt tuple, any
+        ownership index, HALT or authority. Pre-write refusal writes nothing,
+        consumes no sequence, publishes nothing and leaves the writer READY.
+        A failure after durability but before publication poisons.
+
+        Raises:
+            MutationJournalError: malformed record, writer not READY, or a
+                refused check (its reason token is in the message). Journal
+                untouched.
+            JournalDurabilityError: write or barrier failed; POISONED.
+        """
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            try:
+                payload = serialize_submission_determination(record)
+            except JournalRecordError as exc:
+                raise MutationJournalError(
+                    f"submission determination refused before any byte was "
+                    f"written (record_invalid): {exc}") from exc
+            held = self._submission_states.get(record.client_order_id)
+            prepared, digest = self._submission_bindings.get(
+                record.client_order_id, (None, None))
+            determinations = self._submission_determinations
+            refusal = submission_determination_error(
+                record=record,
+                journal_fingerprint=self._fingerprint,
+                journal_mode=self._mode,
+                prepared=prepared, prepared_digest=digest,
+                current_state=None if held is None else held.state,
+                transition_broker_order_id=(
+                    None if held is None else held.broker_order_id),
+                transition_holders=self._transition_holders,
+                observations=self._submission_observations,
+                determinations=determinations,
+                cancel_targets={cancel_id: entry.target_broker_order_id
+                                for cancel_id, entry
+                                in self._cancel_states.items()},
+                liquidation_created=liquidation_created_order_ids(
+                    self._liquidation_outcome, self._liquidation_recovery),
+                liquidation_sweep=liquidation_sweep_present(
+                    self._liquidation_attempt))
+            if refusal is not None:
+                reason, message = refusal
+                raise MutationJournalError(
+                    f"submission determination refused before any byte was "
+                    f"written ({reason.value}): {message}")
+            published = apply_submission_determination(determinations,
+                                                        record)
+            try:
+                self._append_payload_locked(payload, record.seq)
+                # Durable first, then published.
+                self._submission_determinations = published
+            except BaseException:
+                # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION, exactly as
+                # the observation append does.
+                if self._next_seq != record.seq \
+                        and self._submission_determinations is not published:
                     self._poison()
                 raise
             return record

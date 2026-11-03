@@ -1417,7 +1417,31 @@ class TestExistingBehaviourFrozen:
         # retired four routes' own sends; both zeroes are unchanged.
         # FOUR since F17 close-position containment retired the
         # per-position close's raw send; both zeroes are unchanged.
-        assert _topology() == (21, 0, 4, 0)
+        # 22 since F17 S1 Stage 1: one more bounded READ (named below); the
+        # mutate_once figures and both zeroes are unchanged.
+        assert _topology() == (22, 0, 4, 0)
+        # F17 S1 STAGE 1 (owner-authorised option (a), 2026-11-01): the 22nd
+        # site is exactly ONE bounded READ -- the additive
+        # `lookup_order_evidence_by_client_order_id`, wrapping
+        # `get_order_by_client_id` -- beside the byte-unchanged
+        # `lookup_order_by_client_order_id`. Named here so the count increase
+        # cannot hide any other new retry use; the zero-mutation half is unmoved.
+        _tree = ast.parse((_repo_root() / "core" / "alpaca_client.py").read_text())
+        _sites = {}
+        for _fn in ast.walk(_tree):
+            if isinstance(_fn, ast.FunctionDef):
+                for _node in ast.walk(_fn):
+                    if (isinstance(_node, ast.Call)
+                            and isinstance(_node.func, ast.Attribute)
+                            and _node.func.attr == "_with_retry" and _node.args
+                            and isinstance(_node.args[0], ast.Attribute)):
+                        _sites.setdefault(_fn.name, []).append(
+                            _node.args[0].attr)
+        assert _sites["lookup_order_evidence_by_client_order_id"] == [
+            "get_order_by_client_id"], _sites
+        assert _sites["lookup_order_by_client_order_id"] == [
+            "get_order_by_client_id"], _sites
+        assert "get_order_by_client_id" not in MUTATION_METHODS
 
     def test_69_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

@@ -1624,7 +1624,12 @@ class TestNotWired:
                           "liquidation_permit", "liquidation_boundary",
                           "liquidation_recovery",
                           "submission_recovery_observer",
-                          "submission_observation_recorder"}, (
+                          "submission_observation_recorder",
+                          # F17 S1 Stage 1: the check-only determination
+                          # pass builds ONLY `SubmissionDeterminationRecord`
+                          # and uses the pure determination rules; it holds
+                          # no mutator and appends only its one record type.
+                          "submission_determination"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

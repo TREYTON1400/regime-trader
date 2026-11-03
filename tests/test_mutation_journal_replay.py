@@ -1324,6 +1324,10 @@ class TestNoWiring:
         # `allow_create=False` for one recorder pass and closes it. Nothing
         # imports the command.
         expected.append("submission_observation_command.py")
+        # F17 S1 Stage 1: the check-only determination pass (borrows the
+        # session) and its command (opens the EXISTING journal creation-free).
+        expected.append("submission_determination.py")
+        expected.append("submission_determination_command.py")
         assert consumers == sorted(expected), consumers
 
     def test_80_order_executor_untouched(self):

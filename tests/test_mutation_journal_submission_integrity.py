@@ -473,7 +473,11 @@ class TestAdoptionHydration:
                     # F17 Slice D: also required now; empty, so the state
                     # check under test is still what refuses.
                     prepared_digests={},
-                    submission_observations=R.EMPTY_SUBMISSION_OBSERVATIONS)
+                    submission_observations=R.EMPTY_SUBMISSION_OBSERVATIONS,
+                    # F17 S1 Stage 1: also required now; empty, so the state
+                    # check under test is still what refuses.
+                    submission_determinations=(
+                        R.EMPTY_SUBMISSION_DETERMINATIONS))
         finally:
             os.close(fd)
 

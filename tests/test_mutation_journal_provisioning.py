@@ -1177,6 +1177,9 @@ class TestAllowCreateCensus:
         # journal once, with `False` only. Provisioning stays the only
         # production `True`.
         expected["core/submission_observation_command.py"] = ["False"]
+        # F17 S1 Stage 1: the PAPER determination command opens the EXISTING
+        # journal once, with `False` only.
+        expected["core/submission_determination_command.py"] = ["False"]
         assert setters == expected, setters
 
     def test_65_no_entry_point_passes_allow_create(self):

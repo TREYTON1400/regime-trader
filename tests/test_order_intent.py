@@ -1014,6 +1014,9 @@ class TestNotWired:
         # explicitly invoked PAPER command opens the EXISTING journal with
         # `allow_create=False` for one recorder pass and closes it.
         expected.add("submission_observation_command")
+        # F17 S1 Stage 1: the check-only determination pass and its command.
+        expected.add("submission_determination")
+        expected.add("submission_determination_command")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
 

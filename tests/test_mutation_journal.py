@@ -1304,6 +1304,11 @@ class TestApiAndWiring:
                           # clears nothing.
                           "append_submission_observation_at_next_seq",
                           "submission_observations",
+                          # F17 S1 Stage 1: one check-only, non-discharging
+                          # submission determination append and its
+                          # read-only evidence. Grants and clears nothing.
+                          "append_submission_determination_at_next_seq",
+                          "submission_determinations",
                           "close", "path", "mode", "fingerprint", "state",
                           "next_seq"}
 
@@ -1410,6 +1415,15 @@ class TestApiAndWiring:
         # holds the writer CLASS and appends nothing: its only journal write
         # path is the recorder.
         expected.add("submission_observation_command")
+        # F17 S1 STAGE 1 (contract Revision 3 §9.3). The check-only
+        # determination pass imports the writer CLASS only to exact-type-check
+        # the writer its borrowed session carries, `WriterState`,
+        # `MutationJournalError` and the PURE `account_fingerprint`; it
+        # appends only through the one determination atomic API. Its command
+        # imports `JournalMode` and the journal-layer errors and appends
+        # nothing itself.
+        expected.add("submission_determination")
+        expected.add("submission_determination_command")
         assert importers == expected, sorted(importers)
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
@@ -1512,8 +1526,20 @@ class TestApiAndWiring:
         # explicitly invoked PAPER command opens the EXISTING journal with
         # `allow_create=False` for one recorder pass and closes it.
         expected.add("submission_observation_command")
+        # F17 S1 STAGE 1: the determination pass exact-type-checks the session
+        # it BORROWS; its command opens the EXISTING journal with
+        # `allow_create=False` for one pass and closes it.
+        expected.add("submission_determination")
+        expected.add("submission_determination_command")
         assert consumers("mutation_journal_session") == expected, \
             sorted(consumers("mutation_journal_session"))
+        # F17 S1 STAGE 1: the pass has exactly ONE consumer -- its command --
+        # and nothing consumes the command.
+        assert consumers("submission_determination") == {
+            "submission_determination_command"}, \
+            sorted(consumers("submission_determination"))
+        assert consumers("submission_determination_command") == set(), \
+            sorted(consumers("submission_determination_command"))
         # C5: the recorder has exactly ONE consumer -- that command -- and
         # nothing consumes the command itself, so the layer still ends in a
         # leaf one step further out.

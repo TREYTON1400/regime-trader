@@ -220,6 +220,58 @@ class BrokerOrderLookupResult:
             )
 
 
+@dataclass(frozen=True)
+class OrderEvidenceResult:
+    """
+    One exact `client_order_id` lookup, with the lineage and raw-fill facts
+    the shaped order drops (F17 S1 Stage 1, additive). Evidence, never
+    permission.
+
+    ADDITIVE, NOT A REPLACEMENT. `lookup_order_by_client_order_id` and
+    `_order_to_dict` are unchanged. This carries the SAME classified outcome
+    and the SAME shaped `order`, plus what `_order_to_dict` loses:
+
+      * `filled_qty_present` -- whether the SDK's `filled_qty` was non-null.
+        `_order_to_dict` turns a missing value into `0.0`, so "zero" and
+        "not reported" are indistinguishable there; they are not here.
+      * `order_class`, `replaces`, `replaced_by`, `legs_present` -- lineage
+        facts the shaped dict omits.
+
+    Every lineage/raw field is None on a non-FOUND outcome. FROZEN because
+    this is evidence; `__post_init__` ties `order` to `outcome`.
+    """
+
+    outcome: OrderLookupOutcome
+    client_order_id: str
+    order: Optional[dict] = None
+    http_status: Optional[int] = None
+    broker_code: Optional[int] = None
+    #: Exception CLASS NAME only, never its message.
+    exception_type: Optional[str] = None
+    filled_qty_present: Optional[bool] = None
+    order_class: Optional[str] = None
+    replaces: Optional[str] = None
+    replaced_by: Optional[str] = None
+    legs_present: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        if self.outcome is OrderLookupOutcome.FOUND:
+            if self.order is None:
+                raise ValueError(
+                    "FOUND requires an order; a FOUND result with no order "
+                    "would let a caller infer existence from nothing."
+                )
+        elif self.order is not None or any(
+                value is not None for value in (
+                    self.filled_qty_present, self.order_class, self.replaces,
+                    self.replaced_by, self.legs_present)):
+            raise ValueError(
+                f"outcome {self.outcome.value!r} must carry no order and no "
+                f"lineage facts. Only FOUND establishes that an order was "
+                f"returned."
+            )
+
+
 # ---------------------------------------------------------------------------
 # Retry classification (R2 / audit F15)
 # ---------------------------------------------------------------------------
@@ -1907,6 +1959,90 @@ class AlpacaClient:
             http_status=None,
             broker_code=None,
             exception_type=None,
+        )
+
+    def lookup_order_evidence_by_client_order_id(
+        self, client_order_id: str,
+    ) -> OrderEvidenceResult:
+        """
+        Look one order up by its EXACT `client_order_id`, keeping the lineage
+        and raw-fill facts (F17 S1 Stage 1, ADDITIVE, READ-ONLY).
+
+        THE SAME READ AS `lookup_order_by_client_order_id`, and deliberately
+        a separate method so that one stays byte-unchanged: the same argument
+        check, `_rate_limit()`, the same `_with_retry` call, the same failure
+        classification (ABSENT only for HTTP 404 with
+        `ORDER_NOT_FOUND_BROKER_CODE`; PERMANENT_FAILURE for the permanent
+        statuses; otherwise INCONCLUSIVE) and the same identity check. A test
+        pins the two classifications equal. Nothing is submitted, replaced,
+        cancelled or liquidated, and no journal record is written.
+
+        Returns:
+            OrderEvidenceResult: the observation, with the shaped order plus
+            `filled_qty_present`, `order_class`, `replaces`, `replaced_by`
+            and `legs_present` on FOUND.
+
+        Raises:
+            ValueError: *client_order_id* is not a non-empty string.
+            OrderLookupIdentityError: the venue returned an order whose
+                `client_order_id` is not the one asked for.
+        """
+        if not isinstance(client_order_id, str) or not client_order_id:
+            raise ValueError(
+                f"client_order_id must be a non-empty string, got "
+                f"{client_order_id!r}."
+            )
+
+        self._rate_limit()
+        try:
+            order = self._with_retry(
+                self._trading.get_order_by_client_id, client_order_id)
+        except Exception as exc:
+            status = self._http_status(exc)
+            code = self._broker_error_code(exc)
+            if status == 404:
+                outcome = (
+                    OrderLookupOutcome.ABSENT
+                    if code == ORDER_NOT_FOUND_BROKER_CODE
+                    else OrderLookupOutcome.INCONCLUSIVE
+                )
+            elif status in PERMANENT_HTTP_STATUSES:
+                outcome = OrderLookupOutcome.PERMANENT_FAILURE
+            else:
+                outcome = OrderLookupOutcome.INCONCLUSIVE
+            return OrderEvidenceResult(
+                outcome=outcome,
+                client_order_id=client_order_id,
+                http_status=status,
+                broker_code=code,
+                exception_type=type(exc).__name__,
+            )
+
+        returned = getattr(order, "client_order_id", None)
+        if returned != client_order_id:
+            raise OrderLookupIdentityError(
+                f"lookup for client_order_id {client_order_id!r} returned an "
+                f"order carrying {returned!r}. Refusing: an exact-identity "
+                f"lookup that answers about a different order establishes "
+                f"nothing about the one asked for."
+            )
+
+        def _text_or_none(value):
+            if value is None:
+                return None
+            raw = getattr(value, "value", value)
+            return str(raw)
+
+        legs = getattr(order, "legs", None)
+        return OrderEvidenceResult(
+            outcome=OrderLookupOutcome.FOUND,
+            client_order_id=client_order_id,
+            order=self._order_to_dict(order),
+            filled_qty_present=getattr(order, "filled_qty", None) is not None,
+            order_class=_text_or_none(getattr(order, "order_class", None)),
+            replaces=_text_or_none(getattr(order, "replaces", None)),
+            replaced_by=_text_or_none(getattr(order, "replaced_by", None)),
+            legs_present=bool(legs),
         )
 
     @staticmethod

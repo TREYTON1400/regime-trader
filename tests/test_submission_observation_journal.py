@@ -396,11 +396,22 @@ class TestRoundTrip:
 
     def test_13_replay_result_defaults_keep_old_constructors_valid(self):
         fields = RP.ReplayResult._fields
-        assert fields[-2:] == ("submission_observations", "prepared_digests")
+        # F17 S1 Stage 1 APPENDS `submission_determinations`; every earlier
+        # field keeps its position, so old positional and keyword
+        # constructors stay valid (asserted below).
+        assert fields[-3:] == ("submission_observations", "prepared_digests",
+                               "submission_determinations")
         defaults = RP.ReplayResult._field_defaults
         assert defaults["submission_observations"] is \
             R.EMPTY_SUBMISSION_OBSERVATIONS
         assert dict(defaults["prepared_digests"]) == {}
+        assert defaults["submission_determinations"] is \
+            R.EMPTY_SUBMISSION_DETERMINATIONS
+        old = fields[:fields.index("submission_determinations")]
+        assert old[-2:] == ("submission_observations", "prepared_digests")
+        built = RP.ReplayResult(*[defaults.get(f, None) for f in old])
+        assert built.submission_determinations is \
+            R.EMPTY_SUBMISSION_DETERMINATIONS
 
 
 # ===========================================================================
@@ -1715,6 +1726,116 @@ class TestCompatibilityAndConcurrency:
                     next_seq=r.result.next_seq,
                     submission_states=r.result.intents,
                     prepared_digests={},
-                    submission_observations=R.EMPTY_SUBMISSION_OBSERVATIONS)
+                    submission_observations=R.EMPTY_SUBMISSION_OBSERVATIONS,
+                    # F17 S1 Stage 1: also required now; empty, so the
+                    # binding check under test is still what refuses.
+                    submission_determinations=(
+                        R.EMPTY_SUBMISSION_DETERMINATIONS))
         finally:
             os.close(fd)
+
+
+# ===========================================================================
+# F17 S1 Stage 1 -- IDX-a: the check-only candidate HISTORY
+# ===========================================================================
+
+class TestCandidateHistory:
+    """
+    `SubmissionObservationState.candidates`: every non-null INCONSISTENT
+    candidate ever recorded, grow-only, rebuilt by replay, hydrated into the
+    writer and published only after a durable append. Never ownership, and
+    no observation or transition accept/refuse rule consults it.
+    """
+
+    def test_c1_superseded_candidates_survive_replay_and_reopen(
+            self, tmp_path):
+        s, (a, b) = with_prepared(tmp_path, _prep(1), _prep(2))
+        w = s.writer
+        w.append_submission_observation_at_next_seq(
+            obs(a, K.INCONSISTENT_FIELDS, candidate_broker_order_id=X))
+        w.append_submission_observation_at_next_seq(obs(a, K.ABSENT))
+        w.append_submission_observation_at_next_seq(
+            obs(b, K.INCONSISTENT_FIELDS, candidate_broker_order_id=Y))
+        held = dict(w.submission_observations.candidates)
+        s.close()
+        assert held == {X: frozenset({a.client_order_id}),
+                        Y: frozenset({b.client_order_id})}
+        for _ in range(2):
+            r = resume(tmp_path)
+            assert dict(r.result.submission_observations.candidates) == held
+            assert dict(r.writer.submission_observations.candidates) == held
+            # The summary still holds only the LATEST per intent.
+            assert {o.client_order_id: o.kind
+                    for o in r.result.submission_observations.latest} == {
+                a.client_order_id: K.ABSENT,
+                b.client_order_id: K.INCONSISTENT_FIELDS}
+            r.writer.close()
+
+    def test_c2_exact_repeats_are_idempotent_and_values_grow(self, tmp_path):
+        s, (a, b) = with_prepared(tmp_path, _prep(1), _prep(2))
+        w = s.writer
+        for _ in range(2):
+            w.append_submission_observation_at_next_seq(
+                obs(a, K.INCONSISTENT_FIELDS, candidate_broker_order_id=X))
+        assert dict(w.submission_observations.candidates) == {
+            X: frozenset({a.client_order_id})}
+        w.append_submission_observation_at_next_seq(
+            obs(b, K.INCONSISTENT_FIELDS, candidate_broker_order_id=X))
+        assert dict(w.submission_observations.candidates) == {
+            X: frozenset({a.client_order_id, b.client_order_id})}
+        s.close()
+
+    def test_c3_history_is_never_ownership_and_never_refuses(self, tmp_path):
+        s, (a, b) = with_prepared(tmp_path, _prep(1), _prep(2))
+        w = s.writer
+        w.append_submission_observation_at_next_seq(
+            obs(a, K.INCONSISTENT_FIELDS, candidate_broker_order_id=X))
+        assert dict(w.submission_observations.owners) == {}
+        assert dict(w.submission_observations.reservations) == {}
+        # Existing rules unchanged: a later consistent read by ANOTHER intent
+        # naming the same id is accepted (the candidate is check-only) ...
+        w.append_submission_observation_at_next_seq(obs(b, broker=X))
+        # ... and a transition by that intent to the same id as well.
+        w.append_transition_at_next_seq(
+            _tr(b.client_order_id, S.PREPARED, S.ACKNOWLEDGED, X))
+        s.close()
+        r = resume(tmp_path)
+        assert dict(r.result.submission_observations.candidates) == {
+            X: frozenset({a.client_order_id})}
+        r.writer.close()
+
+    def test_c4_found_kinds_add_nothing(self, tmp_path):
+        s, (a,) = with_prepared(tmp_path, _prep())
+        for kind in FOUND_KINDS + (K.ABSENT, K.LOOKUP_INCONCLUSIVE,
+                                    K.LOOKUP_PERMANENT_FAILURE):
+            s.writer.append_submission_observation_at_next_seq(
+                obs(a, kind, broker=X))
+        assert dict(s.writer.submission_observations.candidates) == {}
+        s.close()
+
+    def test_c5_published_only_after_a_durable_append(self, tmp_path,
+                                                      monkeypatch):
+        s, (a,) = with_prepared(tmp_path, _prep())
+        w = s.writer
+        before = w.submission_observations
+
+        def _fail(fd):
+            raise OSError("injected barrier failure")
+        monkeypatch.setattr(J, "_durability_barrier", _fail)
+        with pytest.raises(Exception):
+            w.append_submission_observation_at_next_seq(
+                obs(a, K.INCONSISTENT_FIELDS, candidate_broker_order_id=X))
+        assert w.state is WriterState.POISONED
+        assert w.submission_observations is before
+        assert dict(w.submission_observations.candidates) == {}
+        monkeypatch.undo()
+        s.close()
+
+    def test_c6_journals_without_candidates_replay_unchanged(self, tmp_path):
+        s, (a,) = with_prepared(tmp_path, _prep())
+        s.writer.append_submission_observation_at_next_seq(obs(a))
+        s.close()
+        r = resume(tmp_path)
+        assert dict(r.result.submission_observations.candidates) == {}
+        assert R.EMPTY_SUBMISSION_OBSERVATIONS.candidates == {}
+        r.writer.close()

@@ -1073,12 +1073,19 @@ class TestNoWiring:
     #: command opens the EXISTING journal with `allow_create=False`, reads
     #: `JournalOrigin`, borrows the session for one recorder pass and closes
     #: it. It builds no runtime and grants no authority.
+    #:
+    #: F17 S1 Stage 1 adds `submission_determination` (exact-type-checks the
+    #: session it BORROWS) and `submission_determination_command` (opens the
+    #: EXISTING journal with `allow_create=False`, borrows it for one pass,
+    #: closes it). Neither builds a runtime or grants authority.
     SESSION_IMPORTERS = ("cancel_boundary.py",
                          "liquidation_boundary.py",
                          "liquidation_permit.py",
                          "mutation_replay_gate.py",
                          "order_executor.py",
                          "submission_boundary.py",
+                         "submission_determination.py",
+                         "submission_determination_command.py",
                          "submission_observation_command.py",
                          "submission_observation_recorder.py")
 
@@ -1141,6 +1148,8 @@ class TestNoWiring:
                                           "mutation_replay_gate.py",
                                           "order_executor.py",
                                           "submission_boundary.py",
+                                          "submission_determination.py",
+                                          "submission_determination_command.py",
                                           "submission_observation_command.py",
                                           "submission_observation_recorder.py"
                                           ), \

@@ -1424,3 +1424,58 @@ none of these fields.
 
 - **Equities have no metadata-derived quantity minimum.** Alpaca reports `min_order_size` as `None`
   for every configured equity, and B3c invents nothing.
+
+---
+
+## Submission Determinations (F17 S1 Stage 1) — check-only evidence
+
+A **submission determination** is a durable, **non-discharging, check-only** journal record
+(`record_type: "submission_determination"`). It records that one exact, same-session broker read
+reported a consistent, simple, unreplaced, leg-less order in a dead-terminal status
+(`canceled`/`cancelled`/`expired`/`rejected`) with a **reported** cumulative fill of exactly zero.
+
+| Piece | Where |
+|---|---|
+| Record, pure checks P2–P10 (incl. P8b), apply, suitability | `core/mutation_journal_record.py` |
+| One atomic append; hydration | `core/mutation_journal.py` (`append_submission_determination_at_next_seq`) |
+| Fold; `ReplayResult.submission_determinations` | `core/mutation_journal_replay.py` |
+| Additive evidence read | `core/alpaca_client.py` (`lookup_order_evidence_by_client_order_id`) |
+| Eligibility and the pass | `core/submission_determination.py` |
+| PAPER command (not authorised for operational use) | `core/submission_determination_command.py` |
+
+**What it never does.** It never changes an intent's state, a debt tuple, the replay gate's
+inputs, HALT, or `MutationAuthority`. It is never an ownership claim: the broker UUID is stored
+only as `candidate_broker_order_id`, and it never enters the transition holders or the
+observation owners/reservations. Existing transition, observation, cancellation and liquidation
+writers and folds do **not** consult it, so it prohibits no later record; a later record can only
+make it **stale**, a derived classification that is never written and never invalidates history.
+
+**Release is absent.** There is no release record, `JournalState` member, constant, API or command
+(staging option A). A release-shaped record is refused by every current reader as an unknown
+`record_type`. Discharge, admission, authority restoration, HALT clearance and re-arm stay
+separate concepts; none is implemented here.
+
+**Pre-append checks** (writer and replay run the same pure function):
+- journal context;
+- PREPARED binding and blocking state;
+- the existing ownership rule, `broker_ownership_error`, applied unchanged to the candidate;
+- liquidation-created order ids;
+- candidate collisions across intents and changes within one intent, in both determination and
+  observation history;
+- the cancellation-reference snapshot;
+- the liquidation-sweep disclosure.
+
+A failure writes nothing and leaves the writer usable.
+
+**IDX-a.** The observation family keeps a grow-only `candidates` history (UUID → client order
+ids) of every INCONSISTENT-observation candidate, because its `latest` summary forgets superseded
+reads. It is rebuilt by replay, hydrated into the writer, and published only after a durable
+append. No existing accept/refuse rule reads it.
+
+**Bounds.** At most 16 referencing cancellation ids per record. The complete framed line is
+≤ 1587 bytes, re-derived from the field domains in tests. Over-limit input is refused before
+writing and never truncated.
+
+**Retry topology.** The additive read is the 22nd `_with_retry` site. It is read-only, and every
+retry-topology census names it explicitly. `lookup_order_by_client_order_id` and `_order_to_dict`
+are byte-unchanged.

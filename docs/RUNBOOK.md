@@ -458,10 +458,17 @@ python main.py --mode dry-run
 **A separate refusal you may see instead.** A journal holding an **unresolved** cancellation —
 one prepared but never confirmed, ambiguous, or explicitly unresolved — blocks mutation
 authority at startup by design, on a build that reads it perfectly well. That refusal names the
-outstanding identities rather than an unknown record type. **Automatic cancellation
-reconciliation is not implemented**, so there is no command that clears it; the outstanding work
-must be resolved against the broker by hand, and the same rule applies — the journal is
-preserved, never deleted.
+outstanding identities rather than an unknown record type. **Automatic clearance of outstanding
+debt is not implemented**, with one narrow exception for cancellations only.
+- **The exception.** Startup makes exactly **one** cancellation reconciliation pass. It is
+  read-only toward the broker: no cancel is resent. It records a cancellation as resolved
+  **only** when the target order reads back filled or dead-terminal, and startup then decides
+  from a fresh replay.
+- **What still blocks.** Anything that pass cannot establish keeps blocking. **Submission** debt
+  has no automatic clearance of any kind; the commands in §8c and §8d record evidence only.
+- **No manual procedure.** There is **no supported manual procedure** that clears outstanding
+  cancellation or submission debt. The same rule applies: the journal is preserved, never
+  deleted, never hand-edited. Escalate rather than improvise.
 
 ---
 
@@ -529,7 +536,7 @@ fingerprints, credentials or raw broker messages.
 
 | Exit | Meaning | What to do |
 |---|---|---|
-| 0 | No outstanding submissions, or all observed and recorded | Debt is still blocking: resolve it by hand |
+| 0 | No outstanding submissions, or all observed and recorded | Debt is still blocking. There is **no supported procedure** that resolves it yet; do not edit the journal (§8d) |
 | 2 | Refused before any order lookup (arguments, Ctrl-C precondition, config, LIVE, journal missing or locked or wrong account, broker client or identity, the obligation limit, or a recorder refusal) | Read the reason. Nothing was recorded |
 | 3 | Not recorded, or stopped after a **definite** recorded prefix, or the deadline was reached | The report says how many were recorded |
 | 4 | One record's outcome is **UNCERTAIN** | Only a fresh journal replay decides. Start (or rerun) to replay; a damaged final record will be refused |
@@ -547,6 +554,45 @@ If the command is interrupted (Ctrl-C), the interrupt is re-raised after cleanup
 progress is then unknown, and the journal holds between zero and all of this pass's records.
 The next start's fresh replay decides. **Do not delete, re-provision or edit the journal** to
 get past any of these outcomes.
+
+---
+
+## 8d. Submission Determinations (PAPER, check-only) — NOT AUTHORISED FOR OPERATIONAL USE
+
+> **Do not run this against a real journal yet.** The command exists and is tested offline, but
+> operational use stays blocked until the operator guidance prerequisite (contract item C22) is
+> fully satisfied, including the separately authorised correction of the startup refusal text
+> (`core/orchestrator.py`), which still says the intents must be "resolved manually". **No
+> supported manual resolution procedure exists.**
+
+`python -m core.submission_determination_command` records **check-only evidence**. For each
+outstanding submission it makes one exact read of the broker order and, only if that read reports
+a consistent, simple, unreplaced, leg-less order that is `canceled`, `cancelled`, `expired` or
+`rejected` with a **reported** fill of exactly zero, appends one `submission_determination`
+record. That is all it does.
+
+- **It resolves nothing.** Every obligation stays blocking, startup still refuses, and no state,
+  debt, admission, HALT or authority input changes. There is no release, clearance, force,
+  override or recovery option, and none exists anywhere in this build.
+- **It is not proof.** One read can't establish finality, corrected or busted fills, identity
+  reuse over time, or position reconciliation.
+- **It owns nothing.** The broker order id is recorded only as a check-only candidate. Later
+  records may make a determination *stale*; staleness is derived and never rewrites history.
+
+**Arguments, order and exits are the observation command's (§8c):** `--expected-account`,
+`--deadline-seconds`, `--max-obligations`, optional `--config`; lock first, client under the
+lock, cap before any lookup; exit codes 0 / 2 / 3 / 4 / 5 / 6, interrupts re-raised after cleanup.
+Exit 0 means every obligation was **evaluated** — some may have been refused or found
+insufficient — never that anything was resolved.
+
+**Per-obligation output:** `<client_order_id> <recorded|refused|insufficient|not_attempted>
+<reason|-> <current|stale|none>`. Reasons come from a closed list (for example
+`status_not_dead`, `fill_not_reported`, `identity_ambiguous_at_venue`). Account ids, fingerprints,
+credentials, broker order ids, raw broker messages and exception messages are never printed.
+
+**Compatibility.** A build at or before `f566447` refuses any journal containing a
+`submission_determination` record ("unknown record_type"), and so does startup on that build.
+Recovery is to run the build that wrote it. Nothing is converted, skipped or repaired.
 
 ---
 

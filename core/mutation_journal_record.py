@@ -243,6 +243,28 @@ __all__ = [
     "apply_submission_observation",
     "serialize_submission_observation",
     "deserialize_submission_observation",
+    # -- submission determination (F17 S1 Stage 1; check-only) ---------------
+    "SubmissionDeterminationReason",
+    "S1_INSUFFICIENT_REASONS",
+    "DeterminationSuitability",
+    "DeterminationStaleReason",
+    "S1_DEAD_STATUSES",
+    "S1_ORDER_CLASSES",
+    "S1_DETERMINATION_POLICY_ID",
+    "MAX_S1_REFERENCING_CANCEL_IDS",
+    "MAX_SUBMISSION_DETERMINATION_FRAME_BYTES",
+    "SUBMISSION_DETERMINATION_KEYS",
+    "SubmissionDeterminationRecord",
+    "SubmissionDeterminationState",
+    "EMPTY_SUBMISSION_DETERMINATIONS",
+    "liquidation_created_order_ids",
+    "liquidation_sweep_present",
+    "referencing_cancel_ids",
+    "submission_determination_error",
+    "apply_submission_determination",
+    "determination_suitability",
+    "serialize_submission_determination",
+    "deserialize_submission_determination",
 ]
 
 
@@ -4031,11 +4053,19 @@ class SubmissionObservationState(NamedTuple):
     client_order_id). `owners` and `reservations` are the two directions of
     the permanent observation ownership index: GROW-ONLY, never consulted
     for debt, and never derived from `latest`.
+
+    `candidates` (F17 S1 Stage 1, IDX-a) is the CHECK-ONLY candidate
+    history: every non-null `candidate_broker_order_id` an INCONSISTENT
+    observation ever recorded, mapped to the client_order_ids that named
+    it. GROW-ONLY and never ownership: no observation or transition
+    accept/refuse rule reads it. Only the S1 determination checks and
+    derived suitability do.
     """
 
     latest: Tuple[SubmissionRecoveryObservationRecord, ...] = ()
     owners: Mapping[str, str] = MappingProxyType({})
     reservations: Mapping[str, str] = MappingProxyType({})
+    candidates: Mapping[str, frozenset] = MappingProxyType({})
 
 
 EMPTY_SUBMISSION_OBSERVATIONS = SubmissionObservationState()
@@ -4363,8 +4393,19 @@ def apply_submission_observation(
                 "ownership rule was not applied first.")
         owners = MappingProxyType({**owners, bid: coid})
         reservations = MappingProxyType({**reservations, coid: bid})
+    # IDX-a: candidate HISTORY, check-only and grow-only. An exact repeat is
+    # idempotent; nothing is ever removed. Never consulted by any existing
+    # accept/refuse rule.
+    candidates = state.candidates
+    candidate = record.candidate_broker_order_id
+    if candidate is not None:
+        named = candidates.get(candidate, frozenset())
+        if coid not in named:
+            candidates = MappingProxyType(
+                {**candidates, candidate: named | {coid}})
     return SubmissionObservationState(latest=latest, owners=owners,
-                                      reservations=reservations)
+                                      reservations=reservations,
+                                      candidates=candidates)
 
 
 def serialize_submission_observation(
@@ -4456,4 +4497,571 @@ def deserialize_submission_observation(
         seq=mapping["seq"],
     )
     _validate_submission_observation(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Submission determination (F17 S1 Stage 1) -- CHECK-ONLY EVIDENCE, UNWIRED
+# ---------------------------------------------------------------------------
+#
+# ONE FRESH, EXACT, SAME-SESSION BROKER READ REPORTED A CONSISTENT, SIMPLE,
+# UNREPLACED, LEG-LESS ORDER IN A DEAD-TERMINAL STATUS WITH A *REPORTED*
+# CUMULATIVE FILL OF EXACTLY ZERO -- recorded. That is the whole content.
+#
+# NON-DISCHARGING AND CHECK-ONLY (contract Revision 3, D-SEM / D1). A
+# determination never changes an intent's state, a debt tuple, a gate, HALT
+# or authority input, and never enters the transition holders or the
+# observation owners/reservations. Its broker UUID is recorded ONLY as
+# `candidate_broker_order_id`: evidence a check may compare against, never
+# attribution and never a reservation. Existing writers and folds do not
+# consult this family, so nothing here prohibits a later record; later
+# records can only make a determination STALE (`determination_suitability`),
+# which is derived and never written.
+#
+# NO RELEASE EXISTS (D-ST A). There is no record, state, constant or path
+# that discharges anything. A determination is not proof of finality,
+# corrected fills, identity reuse over time, or position reconciliation.
+#
+# SIZE (contract §5). Every field has a finite ASCII domain needing no JSON
+# escape. With at most `MAX_S1_REFERENCING_CANCEL_IDS` = 16 referencing
+# cancel ids the complete framed line is at most
+# `MAX_SUBMISSION_DETERMINATION_FRAME_BYTES` = 1587 bytes (963 + 39 * N for
+# N >= 1). A test re-derives it. Over-limit input is REFUSED, never
+# truncated.
+
+
+class SubmissionDeterminationReason(Enum):
+    """Why a determination was not recorded. CLOSED vocabulary (§4.4)."""
+
+    LOOKUP_ABSENT = "lookup_absent"
+    LOOKUP_INCONCLUSIVE = "lookup_inconclusive"
+    LOOKUP_PERMANENT_FAILURE = "lookup_permanent_failure"
+    IDENTITY_UNATTRIBUTED = "identity_unattributed"
+    FIELD_MISMATCH = "field_mismatch"
+    NOTIONAL_INTENT = "notional_intent"
+    STATUS_NOT_DEAD = "status_not_dead"
+    FILL_NOT_REPORTED = "fill_not_reported"
+    FILL_NOT_ZERO = "fill_not_zero"
+    ORDER_CLASS_NOT_SIMPLE = "order_class_not_simple"
+    REPLACEMENT_PRESENT = "replacement_present"
+    LEGS_PRESENT = "legs_present"
+    STATE_NOT_ELIGIBLE = "state_not_eligible"
+    PREPARED_BINDING_MISMATCH = "prepared_binding_mismatch"
+    JOURNAL_CONTEXT_MISMATCH = "journal_context_mismatch"
+    RECORD_INVALID = "record_invalid"
+    INTENT_ID_CHANGED = "intent_id_changed"
+    OWNED_BY_OTHER_INTENT = "owned_by_other_intent"
+    CREATED_BY_OTHER_OPERATION = "created_by_other_operation"
+    IDENTITY_AMBIGUOUS_AT_VENUE = "identity_ambiguous_at_venue"
+    IDENTITY_UNSTABLE_AT_VENUE = "identity_unstable_at_venue"
+    CANCEL_REFERENCES_EXCEED_LIMIT = "cancel_references_exceed_limit"
+    EVIDENCE_UNREPRESENTABLE = "evidence_unrepresentable"
+
+
+#: The pre-append checks the contract classifies INSUFFICIENT (P6, P7, P8,
+#: P8b, the P9 limit): more evidence could change the answer. Every other
+#: reason is a REFUSAL. Both write nothing.
+S1_INSUFFICIENT_REASONS: frozenset = frozenset({
+    SubmissionDeterminationReason.IDENTITY_AMBIGUOUS_AT_VENUE,
+    SubmissionDeterminationReason.IDENTITY_UNSTABLE_AT_VENUE,
+    SubmissionDeterminationReason.CANCEL_REFERENCES_EXCEED_LIMIT,
+})
+
+
+class DeterminationSuitability(Enum):
+    """Derived, never written. CURRENT is not clearance."""
+
+    CURRENT = "current"
+    STALE = "stale"
+    #: No determination exists for the intent.
+    NONE = "none"
+
+
+class DeterminationStaleReason(Enum):
+    """Why a determination no longer describes the journal (§4.6)."""
+
+    STATE_CHANGED = "state_changed"
+    LATER_EVIDENCE = "later_evidence"
+    INTENT_ID_CHANGED = "intent_id_changed"
+    OWNED_BY_OTHER_INTENT = "owned_by_other_intent"
+    IDENTITY_AMBIGUOUS_AT_VENUE = "identity_ambiguous_at_venue"
+    IDENTITY_UNSTABLE_AT_VENUE = "identity_unstable_at_venue"
+    CREATED_BY_OTHER_OPERATION = "created_by_other_operation"
+    REFERENCES_CHANGED = "references_changed"
+
+
+#: The dead-terminal statuses, from the record layer's own closed vocabulary.
+#: A test pins the values equal to `order_executor._TERMINAL_DEAD_STATUSES`.
+S1_DEAD_STATUSES: frozenset = frozenset({
+    SubmissionOrderStatus.CANCELED, SubmissionOrderStatus.CANCELLED,
+    SubmissionOrderStatus.EXPIRED, SubmissionOrderStatus.REJECTED})
+#: D3 (ii): exactly "simple".
+S1_ORDER_CLASSES: frozenset = frozenset({"simple"})
+S1_DETERMINATION_POLICY_ID: str = "S1-v1"
+#: D-LIM (owner-accepted 2026-11-01): at most 16 referencing cancel ids.
+MAX_S1_REFERENCING_CANCEL_IDS: int = 16
+#: The complete framed-line bound at that limit (§5.2; a test re-derives it).
+MAX_SUBMISSION_DETERMINATION_FRAME_BYTES: int = 1587
+
+SUBMISSION_DETERMINATION_KEYS: frozenset = frozenset({
+    "journal_schema", "record_type", "client_order_id", "prepared_seq",
+    "prepared_digest", "determined_state", "account_fingerprint", "mode",
+    "candidate_broker_order_id", "order_status", "filled_quantity",
+    "filled_qty_reported", "fields_consistent", "order_class",
+    "replaces_present", "replaced_by_present", "legs_present",
+    "referencing_cancel_ids", "cancel_reference_unexplained",
+    "liquidation_sweep_present", "policy_id", "observed_at", "seq",
+})
+
+_S1_ORDER_CLASS_DOMAIN = (_ASCII_LOWER, None, 1, 16)
+
+
+class SubmissionDeterminationRecord(NamedTuple):
+    """
+    One check-only determination. NON-DISCHARGING. See the section comment.
+
+    `candidate_broker_order_id` is CHECK-ONLY. `observed_at` is the caller's
+    clock -- diagnostic only; the journal sequence is the sole trusted order.
+    """
+
+    journal_schema: int
+    client_order_id: str
+    prepared_seq: int
+    prepared_digest: str
+    determined_state: JournalState
+    account_fingerprint: str
+    mode: "JournalMode"
+    candidate_broker_order_id: str
+    order_status: SubmissionOrderStatus
+    filled_quantity: float
+    filled_qty_reported: bool
+    fields_consistent: bool
+    order_class: str
+    replaces_present: bool
+    replaced_by_present: bool
+    legs_present: bool
+    referencing_cancel_ids: Tuple[str, ...]
+    cancel_reference_unexplained: bool
+    liquidation_sweep_present: bool
+    policy_id: str
+    observed_at: _datetime.datetime
+    seq: int
+
+
+class SubmissionDeterminationState(NamedTuple):
+    """
+    What this family has recorded. IMMUTABLE; rebuilt per append.
+
+    `latest`: the latest determination per intent (diagnostic, sorted by
+    client_order_id). `candidates`: candidate UUID -> client_order_ids that
+    recorded it. `by_intent`: client_order_id -> candidate UUIDs it recorded.
+    Both indexes are GROW-ONLY, CHECK-ONLY, and never ownership.
+    """
+
+    latest: Tuple[SubmissionDeterminationRecord, ...] = ()
+    candidates: Mapping[str, frozenset] = MappingProxyType({})
+    by_intent: Mapping[str, frozenset] = MappingProxyType({})
+
+
+EMPTY_SUBMISSION_DETERMINATIONS = SubmissionDeterminationState()
+
+
+def _require_exact_bool(value: object, field: str,
+                        expected: Optional[bool] = None) -> bool:
+    if type(value) is not bool:
+        raise JournalRecordError(
+            f"{field} must be an exact bool, got {type(value).__name__}.")
+    if expected is not None and value is not expected:
+        raise JournalRecordError(
+            f"{field} must be {expected!r} in a determination.")
+    return value
+
+
+def _validate_submission_determination(
+        record: "SubmissionDeterminationRecord") -> None:
+    """
+    Validate every field against its domain and the S1 constants. SHAPE
+    ONLY: nothing here knows the journal, the PREPARED or the intent.
+    """
+    if type(record) is not SubmissionDeterminationRecord:
+        raise JournalRecordError(
+            f"record must be exactly a SubmissionDeterminationRecord, got "
+            f"{type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _require_ascii_text(record.client_order_id, "client_order_id",
+                        _SUBMISSION_CLIENT_ORDER_ID_DOMAIN)
+    _require_exact_int(record.prepared_seq, "prepared_seq",
+                       _SUBMISSION_FIRST_RECORD_SEQ,
+                       MAX_SUBMISSION_OBSERVATION_SEQ)
+    _require_ascii_text(record.prepared_digest, "prepared_digest",
+                        _SUBMISSION_DIGEST_DOMAIN)
+    _require_member(record.determined_state, JournalState, "determined_state")
+    if record.determined_state not in RECONCILIATION_STATES:
+        raise JournalRecordError(
+            f"determined_state {record.determined_state.value!r} is not a "
+            f"blocking reconciliation state.")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_canonical_uuid(record.candidate_broker_order_id,
+                            "candidate_broker_order_id")
+    _require_member(record.order_status, SubmissionOrderStatus,
+                    "order_status")
+    if record.order_status not in S1_DEAD_STATUSES:
+        raise JournalRecordError(
+            f"order_status {record.order_status.value!r} is not a "
+            f"dead-terminal status.")
+    _require_filled_quantity(record.filled_quantity)
+    if record.filled_quantity != 0.0:
+        raise JournalRecordError(
+            "filled_quantity must be exactly 0.0 in a determination.")
+    _require_exact_bool(record.filled_qty_reported, "filled_qty_reported",
+                        True)
+    _require_exact_bool(record.fields_consistent, "fields_consistent", True)
+    _require_ascii_text(record.order_class, "order_class",
+                        _S1_ORDER_CLASS_DOMAIN)
+    if record.order_class not in S1_ORDER_CLASSES:
+        raise JournalRecordError(
+            f"order_class {record.order_class!r} is not in "
+            f"{sorted(S1_ORDER_CLASSES)}.")
+    _require_exact_bool(record.replaces_present, "replaces_present", False)
+    _require_exact_bool(record.replaced_by_present, "replaced_by_present",
+                        False)
+    _require_exact_bool(record.legs_present, "legs_present", False)
+    ids = record.referencing_cancel_ids
+    if type(ids) is not tuple:
+        raise JournalRecordError(
+            f"referencing_cancel_ids must be a tuple, got "
+            f"{type(ids).__name__}.")
+    if len(ids) > MAX_S1_REFERENCING_CANCEL_IDS:
+        raise JournalRecordError(
+            f"referencing_cancel_ids holds {len(ids)} ids, over the "
+            f"{MAX_S1_REFERENCING_CANCEL_IDS} limit. Refused, never "
+            f"truncated.")
+    for cancel_id in ids:
+        _require_canonical_uuid(cancel_id, "referencing_cancel_ids[]")
+    if any(a >= b for a, b in zip(ids, ids[1:])):
+        raise JournalRecordError(
+            "referencing_cancel_ids must be strictly ascending.")
+    _require_exact_bool(record.cancel_reference_unexplained,
+                        "cancel_reference_unexplained")
+    if record.cancel_reference_unexplained and not ids:
+        raise JournalRecordError(
+            "cancel_reference_unexplained requires a referencing cancel id.")
+    _require_exact_bool(record.liquidation_sweep_present,
+                        "liquidation_sweep_present")
+    if type(record.policy_id) is not str \
+            or record.policy_id != S1_DETERMINATION_POLICY_ID:
+        raise JournalRecordError(
+            f"policy_id must be {S1_DETERMINATION_POLICY_ID!r}.")
+    _require_observed_at(record.observed_at)
+    _require_exact_int(record.seq, "seq", _SUBMISSION_FIRST_RECORD_SEQ + 1,
+                       MAX_SUBMISSION_OBSERVATION_SEQ)
+    if not record.prepared_seq < record.seq:
+        raise JournalRecordError(
+            f"a determination (seq {record.seq}) must follow its PREPARED "
+            f"(seq {record.prepared_seq}).")
+
+
+def liquidation_created_order_ids(
+        outcome: Optional["LiquidationOutcomeRecord"],
+        recoveries: "Tuple[LiquidationRecoveryObservationRecord, ...]"
+        ) -> frozenset:
+    """
+    Every broker order id a liquidation CREATED (SUCCEEDED outcome entries)
+    or re-read (recovery observations). PURE; shared by writer, replay and
+    the determination pass.
+    """
+    created = set()
+    if outcome is not None:
+        for entry in outcome.observations:
+            if entry.result is LiquidationPositionResult.SUCCEEDED \
+                    and entry.order_id is not None:
+                created.add(entry.order_id)
+    for recovery in recoveries:
+        created.add(recovery.order_id)
+    return frozenset(created)
+
+
+def liquidation_sweep_present(
+        attempt: Optional["LiquidationPreparedRecord"]) -> bool:
+    """True iff a liquidation PREPARED with `cancel_open_orders` exists."""
+    return attempt is not None and attempt.cancel_open_orders is True
+
+
+def referencing_cancel_ids(cancel_targets: "Mapping[str, str]",
+                           broker_order_id: str) -> Tuple[str, ...]:
+    """The sorted cancel ids whose target is *broker_order_id*. PURE."""
+    return tuple(sorted(cancel_id for cancel_id, target
+                        in cancel_targets.items()
+                        if target == broker_order_id))
+
+
+def submission_determination_error(
+        *, record: "SubmissionDeterminationRecord",
+        journal_fingerprint: str, journal_mode: "JournalMode",
+        prepared: Optional[PreparedRecord],
+        prepared_digest: Optional[str],
+        current_state: Optional[JournalState],
+        transition_broker_order_id: Optional[str],
+        transition_holders: "Mapping[str, Any]",
+        observations: SubmissionObservationState,
+        determinations: SubmissionDeterminationState,
+        cancel_targets: "Mapping[str, str]",
+        liquidation_created: frozenset,
+        liquidation_sweep: bool,
+        ) -> "Optional[Tuple[SubmissionDeterminationReason, str]]":
+    """
+    Why *record* cannot be appended now (P2-P10, contract §4.3), or None.
+
+    PURE and SHARED VERBATIM by the writer (its own held state) and replay
+    (the state folded so far). P1 -- the record's own shape -- is
+    `_validate_submission_determination`, run by the serializer first.
+    """
+    R = SubmissionDeterminationReason
+    cid, x = record.client_order_id, record.candidate_broker_order_id
+    # P2 journal context.
+    if record.mode is not journal_mode \
+            or record.account_fingerprint != journal_fingerprint:
+        return R.JOURNAL_CONTEXT_MISMATCH, (
+            "the determination's account or mode is not this journal's.")
+    # P3 PREPARED binding and state.
+    if prepared is None or prepared_digest is None or current_state is None:
+        return R.PREPARED_BINDING_MISMATCH, (
+            f"no durable PREPARED exists for {cid!r} in this journal.")
+    if record.prepared_seq != prepared.seq \
+            or record.prepared_digest != prepared_digest:
+        return R.PREPARED_BINDING_MISMATCH, (
+            "the determination does not bind this journal's PREPARED.")
+    if prepared.qty is None:
+        return R.NOTIONAL_INTENT, (
+            "a notional-sized PREPARED cannot be compared with an order.")
+    if current_state not in RECONCILIATION_STATES \
+            or record.determined_state is not current_state:
+        return R.STATE_NOT_ELIGIBLE, (
+            f"the intent is {current_state.value!r}; the determination "
+            f"claims {record.determined_state.value!r}.")
+    if record.observed_at < prepared.created_at:
+        return R.RECORD_INVALID, (
+            "the determination is timestamped before its PREPARED.")
+    # P4 the EXISTING ownership rule, OBSERVATION semantics, unchanged.
+    error = broker_ownership_error(
+        intent_id=cid, broker_order_id=x, source=OwnershipSource.OBSERVATION,
+        transition_broker_order_id=transition_broker_order_id,
+        transition_holders=transition_holders,
+        observation_owners=observations.owners,
+        observation_reservations=observations.reservations)
+    if error is not None:
+        reserved = observations.reservations.get(cid)
+        changed = ((transition_broker_order_id is not None
+                    and transition_broker_order_id != x)
+                   or (reserved is not None and reserved != x))
+        return (R.INTENT_ID_CHANGED if changed
+                else R.OWNED_BY_OTHER_INTENT), error
+    # P5 created by another operation.
+    if x in liquidation_created:
+        return R.CREATED_BY_OTHER_OPERATION, (
+            "that broker order id was created by a liquidation.")
+    # P6/P7 determination candidate history.
+    if determinations.candidates.get(x, frozenset()) - {cid}:
+        return R.IDENTITY_AMBIGUOUS_AT_VENUE, (
+            "another intent's determination recorded the same candidate.")
+    if determinations.by_intent.get(cid, frozenset()) - {x}:
+        return R.IDENTITY_UNSTABLE_AT_VENUE, (
+            "an earlier determination for this intent recorded a different "
+            "candidate.")
+    # P8/P8b observation candidate history (IDX-a).
+    if observations.candidates.get(x, frozenset()) - {cid}:
+        return R.IDENTITY_AMBIGUOUS_AT_VENUE, (
+            "another intent's inconsistent observation named the same "
+            "candidate.")
+    for other, named in observations.candidates.items():
+        if other != x and cid in named:
+            return R.IDENTITY_UNSTABLE_AT_VENUE, (
+                "an earlier inconsistent observation for this intent named "
+                "a different candidate.")
+    # P9 cancellation references.
+    refs = referencing_cancel_ids(cancel_targets, x)
+    if len(refs) > MAX_S1_REFERENCING_CANCEL_IDS:
+        return R.CANCEL_REFERENCES_EXCEED_LIMIT, (
+            f"{len(refs)} cancellation records reference the candidate, over "
+            f"the {MAX_S1_REFERENCING_CANCEL_IDS} limit.")
+    unexplained = bool(refs) and not transition_holders.get(x)
+    if record.referencing_cancel_ids != refs \
+            or record.cancel_reference_unexplained is not unexplained:
+        return R.RECORD_INVALID, (
+            "the recorded cancellation-reference snapshot does not equal "
+            "this journal's.")
+    # P10 liquidation sweep disclosure.
+    if record.liquidation_sweep_present is not liquidation_sweep:
+        return R.RECORD_INVALID, (
+            "the recorded liquidation-sweep disclosure does not equal this "
+            "journal's.")
+    return None
+
+
+def apply_submission_determination(
+        state: SubmissionDeterminationState,
+        record: "SubmissionDeterminationRecord"
+        ) -> SubmissionDeterminationState:
+    """
+    The family state after *record*. PURE; builds a new value. An exact
+    repeat (same intent, same candidate) changes only `latest`. A collision
+    reaching here means the checks were skipped: a defect, raised.
+    """
+    cid, x = record.client_order_id, record.candidate_broker_order_id
+    holders = state.candidates.get(x, frozenset())
+    named = state.by_intent.get(cid, frozenset())
+    if holders - {cid} or named - {x}:
+        raise JournalRecordError(
+            "determination candidate conflict reached the apply step; the "
+            "determination checks were not applied first.")
+    kept = tuple(d for d in state.latest if d.client_order_id != cid)
+    latest = tuple(sorted(kept + (record,), key=lambda d: d.client_order_id))
+    candidates, by_intent = state.candidates, state.by_intent
+    if cid not in holders:
+        candidates = MappingProxyType({**candidates, x: holders | {cid}})
+    if x not in named:
+        by_intent = MappingProxyType({**by_intent, cid: named | {x}})
+    return SubmissionDeterminationState(latest=latest, candidates=candidates,
+                                        by_intent=by_intent)
+
+
+def determination_suitability(
+        record: "SubmissionDeterminationRecord", *,
+        current_state: Optional[JournalState],
+        transition_broker_order_id: Optional[str],
+        transition_holders: "Mapping[str, Any]",
+        observations: SubmissionObservationState,
+        determinations: SubmissionDeterminationState,
+        cancel_targets: "Mapping[str, str]",
+        liquidation_created: frozenset,
+        liquidation_sweep: bool,
+        ) -> "Tuple[DeterminationSuitability, Tuple[str, ...]]":
+    """
+    Derived suitability of *record* over the FULL prefix (§4.6). PURE. Never
+    written, never invalidates history, and CURRENT grants nothing.
+    """
+    S = DeterminationStaleReason
+    cid, x = record.client_order_id, record.candidate_broker_order_id
+    reasons = set()
+    if current_state is not record.determined_state:
+        reasons.add(S.STATE_CHANGED)
+    later = [o for o in observations.latest if o.client_order_id == cid
+             and o.seq > record.seq]
+    later += [d for d in determinations.latest if d.client_order_id == cid
+              and d.seq > record.seq]
+    if later:
+        reasons.add(S.LATER_EVIDENCE)
+    reserved = observations.reservations.get(cid)
+    if (transition_broker_order_id is not None
+            and transition_broker_order_id != x) \
+            or (reserved is not None and reserved != x):
+        reasons.add(S.INTENT_ID_CHANGED)
+    if set(transition_holders.get(x, ())) - {cid} \
+            or observations.owners.get(x, cid) != cid:
+        reasons.add(S.OWNED_BY_OTHER_INTENT)
+    if determinations.candidates.get(x, frozenset()) - {cid} \
+            or observations.candidates.get(x, frozenset()) - {cid}:
+        reasons.add(S.IDENTITY_AMBIGUOUS_AT_VENUE)
+    if determinations.by_intent.get(cid, frozenset()) - {x} \
+            or any(other != x and cid in named
+                   for other, named in observations.candidates.items()):
+        reasons.add(S.IDENTITY_UNSTABLE_AT_VENUE)
+    if x in liquidation_created:
+        reasons.add(S.CREATED_BY_OTHER_OPERATION)
+    if referencing_cancel_ids(cancel_targets, x) \
+            != record.referencing_cancel_ids \
+            or liquidation_sweep is not record.liquidation_sweep_present:
+        reasons.add(S.REFERENCES_CHANGED)
+    if not reasons:
+        return DeterminationSuitability.CURRENT, ()
+    return DeterminationSuitability.STALE, tuple(
+        sorted(r.value for r in reasons))
+
+
+def serialize_submission_determination(
+        record: "SubmissionDeterminationRecord") -> dict:
+    """Render a determination as JSON-compatible primitives (all 23 keys)."""
+    _validate_submission_determination(record)
+    return {
+        "journal_schema": record.journal_schema,
+        "record_type": "submission_determination",
+        "client_order_id": record.client_order_id,
+        "prepared_seq": record.prepared_seq,
+        "prepared_digest": record.prepared_digest,
+        "determined_state": record.determined_state.value,
+        "account_fingerprint": record.account_fingerprint,
+        "mode": record.mode.value,
+        "candidate_broker_order_id": record.candidate_broker_order_id,
+        "order_status": record.order_status.value,
+        "filled_quantity": record.filled_quantity,
+        "filled_qty_reported": record.filled_qty_reported,
+        "fields_consistent": record.fields_consistent,
+        "order_class": record.order_class,
+        "replaces_present": record.replaces_present,
+        "replaced_by_present": record.replaced_by_present,
+        "legs_present": record.legs_present,
+        "referencing_cancel_ids": list(record.referencing_cancel_ids),
+        "cancel_reference_unexplained": record.cancel_reference_unexplained,
+        "liquidation_sweep_present": record.liquidation_sweep_present,
+        "policy_id": record.policy_id,
+        "observed_at": record.observed_at.isoformat(),
+        "seq": record.seq,
+    }
+
+
+def deserialize_submission_determination(
+        mapping: Mapping[str, Any]) -> "SubmissionDeterminationRecord":
+    """Rebuild a determination from stored primitives; every field checked."""
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored submission_determination record must be a mapping, got "
+            f"{type(mapping).__name__}.")
+    if mapping.get("record_type") != "submission_determination":
+        raise JournalRecordError(
+            f"record_type must be 'submission_determination', got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, SUBMISSION_DETERMINATION_KEYS,
+                        "submission_determination")
+    raw_ids = mapping["referencing_cancel_ids"]
+    if type(raw_ids) is not list:
+        raise JournalRecordError(
+            "stored referencing_cancel_ids must be a list.")
+    raw_at = mapping["observed_at"]
+    if type(raw_at) is not str or len(raw_at) > \
+            MAX_SUBMISSION_OBSERVED_AT_TEXT:
+        raise JournalRecordError(
+            "stored observed_at must be ISO-8601 text within its domain.")
+    observed_at = _parse_utc(raw_at, "observed_at")
+    if observed_at.isoformat() != raw_at:
+        raise JournalRecordError(
+            f"stored observed_at {raw_at!r} is not the canonical spelling.")
+    record = SubmissionDeterminationRecord(
+        journal_schema=_require_schema(
+            mapping["journal_schema"], "journal_schema", JOURNAL_SCHEMA),
+        client_order_id=mapping["client_order_id"],
+        prepared_seq=mapping["prepared_seq"],
+        prepared_digest=mapping["prepared_digest"],
+        determined_state=_enum_from_value(
+            mapping["determined_state"], JournalState, "determined_state"),
+        account_fingerprint=mapping["account_fingerprint"],
+        mode=_enum_from_value(mapping["mode"], JournalMode, "mode"),
+        candidate_broker_order_id=mapping["candidate_broker_order_id"],
+        order_status=_enum_from_value(
+            mapping["order_status"], SubmissionOrderStatus, "order_status"),
+        filled_quantity=mapping["filled_quantity"],
+        filled_qty_reported=mapping["filled_qty_reported"],
+        fields_consistent=mapping["fields_consistent"],
+        order_class=mapping["order_class"],
+        replaces_present=mapping["replaces_present"],
+        replaced_by_present=mapping["replaced_by_present"],
+        legs_present=mapping["legs_present"],
+        referencing_cancel_ids=tuple(raw_ids),
+        cancel_reference_unexplained=mapping["cancel_reference_unexplained"],
+        liquidation_sweep_present=mapping["liquidation_sweep_present"],
+        policy_id=mapping["policy_id"],
+        observed_at=observed_at,
+        seq=mapping["seq"],
+    )
+    _validate_submission_determination(record)
     return record

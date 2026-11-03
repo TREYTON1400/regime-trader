@@ -1076,6 +1076,9 @@ class TestSurface:
             "core/mutation_journal_provisioning.py": ["True", "False"],
             "core/mutation_bootstrap.py": ["False"],
             "core/submission_observation_command.py": ["False"],
+            # F17 S1 Stage 1: the explicitly invoked PAPER determination
+            # command opens the EXISTING journal creation-free, never True.
+            "core/submission_determination_command.py": ["False"],
         }, setters
 
     def test_55_ordinary_runtime_still_opens_no_journal(self):
