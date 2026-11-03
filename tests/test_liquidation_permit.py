@@ -1716,3 +1716,73 @@ class TestRegistrationCleanup:
             with auth.authorize(capability=cap):
                 pass
         assert refusal(e) is LiquidationRefusal.TRIP_ALREADY_CONSUMED
+
+
+# ===========================================================================
+# LP1-LP3  F17 AUTH-1: LIQUIDATION ADMISSION CONSUMES THE LATCH
+# ===========================================================================
+
+class _SimulatedInterrupt(BaseException):
+    """Stands in for an asynchronous interrupt; NOT an `Exception`."""
+
+
+class TestLiquidationAdmissionConsumesTheLatch:
+    """
+    F17 AUTH-1. The three `LiquidationAuthorizer` admission checks
+    (`issue_capability`, `authorize` via the lease, `consume`) all go through
+    `require_allowed`, so each must refuse once `revoke` has stored the
+    admission latch -- here with publication interrupted, so the PUBLISHED
+    state still reads ALLOWED and only the latch can be what refuses.
+    """
+
+    class _InterruptOnEnter:
+        def __init__(self, real):
+            self.real = real
+            self.fired = False
+
+        def __enter__(self):
+            if not self.fired:
+                self.fired = True
+                raise _SimulatedInterrupt("publication interrupted")
+            return self.real.__enter__()
+
+        def __exit__(self, *exc):
+            return self.real.__exit__(*exc)
+
+    @classmethod
+    def _latch_without_publication(cls, authority):
+        real = authority._lock
+        authority._lock = cls._InterruptOnEnter(real)
+        try:
+            with pytest.raises(_SimulatedInterrupt):
+                authority.revoke(reason="lost")
+        finally:
+            authority._lock = real
+        assert authority.snapshot().reason is None
+
+    def test_lp1_issue_capability_refuses_after_the_latch(self, runtime):
+        auth = runtime.liquidation_authorizer
+        self._latch_without_publication(runtime.mutation_authority)
+        with pytest.raises(MutationHaltError):
+            auth.issue_capability()
+
+    def test_lp2_authorize_refuses_after_the_latch(self, tripped):
+        runtime = tripped[0]
+        auth = runtime.liquidation_authorizer
+        cap = auth.issue_capability()
+        self._latch_without_publication(runtime.mutation_authority)
+        with pytest.raises(MutationHaltError):
+            with auth.authorize(capability=cap):
+                pass
+        assert runtime.mutation_lease_manager.active is False
+
+    def test_lp3_consume_refuses_after_the_latch(self, tripped):
+        runtime = tripped[0]
+        auth = runtime.liquidation_authorizer
+        cap = auth.issue_capability()
+        with auth.authorize(capability=cap) as permit:
+            self._latch_without_publication(runtime.mutation_authority)
+            with pytest.raises(MutationHaltError):
+                auth.consume(permit, capability=cap)
+            assert auth.state(permit) is not LiquidationPermitState.CONSUMED
+        assert auth.state(permit) is not LiquidationPermitState.CONSUMED

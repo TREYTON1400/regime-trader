@@ -172,9 +172,10 @@ def _bounded(text: object) -> Optional[str]:
     is letting that same window cancel a safety transition.
 
     THE WIDTH STOPS HERE. Nothing else in this module catches
-    `BaseException`: the state transition, the lock and the assignments in
-    `revoke` are deliberately unguarded, so an interpreter-level failure
-    there is never hidden.
+    `BaseException`: the admission latch, the state transition, the lock and
+    the assignments in `revoke` are deliberately unguarded, so an
+    interpreter-level failure there is never hidden. Safety does not depend
+    on catching it: the latch store is `revoke`'s first instruction.
     """
     try:
         if text is None:
@@ -236,18 +237,36 @@ class MutationAuthority:
     that false in tests and, worse, would survive re-instantiation in
     production.
 
-    THREAD-SAFE, AND THE LOCK IS LOAD-BEARING. The bar callbacks that reach
-    broker mutations run on independent stream threads and shutdown runs on
-    another, so `revoke` and `require_allowed` must not race. Every read and
-    write of the load-bearing state happens under one instance lock; CPython
-    attribute atomicity is deliberately not relied upon.
+    THREAD-SAFE, AND REVOCATION LINEARISES AT ONE STORE (F17 AUTH-1). The
+    bar callbacks that reach broker mutations run on independent stream
+    threads and shutdown runs on another, so `revoke` and `require_allowed`
+    must not race. Revocation commits through the one-way ADMISSION LATCH,
+    `_admission_closed`: its store is the FIRST instruction of `revoke`, so
+    no lock acquisition, comparison, call or allocation precedes it, and
+    `require_allowed` refuses on the latch WITHOUT taking the lock. The
+    published state and its diagnostics are still written under the
+    instance lock. This deliberately relies on CPython's GIL making one
+    attribute store or read atomic with respect to other threads; the
+    supported runtime is CPython 3.9 with the GIL, and any other interpreter
+    or a free-threaded build needs this contract re-reviewed.
 
-    WHAT THE LOCK DOES NOT DO. It makes the STATE TRANSITION atomic. It does
-    not hold across a broker round-trip, so a mutation already in flight
-    when `revoke` commits is not recalled -- closing that window needs a
-    lease spanning the whole mutation, which is a later unit. What this
-    guarantees is the happens-before rule that matters: once `revoke`
-    returns, no subsequent `require_allowed` can succeed.
+    WHAT IS AND IS NOT GUARANTEED (G-AUTH). Once the first instruction of
+    `revoke` has begun, every later `require_allowed` on every thread
+    refuses, and nothing later in `revoke` -- an interrupt, an allocation
+    failure, a hostile diagnostic, a lock left held -- can re-open admission.
+    A failure delivered BEFORE that instruction (an asynchronous exception
+    at the call boundary or frame entry, or an allocation of the call
+    machinery) leaves authority ALLOWED; it propagates to the caller as an
+    exception, never as a success. That residual is accepted (RD-11).
+
+    WHAT THE LATCH DOES NOT DO. It does not hold across a broker round-trip,
+    so a mutation already admitted when `revoke` commits is not recalled --
+    closing that window is the mutation lease's job. `state` reports the
+    latch; `snapshot` is the lock-published record and may lag it (or, if
+    publication is interrupted, keep showing ALLOWED) -- neither is a
+    permission predicate. A lock left held by an interrupted `with` can
+    block `snapshot` and a later `revoke`'s publication, but never admission
+    refusal (RD-16 residual).
     """
 
     def __init__(self, *, evidence: object) -> None:
@@ -283,6 +302,11 @@ class MutationAuthority:
             )
 
         self._lock = threading.Lock()
+        #: THE ADMISSION LATCH. One-way False -> True. Created here so the
+        #: store in `revoke` replaces an existing instance-dict entry with
+        #: the `True` singleton and does not allocate. Written ONLY here and
+        #: as the first statement of `revoke`; nothing ever resets it.
+        self._admission_closed: bool = False
         self._state: MutationAuthorityState = MutationAuthorityState.ALLOWED
         self._evidence_type: str = type(evidence).__name__
         self._reason: Optional[str] = None
@@ -293,8 +317,19 @@ class MutationAuthority:
 
     @property
     def state(self) -> MutationAuthorityState:
-        """The current state, read under the lock."""
+        """
+        The current state. REVOKED as soon as the admission latch is set.
+
+        The latch is checked first WITHOUT the lock, so a revoked authority
+        answers even if its lock is held; otherwise the state is read under
+        the lock, with the latch re-checked there. Diagnostic only -- never
+        a permission predicate; `require_allowed` is the only one.
+        """
+        if self._admission_closed is not False:
+            return MutationAuthorityState.REVOKED
         with self._lock:
+            if self._admission_closed is not False:
+                return MutationAuthorityState.REVOKED
             return self._state
 
     def snapshot(self) -> MutationAuthoritySnapshot:
@@ -304,6 +339,14 @@ class MutationAuthority:
         Taken under the lock so state and its accompanying reason cannot be
         observed from different moments -- a snapshot showing REVOKED with
         no reason would be a confusing artefact of an unsynchronised read.
+
+        THE PUBLISHED RECORD, NOT THE ADMISSION DECISION. `revoke` closes
+        admission at its latch BEFORE it publishes here, so a snapshot may
+        still show ALLOWED with no reason while every `require_allowed`
+        already refuses -- briefly during publication, or permanently if
+        publication was interrupted. Never treat a snapshot as permission.
+        It takes the lock, so a lock left held by an interrupted `with` can
+        block it (RD-16 residual).
         """
         with self._lock:
             return MutationAuthoritySnapshot(
@@ -330,14 +373,28 @@ class MutationAuthority:
         exactly the broad `except`/`if` handling that makes an unresolved
         outcome dangerous in the first place.
 
+        THE LATCH FIRST, AND REFUSAL NEVER WAITS FOR THE LOCK. Once `revoke`
+        has stored the admission latch, this refuses without acquiring the
+        instance lock, so refusal cannot block behind a publication in
+        progress or a lock left held by an interrupted `with`. The allowed
+        path still takes the lock and re-checks the latch together with the
+        state, so a caller that read the latch open just before revocation
+        is refused there. The diagnostics carried by a lock-free refusal
+        may be unpublished (None) or partially published.
+
         Raises:
             MutationHaltError: this process holds no mutation authority.
         """
-        with self._lock:
-            if self._state is MutationAuthorityState.ALLOWED:
-                return
+        if self._admission_closed is not False:
             reason = self._reason
             client_order_id = self._client_order_id
+        else:
+            with self._lock:
+                if (self._admission_closed is False
+                        and self._state is MutationAuthorityState.ALLOWED):
+                    return
+                reason = self._reason
+                client_order_id = self._client_order_id
 
         raise MutationHaltError(
             f"broker mutations are refused: this process's mutation "
@@ -364,18 +421,29 @@ class MutationAuthority:
         diagnostic afterwards is produced by a total helper that cannot
         propagate. No caller-provided value can prevent revocation.
 
+        ADMISSION CLOSES AT THE FIRST INSTRUCTION (F17 AUTH-1). The very
+        first statement stores the admission latch: `LOAD_CONST True;
+        LOAD_FAST self; STORE_ATTR` on CPython 3.9, with no lock, lookup,
+        comparison, call or allocation before it. From that store on, every
+        `require_allowed` refuses, and nothing later in this method can undo
+        it. The locked block that follows only PUBLISHES the revoked state
+        and its diagnostics.
+
         WHAT "NEVER FAILS" MEANS PRECISELY. No value a caller passes can
         stop the transition or escape this method. It is not a claim about
-        interpreter-level failure: lock acquisition and attribute assignment
-        are deliberately unguarded, so a genuine `MemoryError` or an
-        interrupt landing between them is not hidden. Guarding those would
-        be speculative complexity that buys nothing.
+        interpreter-level failure, which is never caught here: an interrupt
+        or `MemoryError` delivered AFTER the latch store can interrupt
+        publication -- leaving the reason unpublished, or the lock held if
+        it lands at the end of the `with` -- but cannot re-open admission. One
+        delivered BEFORE the first instruction (at the call boundary or
+        frame entry) leaves authority ALLOWED and propagates to the caller;
+        no code inside a method can act before its own first instruction.
 
-        FIRST REVOCATION WINS, AND COSTS NOTHING. A later call returns
-        before touching its arguments at all, so a hostile second revoke
-        cannot even reach a converter. The first safety event is the one
-        that actually cost this process its authority, and a subsequent
-        refusal cascade must not bury it.
+        FIRST PUBLISHED REASON WINS, AND COSTS NOTHING. A later call stores
+        the (already set) latch and then returns before touching its
+        arguments, so a hostile second revoke cannot reach a converter. If
+        an earlier call's publication was interrupted before it committed
+        the state, the next call publishes ITS reason instead.
 
         Args:
             reason: Short prose describing the safety event. Truncated to
@@ -385,14 +453,18 @@ class MutationAuthority:
             exception_type: Exception CLASS NAME only. Never a message, so
                 no broker payload can be retained here.
         """
+        # THE LINEARISATION POINT. Must stay the first statement: anything
+        # placed above it reopens a pre-commit window. Unconditional and
+        # idempotent; nothing anywhere resets it.
+        self._admission_closed = True
         with self._lock:
             if self._state is not MutationAuthorityState.ALLOWED:
-                # Already revoked. The first evidence stands, and the
+                # Already published. The first evidence stands, and the
                 # arguments to this call are never touched.
                 return
 
-            # THE SAFETY TRANSITION. Nothing above it can raise on a
-            # caller's behalf, and nothing below it can undo this line.
+            # PUBLICATION OF THE TRANSITION. Admission is already closed by
+            # the latch above; nothing below can re-open it.
             self._state = MutationAuthorityState.REVOKED
 
             # Diagnostics are secondary. Each helper is total, so these

@@ -2739,3 +2739,565 @@ class TestCompositionRoot:
                          "MutationRuntime(session=subclass_instance)",
                          "subclass must raise TypeError"):
             assert required in source, required
+
+
+# ===========================================================================
+# 79-90  F17 AUTH-1: THE ADMISSION LATCH
+# ===========================================================================
+
+class _SimulatedInterrupt(BaseException):
+    """Stands in for an asynchronous interrupt; NOT an `Exception`."""
+
+
+class TestAdmissionLatch:
+    """
+    F17 AUTH-1 (owner decisions RD-11 A, RD-14 a, RD-15 a, RD-16 a).
+
+    `revoke` closes admission at its FIRST INSTRUCTION -- the store of the
+    one-way `_admission_closed` latch -- and `require_allowed` refuses on the
+    latch without the lock. These nodes pin that linearisation, its
+    consumers, and the two accepted residuals EXACTLY as residuals: a
+    failure before the first instruction (U1) leaves authority ALLOWED, and
+    a held lock can still block `snapshot` (RD-16). A residual pinned here
+    is a documented limit, never a pass of the safety claim.
+
+    Coordination is by `Event` and bounded `join` only; `time.sleep` is
+    patched to a no-op by this file's offline fixture.
+    """
+
+    JOIN = 10.0
+
+    # -- helpers -----------------------------------------------------------
+
+    class _InterruptOnEnter:
+        """The real lock, except that the FIRST `__enter__` raises."""
+
+        def __init__(self, real):
+            self.real = real
+            self.fired = False
+
+        def __enter__(self):
+            if not self.fired:
+                self.fired = True
+                raise _SimulatedInterrupt("publication interrupted")
+            return self.real.__enter__()
+
+        def __exit__(self, *exc):
+            return self.real.__exit__(*exc)
+
+    @classmethod
+    def _latch_without_publication(cls, authority, reason="lost"):
+        """Latch set, publication interrupted: `_state` stays ALLOWED."""
+        real = authority._lock
+        authority._lock = cls._InterruptOnEnter(real)
+        try:
+            with pytest.raises(_SimulatedInterrupt):
+                authority.revoke(reason=reason)
+        finally:
+            authority._lock = real
+
+    @staticmethod
+    def _revoke_lines():
+        import dis
+        code = MutationAuthority.revoke.__code__
+        lines = [i.starts_line for i in dis.get_instructions(code)
+                 if i.starts_line is not None]
+        return lines[0], sorted(set(lines[1:]))
+
+    @staticmethod
+    def _line_of_store(attr):
+        import dis
+        line = None
+        for ins in dis.get_instructions(MutationAuthority.revoke.__code__):
+            if ins.starts_line is not None:
+                line = ins.starts_line
+            if ins.opname == "STORE_ATTR" and ins.argval == attr:
+                return line
+        raise AssertionError("no store of %s in revoke" % attr)
+
+    @staticmethod
+    def _inject(line, authority):
+        """Raise `_SimulatedInterrupt` before `line` of `revoke` runs."""
+        import sys
+        code = MutationAuthority.revoke.__code__
+        fired = []
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == line and not fired:
+                fired.append(line)
+                raise _SimulatedInterrupt("injected at line %d" % line)
+            return local
+
+        def global_(frame, event, arg):
+            return local if frame.f_code is code else None
+
+        previous = sys.gettrace()
+        sys.settrace(global_)
+        try:
+            authority.revoke(reason="injected")
+        except _SimulatedInterrupt:
+            pass
+        finally:
+            sys.settrace(previous)
+        assert fired == [line], "the injection did not fire at %d" % line
+
+    def _refused_promptly(self, authority):
+        """`require_allowed` from another thread: (refused, finished)."""
+        box = {}
+
+        def call():
+            try:
+                authority.require_allowed()
+                box["result"] = "admitted"
+            except MutationHaltError:
+                box["result"] = "refused"
+
+        t = threading.Thread(target=call)
+        t.start()
+        t.join(timeout=self.JOIN)
+        return box.get("result"), not t.is_alive()
+
+    # -- 79-81: structure and census --------------------------------------
+
+    def test_79_revoke_linearises_at_its_first_instruction(self):
+        import dis
+        ins = [i for i in dis.get_instructions(MutationAuthority.revoke)
+               if i.opname not in ("RESUME", "NOP", "CACHE")][:3]
+        assert [(i.opname, i.argval) for i in ins] == [
+            ("LOAD_CONST", True), ("LOAD_FAST", "self"),
+            ("STORE_ATTR", "_admission_closed")], ins
+
+    def test_80_the_latch_assignments_are_exactly_two(self):
+        tree = ast.parse(_source())
+        cls = [n for n in tree.body if isinstance(n, ast.ClassDef)
+               and n.name == "MutationAuthority"][0]
+        found = []
+        for fn in [n for n in cls.body if isinstance(n, ast.FunctionDef)]:
+            for node in ast.walk(fn):
+                targets = (node.targets if isinstance(node, ast.Assign)
+                           else [node.target]
+                           if isinstance(node, (ast.AnnAssign,
+                                                ast.AugAssign)) else [])
+                for t in targets:
+                    if isinstance(t, ast.Attribute) \
+                            and t.attr == "_admission_closed":
+                        found.append((fn.name,
+                                      ast.literal_eval(node.value)))
+        assert sorted(found) == [("__init__", False), ("revoke", True)]
+        revoke = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "revoke"][0]
+        first = revoke.body[1]          # body[0] is the docstring
+        assert isinstance(first, ast.Assign)
+        assert ast.unparse(first) == "self._admission_closed = True"
+        code = _code_only()
+        for forbidden in ("setattr(", "delattr(", "__dict__"):
+            assert forbidden not in code, forbidden
+
+    def test_81_every_admission_path_calls_require_allowed(self):
+        root = _repo_root()
+        paths = sorted((root / "core").glob("*.py")) + [
+            root / "main.py", root / "streamlit_app.py"]
+        sites = set()
+        for path in paths:
+            rel = path.relative_to(root).as_posix()
+            if rel == MODULE:
+                continue
+            tree = ast.parse(path.read_text())
+            for cls in [n for n in tree.body if isinstance(n, ast.ClassDef)]:
+                for fn in [n for n in cls.body
+                           if isinstance(n, ast.FunctionDef)]:
+                    for node in ast.walk(fn):
+                        if (isinstance(node, ast.Call)
+                                and isinstance(node.func, ast.Attribute)
+                                and node.func.attr == "require_allowed"):
+                            sites.add((rel, cls.name + "." + fn.name))
+        assert sites == {
+            ("core/mutation_lease.py", "MutationLeaseManager.acquire"),
+            ("core/liquidation_permit.py",
+             "LiquidationAuthorizer.issue_capability"),
+            ("core/liquidation_permit.py", "LiquidationAuthorizer.authorize"),
+            ("core/liquidation_permit.py", "LiquidationAuthorizer.consume"),
+        }, sorted(sites)
+
+    # -- 82-84, 88, 90: lock-free refusal and publication ------------------
+
+    def test_82_a_latched_authority_refuses_without_taking_the_lock(self):
+        authority = _authority()
+        authority.revoke(reason="ambiguous", client_order_id=COID)
+        assert authority._lock.acquire(timeout=1)
+        try:
+            result, finished = self._refused_promptly(authority)
+        finally:
+            authority._lock.release()
+        assert finished, "refusal waited for the authority lock"
+        assert result == "refused"
+
+    def test_83_state_reports_revoked_once_latched(self):
+        authority = _authority()
+        self._latch_without_publication(authority)
+        assert authority.state is MutationAuthorityState.REVOKED
+        with pytest.raises(MutationHaltError) as excinfo:
+            authority.require_allowed()
+        assert excinfo.value.reason is None, "nothing was published"
+
+    def test_84_snapshot_stays_the_coherent_published_view(self):
+        """
+        THE DOCUMENTED DIVERGENCE. With the latch set but publication
+        interrupted, the published record still says ALLOWED with no
+        reason while admission is already refused. It is coherent (no
+        REVOKED-without-reason), and it is never a permission predicate.
+        """
+        authority = _authority()
+        self._latch_without_publication(authority)
+        snap = authority.snapshot()
+        assert snap.state is MutationAuthorityState.ALLOWED
+        assert snap.reason is None and snap.client_order_id is None
+        with pytest.raises(MutationHaltError):
+            authority.require_allowed()
+        authority.revoke(reason="published", client_order_id=COID)
+        snap = authority.snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == "published"
+        assert snap.client_order_id == COID
+
+    def test_88_first_published_reason_wins_after_an_unpublished_commit(
+            self):
+        authority = _authority()
+        self._latch_without_publication(authority, reason="lost")
+        authority.revoke(reason="later")
+        authority.revoke(reason="ignored")
+        assert authority.snapshot().reason == "later"
+        with pytest.raises(MutationHaltError) as excinfo:
+            authority.require_allowed()
+        assert excinfo.value.reason == "later"
+
+    def test_90_a_held_lock_does_not_reopen_or_block_admission(self):
+        """
+        The N-9 model: the lock is held while a revocation is publishing.
+        Admission refusal and `state` answer at once; `snapshot` WAITS --
+        that wait is the accepted RD-16 residual, pinned as such.
+        """
+        authority = _authority()
+        assert authority._lock.acquire(timeout=1)
+        revoker = threading.Thread(
+            target=lambda: authority.revoke(reason="blocked publication"))
+        snapper_box = {}
+        snapper = threading.Thread(
+            target=lambda: snapper_box.setdefault(
+                "snap", authority.snapshot()))
+        try:
+            revoker.start()
+            latched = threading.Event()
+            # POLLED WITHOUT THE LOCK. This thread holds the lock, and
+            # `state` takes it until the latch is stored, so polling `state`
+            # here could deadlock this thread on itself.
+            for _ in range(10_000):
+                if getattr(authority, "_admission_closed", False) is True:
+                    latched.set()
+                    break
+                threading.Event().wait(0.001)
+            assert latched.is_set(), "the latch was never stored"
+            result, finished = self._refused_promptly(authority)
+            assert finished and result == "refused"
+            snapper.start()
+            snapper.join(timeout=0.3)
+            assert snapper.is_alive(), (
+                "snapshot no longer waits on a held lock -- update the "
+                "RD-16 residual documentation")
+        finally:
+            authority._lock.release()
+        revoker.join(timeout=self.JOIN)
+        snapper.join(timeout=self.JOIN)
+        assert not revoker.is_alive() and not snapper.is_alive()
+        assert snapper_box["snap"].state is MutationAuthorityState.REVOKED
+        assert authority.snapshot().reason == "blocked publication"
+
+    # -- 85-87: injected failures around the linearisation point -----------
+
+    def test_85_an_interrupt_after_the_first_instruction_cannot_reopen_admission(  # noqa: E501
+            self):
+        import sys
+        first, _ = self._revoke_lines()
+        code = MutationAuthority.revoke.__code__
+        executed = []
+
+        def local(frame, event, arg):
+            if event == "line":
+                executed.append(frame.f_lineno)
+            return local
+
+        previous = sys.gettrace()
+        sys.settrace(lambda f, e, a: local if f.f_code is code else None)
+        try:
+            _authority().revoke(reason="trace a fresh revocation")
+        finally:
+            sys.settrace(previous)
+        assert executed and executed[0] == first, executed
+        later = sorted(set(executed[1:]))
+        assert len(later) >= 5, executed     # with, check, state, 3 diagnostics
+        for line in later:
+            authority = _authority()
+            self._inject(line, authority)
+            result, finished = self._refused_promptly(authority)
+            assert finished and result == "refused", line
+            assert authority.state is MutationAuthorityState.REVOKED, line
+
+    def test_86_an_interrupt_before_the_first_instruction_is_the_documented_residual(  # noqa: E501
+            self):
+        """
+        U1, PINNED AS A RESIDUAL (RD-11). A failure delivered before the
+        latch store leaves authority ALLOWED; it propagates to the caller.
+        If this ever starts refusing, the residual documentation is stale.
+        """
+        first, _ = self._revoke_lines()
+        assert first == self._line_of_store("_admission_closed")
+        authority = _authority()
+        self._inject(first, authority)
+        assert authority.state is MutationAuthorityState.ALLOWED
+        authority.require_allowed()
+
+    def test_87_no_single_allocation_failure_after_the_latch_reopens_admission(  # noqa: E501
+            self):
+        """
+        Warm frame and a pre-bound method, so only `revoke`'s own body is
+        under test: failing any ONE allocation k=0..29 must never leave
+        admission open. Pre-call allocations are the accepted U1 residual
+        (RD-15 a) and are deliberately excluded here.
+        """
+        _testcapi = pytest.importorskip("_testcapi")
+        if not hasattr(_testcapi, "set_nomemory"):
+            pytest.skip("_testcapi.set_nomemory unavailable")
+        _authority().revoke(reason="warm")
+        opened = []
+        for k in range(30):
+            authority = _authority()
+            revoke = authority.revoke
+            raised = False
+            try:
+                _testcapi.set_nomemory(k, k + 1)
+                try:
+                    revoke(reason="r")
+                finally:
+                    _testcapi.remove_mem_hooks()
+            except MemoryError:
+                raised = True
+            if authority._admission_closed is not True:
+                opened.append((k, raised))
+        assert opened == []
+
+    # -- 89: controlled-boundary concurrency --------------------------------
+
+    def test_89_concurrent_admission_at_controlled_boundaries(self):
+        import sys
+        first, _ = self._revoke_lines()
+        state_line = self._line_of_store("_state")
+        code = MutationAuthority.revoke.__code__
+        cases = {first: "admitted", state_line: "refused"}
+        for line, expected in cases.items():
+            authority = _authority()
+            reached, gate = threading.Event(), threading.Event()
+
+            def local(frame, event, arg, line=line):
+                if event == "line" and frame.f_lineno == line:
+                    reached.set()
+                    gate.wait(self.JOIN)
+                return local
+
+            def revoker():
+                sys.settrace(lambda f, e, a: local
+                             if f.f_code is code else None)
+                try:
+                    authority.revoke(reason="paused")
+                finally:
+                    sys.settrace(None)
+
+            t = threading.Thread(target=revoker)
+            t.start()
+            try:
+                assert reached.wait(self.JOIN), line
+                result, finished = self._refused_promptly(authority)
+            finally:
+                gate.set()
+                t.join(timeout=self.JOIN)
+            assert not t.is_alive()
+            assert finished, "admission blocked at line %d" % line
+            assert result == expected, (line, result)
+            assert authority.snapshot().reason == "paused"
+            with pytest.raises(MutationHaltError):
+                authority.require_allowed()
+
+    # -- 91-92: the locked recheck and lock-free `state` (review 710970a2) --
+
+    @staticmethod
+    def _line_of_lock_entry(func):
+        """The source line whose instructions enter `func`'s `with` block."""
+        import dis
+        line = None
+        for ins in dis.get_instructions(func.__code__):
+            if ins.starts_line is not None:
+                line = ins.starts_line
+            if ins.opname in ("SETUP_WITH", "BEFORE_WITH"):
+                return line
+        raise AssertionError("no `with` block in %s" % func.__name__)
+
+    @classmethod
+    def _paused_thread(cls, call, func, line, box):
+        """
+        A daemon thread running `call()`, paused ONCE before `line` of
+        `func` runs: `(thread, reached, gate)`. `box["result"]` becomes
+        `call()`'s value, "refused" on `MutationHaltError`, or "raised ...".
+        """
+        import sys
+        code = func.__code__
+        reached, gate = threading.Event(), threading.Event()
+
+        def local(frame, event, arg):
+            if (event == "line" and frame.f_lineno == line
+                    and not reached.is_set()):
+                reached.set()
+                gate.wait(cls.JOIN)
+            return local
+
+        def run():
+            sys.settrace(lambda f, e, a: local if f.f_code is code else None)
+            try:
+                box["result"] = call()
+            except MutationHaltError:
+                box["result"] = "refused"
+            except BaseException as exc:      # reported, never swallowed
+                box["result"] = "raised %r" % (exc,)
+            finally:
+                sys.settrace(None)
+
+        return threading.Thread(target=run, daemon=True), reached, gate
+
+    def test_91_an_admission_that_read_the_latch_open_is_refused_under_the_lock(  # noqa: E501
+            self):
+        """
+        THE LOCKED RECHECK, ISOLATED. An admitting thread passes the
+        lock-free check while the latch is still OPEN and is paused before
+        it takes the lock; revocation then commits; on resume it must be
+        refused by the decision made under the lock -- never admitted on
+        the open latch it read earlier.
+
+        Both resumption orders are forced, not raced:
+          * committed, UNPUBLISHED -- `revoke` is paused after its latch
+            store and before its own lock, so `_state` (and `snapshot`)
+            still say ALLOWED and only the latch re-check can refuse;
+          * committed and published -- `revoke` has returned.
+        Reaching the pause line proves the admitter took the locked path,
+        so a pass cannot come from the early fast-path refusal.
+        """
+        admit_line = self._line_of_lock_entry(
+            MutationAuthority.require_allowed)
+        revoke_line = self._line_of_lock_entry(MutationAuthority.revoke)
+        first, _ = self._revoke_lines()
+        assert first < revoke_line, "the pause must follow the latch store"
+        for published in (False, True):
+            authority = _authority()
+            abox, rbox = {}, {}
+
+            def admit(authority=authority):
+                authority.require_allowed()
+                return "admitted"
+
+            def revoke(authority=authority):
+                authority.revoke(reason="race")
+                return "returned"
+
+            admitter, a_reached, a_gate = self._paused_thread(
+                admit, MutationAuthority.require_allowed, admit_line, abox)
+            revoker, r_reached, r_gate = self._paused_thread(
+                revoke, MutationAuthority.revoke, revoke_line, rbox)
+            try:
+                admitter.start()
+                assert a_reached.wait(self.JOIN), (
+                    "admission never passed its open-latch check")
+                assert authority.state is MutationAuthorityState.ALLOWED
+                if published:
+                    r_gate.set()
+                    revoker.start()
+                    revoker.join(timeout=self.JOIN)
+                    assert not revoker.is_alive(), "revoke did not return"
+                    assert (authority.snapshot().state
+                            is MutationAuthorityState.REVOKED)
+                else:
+                    revoker.start()
+                    assert r_reached.wait(self.JOIN), "revoke never latched"
+                    # Committed, unpublished: the stale pre-lock state.
+                    assert authority.state is MutationAuthorityState.REVOKED
+                    snap = authority.snapshot()
+                    assert snap.state is MutationAuthorityState.ALLOWED
+                    assert snap.reason is None
+                a_gate.set()
+                admitter.join(timeout=self.JOIN)
+                assert not admitter.is_alive(), "admission hung on resume"
+                assert abox.get("result") == "refused", (published, abox)
+            finally:
+                a_gate.set()
+                r_gate.set()
+                admitter.join(timeout=self.JOIN)
+                revoker.join(timeout=self.JOIN)
+            assert not admitter.is_alive() and not revoker.is_alive()
+            assert rbox.get("result") == "returned", rbox
+            assert authority.snapshot().reason == "race"
+            with pytest.raises(MutationHaltError):
+                authority.require_allowed()
+
+    def test_92_state_answers_revoked_while_the_lock_is_held(self):
+        """
+        `state` IS LOCK-FREE ONCE LATCHED. With the lock held (the N-9
+        model), `revoke` stores its latch and then cannot publish. `state`,
+        read on another thread, must answer REVOKED WITHOUT waiting for the
+        lock; since nothing can be published while the lock is held, that
+        answer can only come from the latch.
+
+        Latch publication is observed through an `Event` set inside
+        `revoke` after its first instruction, never by polling a lock-taking
+        property. Every worker is a bounded daemon and the lock is released
+        in `finally`, so a regression fails this node instead of hanging
+        the run.
+        """
+        import sys
+        revoke_line = self._line_of_lock_entry(MutationAuthority.revoke)
+        code = MutationAuthority.revoke.__code__
+        authority = _authority()
+        latched = threading.Event()
+        box = {}
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == revoke_line:
+                latched.set()
+            return local
+
+        def revoker():
+            sys.settrace(lambda f, e, a: local if f.f_code is code else None)
+            try:
+                authority.revoke(reason="publication behind a held lock")
+            finally:
+                sys.settrace(None)
+
+        def read_state():
+            box["state"] = authority.state
+
+        r = threading.Thread(target=revoker, daemon=True)
+        s = threading.Thread(target=read_state, daemon=True)
+        assert authority._lock.acquire(timeout=1)
+        try:
+            r.start()
+            assert latched.wait(self.JOIN), "revoke never reached its latch"
+            s.start()
+            s.join(timeout=self.JOIN)
+            state_finished = not s.is_alive()
+            refused, refusal_finished = self._refused_promptly(authority)
+        finally:
+            authority._lock.release()
+        s.join(timeout=self.JOIN)
+        r.join(timeout=self.JOIN)
+        assert not s.is_alive() and not r.is_alive(), "a worker never ended"
+        assert state_finished, "state waited for the authority lock"
+        assert box["state"] is MutationAuthorityState.REVOKED
+        assert refusal_finished and refused == "refused"
+        snap = authority.snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == "publication behind a held lock"

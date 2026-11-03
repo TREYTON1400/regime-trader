@@ -1270,3 +1270,149 @@ class TestOrderingAndSurface:
             "_owner_lock", ""), "no private authority lock access"
         assert "._state" not in code
         assert "authority._" not in code
+
+
+# ===========================================================================
+# L1-L4  F17 AUTH-1: THE LEASE CONSUMES THE ADMISSION LATCH
+# ===========================================================================
+
+class _SimulatedInterrupt(BaseException):
+    """Stands in for an asynchronous interrupt; NOT an `Exception`."""
+
+
+class TestLeaseConsumesTheAdmissionLatch:
+    """
+    F17 AUTH-1. `MutationLeaseManager.acquire` admits only through
+    `require_allowed`, so it must refuse as soon as `revoke` has stored the
+    admission latch -- even when publication has not happened and even when
+    the authority's own lock is held -- while a lease admitted BEFORE the
+    latch still completes. Coordinated by `Event` and bounded joins only.
+    """
+
+    class _InterruptOnEnter:
+        def __init__(self, real):
+            self.real = real
+            self.fired = False
+
+        def __enter__(self):
+            if not self.fired:
+                self.fired = True
+                raise _SimulatedInterrupt("publication interrupted")
+            return self.real.__enter__()
+
+        def __exit__(self, *exc):
+            return self.real.__exit__(*exc)
+
+    @classmethod
+    def _latch_without_publication(cls, authority):
+        real = authority._lock
+        authority._lock = cls._InterruptOnEnter(real)
+        try:
+            with pytest.raises(_SimulatedInterrupt):
+                authority.revoke(reason="lost")
+        finally:
+            authority._lock = real
+        assert authority.snapshot().state is MutationAuthorityState.ALLOWED
+
+    def test_l1_latched_authority_refuses_acquire_without_its_lock(self):
+        authority = _authority()
+        manager = _manager(authority)
+        self._latch_without_publication(authority)
+        box = {}
+
+        def contender():
+            try:
+                with manager.acquire(timeout=JOIN_TIMEOUT):
+                    box["result"] = "admitted"
+            except MutationHaltError:
+                box["result"] = "refused"
+
+        assert authority._lock.acquire(timeout=1)
+        try:
+            t = threading.Thread(target=contender, name="latched-contender")
+            t.start()
+            t.join(timeout=JOIN_TIMEOUT)
+            finished = not t.is_alive()
+        finally:
+            authority._lock.release()
+        _join_all([t])
+        assert finished, "lease admission waited for the authority lock"
+        assert box["result"] == "refused"
+        assert manager.active is False
+
+    def test_l2_a_lease_admitted_before_the_latch_completes(self):
+        authority = _authority()
+        manager = _manager(authority)
+        inside, release, done = (threading.Event(), threading.Event(),
+                                 threading.Event())
+        sent = []
+
+        def holder():
+            with manager.acquire():
+                inside.set()
+                release.wait(JOIN_TIMEOUT)
+                sent.append("holder-send")
+            done.set()
+
+        t = threading.Thread(target=holder, name="admitted-holder")
+        t.start()
+        assert inside.wait(JOIN_TIMEOUT)
+        authority.revoke(reason="revoked while a lease is held")
+        assert authority.state is MutationAuthorityState.REVOKED
+        release.set()
+        _join_all([t])
+        assert done.is_set() and sent == ["holder-send"], (
+            "an already-admitted lease must run to completion")
+        with pytest.raises(MutationHaltError):
+            with manager.acquire(timeout=JOIN_TIMEOUT):
+                pass
+
+    def test_l3_a_queued_waiter_is_refused_after_the_latch(self):
+        authority = _authority()
+        manager = _manager(authority)
+        inside, release = threading.Event(), threading.Event()
+        box = {}
+
+        def holder():
+            with manager.acquire():
+                inside.set()
+                release.wait(JOIN_TIMEOUT)
+
+        def waiter():
+            try:
+                with manager.acquire(timeout=JOIN_TIMEOUT):
+                    box["result"] = "admitted"
+            except MutationHaltError:
+                box["result"] = "refused"
+
+        h = threading.Thread(target=holder, name="holder")
+        h.start()
+        assert inside.wait(JOIN_TIMEOUT)
+        w = threading.Thread(target=waiter, name="queued-waiter")
+        w.start()
+        threading.Event().wait(0.05)
+        authority.revoke(reason="revoked while a waiter is queued")
+        release.set()
+        _join_all([h, w])
+        assert box["result"] == "refused"
+
+    def test_l4_revoke_inside_a_held_lease_latches_without_deadlock(self):
+        authority = _authority()
+        manager = _manager(authority)
+        box = {}
+
+        def own_lease_revoker():
+            with manager.acquire():
+                authority.revoke(reason="holder revokes its own authority")
+                box["state_inside"] = authority.state
+            try:
+                with manager.acquire(timeout=JOIN_TIMEOUT):
+                    box["next"] = "admitted"
+            except MutationHaltError:
+                box["next"] = "refused"
+
+        t = threading.Thread(target=own_lease_revoker, name="self-revoker")
+        t.start()
+        _join_all([t])
+        assert box["state_inside"] is MutationAuthorityState.REVOKED
+        assert box["next"] == "refused"
