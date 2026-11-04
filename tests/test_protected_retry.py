@@ -398,8 +398,12 @@ class TestBoundedRetryProtection:
         assert _states(path) == ["prepared", "acknowledged"], (
             "PREPARED must be durable BEFORE the send, and the outcome after")
         assert client.mutate_calls == 1, "exactly one broker attempt"
+        # F17 RC-1 INTENTIONAL CHANGE (review 2b51e330, disposition 1). With
+        # `order_timeout_seconds: 0` the acknowledged retry is never seen
+        # filled, which is exit B-1: its disposition is unproven, so
+        # authority is now REVOKED. Was ALLOWED.
         assert rt.mutation_lease_manager.authority.state is (
-            MutationAuthorityState.ALLOWED)
+            MutationAuthorityState.REVOKED)
         assert result.trade_id == TRADE_ID
 
     def test_rb1b_prepared_is_written_before_the_broker_is_called(
@@ -503,12 +507,40 @@ class TestBoundedRetryProtection:
     def test_rb10_the_same_retry_identity_cannot_be_used_twice(self, runtime):
         """The permit is one-way: a second use is refused BEFORE the broker."""
         rt, path = runtime
-        client = _Client()
+        # F17 RC-1 FIXTURE CORRECTION (review 2b51e330, disposition 6). The
+        # first use must FILL, or RC-1 revokes on its unproven exit and the
+        # second use is refused by the halt before it can reach the journal
+        # writer this node exists to pin. So the venue answers the retry's
+        # poll with a MATCHING `filled` order (echoed id and client order
+        # id), and the poll is given a non-zero window (sleep is a no-op
+        # here). The expected refusal below is unchanged.
+        submitted = {}
+
+        def _echo(req):
+            order = _Order(client_order_id=getattr(req, "client_order_id",
+                                                   None),
+                           qty=getattr(req, "qty", "10"))
+            submitted["order"] = order
+            return order
+
+        class _FillingTrading(_Trading):
+            def get_order_by_id(self, oid):
+                order = submitted["order"]
+                filled = _Order(oid=oid, client_order_id=order.client_order_id,
+                                qty=order.qty)
+                filled.status = "filled"
+                filled.filled_qty = order.qty
+                return filled
+
+        client = _Client(_FillingTrading(_echo))
         ex = _executor(rt, client=client)
+        ex._timeout = 5
         intent = _retry_intent(IntentKind.BOUNDED_BUY_RETRY)
 
         _bounded(ex, intent=intent)
         assert client.mutate_calls == 1
+        assert rt.mutation_lease_manager.authority.state is (
+            MutationAuthorityState.ALLOWED), "the first use must have filled"
         before = pathlib.Path(path).read_bytes()
 
         # F17 SLICE A: refused at the writer, before the permit and before
@@ -738,8 +770,10 @@ class TestMarketRetryProtection:
 
         assert _states(path) == ["prepared", "acknowledged"]
         assert client.mutate_calls == 1
+        # F17 RC-1 INTENTIONAL CHANGE (review 2b51e330, disposition 2): exit
+        # M-1, the acknowledged market retry is unproven. Was ALLOWED.
         assert rt.mutation_lease_manager.authority.state is (
-            MutationAuthorityState.ALLOWED)
+            MutationAuthorityState.REVOKED)
 
     def test_rm4_definitive_rejection_recorded_authority_survives(
             self, runtime):
@@ -2866,3 +2900,391 @@ class TestCancelArchitectureIsPinned:
             "the ambiguity refusal must precede the retry planner")
         # and it is checked again, on the unreadable branch, before that
         assert _attr_calls(recon).count("_plan_from_remaining") == 1
+
+
+# ===========================================================================
+# F17 RC-1: THE MARKET RETRY'S UNPROVEN EXITS (M-0..M-6; R3 §5, §8.2.7)
+# ===========================================================================
+
+_SAME_ID = object()
+
+
+class _UnprovenVenue(_Trading):
+    """
+    An echoing venue for ONE market retry, scripting what reads return.
+
+    The retry is ACKNOWLEDGED (id and client order id echoed). Every later
+    read -- poll or the single diagnostic read -- is answered by `answer`,
+    a callable `(venue, oid) -> order` that may raise, or by a matching
+    working order by default.
+    """
+
+    def __init__(self, answer=None):
+        super().__init__(self._echo)
+        self.answer = answer
+        self.reads = []
+        self.cid = None
+        self.oid = None
+
+    def _echo(self, req):
+        self.cid = getattr(req, "client_order_id", None)
+        self.oid = str(uuid.uuid4())
+        return _Order(oid=self.oid, client_order_id=self.cid,
+                      qty=getattr(req, "qty", "10"))
+
+    def get_order_by_id(self, oid):
+        self.reads.append(oid)
+        if self.answer is None:
+            return self.order()
+        return self.answer(self, oid)
+
+    def order(self, status="new", qty="10", filled="0", avg="0", *,
+              oid=_SAME_ID, cid=_SAME_ID, **extra):
+        order = _Order(oid=self.oid if oid is _SAME_ID else oid,
+                       client_order_id=self.cid if cid is _SAME_ID else cid,
+                       qty=qty)
+        order.status = status
+        order.filled_qty = filled
+        order.filled_avg_price = avg
+        for name, value in extra.items():
+            setattr(order, name, value)
+        return order
+
+
+class _CountingAlerts:
+    def __init__(self):
+        self.calls = []
+
+    def system_error(self, error, context="", traceback_str=""):
+        self.calls.append(str(error))
+
+
+class _CountingLog:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.calls.append(name)
+
+
+class TestMarketRetryUnprovenExit:
+    """
+    EVERY MARKET-RETRY RESULT OTHER THAN FILLED IS UNPROVEN.
+
+    The market SELL retry gets exactly the treatment the bounded retry gets
+    (`tests/test_bounded_retry.py::TestBoundedRetryUnprovenExit`): revoke
+    FIRST on any non-FILLED poll value (T-4/T-5), at most one
+    identity-checked diagnostic read whose facts are text only, record
+    PENDING and an alert. Nothing cancelled, resent or finalized; the
+    journal intent stays ACKNOWLEDGED; FILLED is unchanged (M-0).
+    """
+
+    def _ex(self, runtime, venue, *, alerts=None):
+        rt, _ = runtime
+        ex = _executor(rt, client=_Client(venue, position=_Position("10")))
+        ex._alert_manager = alerts if alerts is not None else (
+            _CountingAlerts())
+        ex._logger = _CountingLog()
+        return ex
+
+    @staticmethod
+    def _authority(ex):
+        return ex._mutation_lease_manager.authority
+
+    @staticmethod
+    def _spy_finalize(ex):
+        calls = []
+        ex._finalize_fill = lambda *a, **k: calls.append(a)
+        return calls
+
+    def _assert_unproven(self, ex, venue, result):
+        from core.order_executor import REVOKE_REASON_RETRY_UNPROVEN
+        snap = self._authority(ex).snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_RETRY_UNPROVEN
+        assert snap.client_order_id == venue.cid
+        assert result.success is False
+        assert result.order_record.status is OrderStatus.PENDING
+        assert "retry_not_filled:" in result.message
+        assert "mutation authority revoked" in result.message
+        assert "the order may still be working or filling" in (
+            result.message)
+
+    @pytest.mark.parametrize("venue_status", [
+        None, "canceled", "expired", "rejected", "pending_cancel",
+        "pending_replace", "replaced", "done_for_day", "stopped",
+        "suspended", "unknown"])
+    def test_every_non_filled_poll_value_revokes_market(self, runtime,
+                                                        venue_status):
+        alerts = _CountingAlerts()
+        if venue_status in (None, "unknown"):
+            venue = _UnprovenVenue()
+            ex = self._ex(runtime, venue, alerts=alerts)
+            if venue_status == "unknown":
+                sentinel = object()
+                ex._poll_for_fill = lambda *a, **k: sentinel
+            token = ("retry_not_filled:pending" if venue_status is None
+                     else "retry_not_filled:unrecognised")
+        else:
+            venue = _UnprovenVenue(lambda v, oid: v.order(status=venue_status))
+            ex = self._ex(runtime, venue, alerts=alerts)
+            ex._timeout = 5
+            token = "retry_not_filled:cancelled"
+
+        result = _market(ex)
+
+        self._assert_unproven(ex, venue, result)
+        assert token in result.message
+        assert alerts.calls, "an unproven exit must alert"
+
+    @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
+    def test_status_is_pending_never_cancelled_market(self, runtime, status):
+        venue = _UnprovenVenue(lambda v, oid: v.order(status=status))
+        ex = self._ex(runtime, venue)
+        ex._timeout = 5
+        result = _market(ex)
+        assert result.order_record.status is OrderStatus.PENDING, status
+        assert result.order_record.status not in (
+            OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.FAILED)
+
+    def test_diagnostic_read_runs_after_revocation_market(self, runtime):
+        states = []
+
+        def answer(venue, oid):
+            states.append(self._authority(ex).state)
+            return venue.order()
+        venue = _UnprovenVenue(answer)
+        ex = self._ex(runtime, venue)
+        _market(ex)
+        assert states == [MutationAuthorityState.REVOKED]
+
+    def test_concurrent_submit_during_diagnostic_read_is_refused_market(
+            self, runtime):
+        outcome = {}
+        other = "0b5a4c3d-2e1f-4a0b-9c8d-7e6f5a4b3c2d"
+
+        def other_thread():
+            try:
+                _bounded(ex, trade_id=other)
+                outcome["result"] = "sent"
+            except MutationHaltError:
+                outcome["result"] = "halted"
+
+        def answer(venue, oid):
+            outcome["state"] = self._authority(ex).state
+            worker = threading.Thread(target=other_thread, daemon=True)
+            worker.start()
+            worker.join(10)
+            outcome["finished"] = not worker.is_alive()
+            return venue.order()
+
+        venue = _UnprovenVenue(answer)
+        ex = self._ex(runtime, venue)
+        _market(ex)
+
+        assert outcome["state"] is MutationAuthorityState.REVOKED
+        assert outcome["finished"] and outcome["result"] == "halted"
+        assert len(venue.submitted) == 1, "a second order reached the venue"
+
+    def test_admitted_lease_completes_across_revocation_market(self,
+                                                              runtime):
+        venue = _UnprovenVenue()
+        ex = self._ex(runtime, venue)
+        manager = ex._mutation_lease_manager
+        admitted, go, sent = threading.Event(), threading.Event(), []
+
+        def holder():
+            with manager.acquire():
+                admitted.set()
+                go.wait(10)
+                sent.append("holder-send")
+
+        worker = threading.Thread(target=holder, daemon=True)
+        real_poll = ex._poll_for_fill
+
+        def poll(oid, timeout):
+            worker.start()
+            assert admitted.wait(10)
+            return real_poll(oid, 0)
+        ex._poll_for_fill = poll
+
+        def answer(v, oid):
+            assert self._authority(ex).state is (
+                MutationAuthorityState.REVOKED)
+            go.set()
+            worker.join(10)
+            return v.order()
+        venue.answer = answer
+
+        _market(ex)
+
+        assert sent == ["holder-send"], "an admitted lease was undone"
+        with pytest.raises(MutationHaltError):
+            with manager.acquire():
+                pass
+
+    def test_diagnostic_identity_mismatch_is_reported_as_class_only_market(
+            self, runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="filled", filled="10", avg="123.45",
+            oid=str(uuid.uuid4())))
+        ex = self._ex(runtime, venue)
+        result = _market(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "diagnostic read identity_ID_MISMATCH" in result.message
+        for leaked in ("venue reported", "123.45", "filled_qty 10"):
+            assert leaked not in result.message, leaked
+
+    def test_diagnostic_cid_mismatch_is_reported_as_class_only_market(
+            self, runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="filled", filled="10", avg="123.45", cid="someone-else"))
+        ex = self._ex(runtime, venue)
+        result = _market(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "diagnostic read identity_CID_MISMATCH" in result.message
+        assert "venue reported" not in result.message
+        assert "123.45" not in result.message
+
+    def test_partial_snapshot_preserved_in_text_not_accounting_market(
+            self, runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="partially_filled", qty="10", filled="4", avg="100.02"))
+        ex = self._ex(runtime, venue)
+        finalized = self._spy_finalize(ex)
+        record = _record(filled_qty=3.0)
+
+        result = _market(ex, record=record)
+
+        self._assert_unproven(ex, venue, result)
+        assert record.filled_qty == 3.0, "the snapshot wrote accounting"
+        assert "retry order reported filled_qty 4 of 10" in result.message
+        assert "prior fill 3" in result.message
+        assert finalized == [] and "log_trade" not in ex._logger.calls
+
+    def test_dead_partial_snapshot_never_labelled_cancelled_market(
+            self, runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="canceled", qty="10", filled="4"))
+        ex = self._ex(runtime, venue)
+        finalized = self._spy_finalize(ex)
+        result = _market(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "filled_qty 4 of 10" in result.message
+        assert "venue reported canceled" in result.message
+        assert finalized == []
+
+    def test_late_fill_snapshot_is_text_only_no_finalize_market(self,
+                                                                runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="filled", qty="10", filled="10", avg="100.05"))
+        ex = self._ex(runtime, venue)
+        finalized = self._spy_finalize(ex)
+        result = _market(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "venue reported filled" in result.message
+        assert "not accounted" in result.message
+        assert finalized == [] and "log_trade" not in ex._logger.calls
+        assert result.order_record.filled_qty == 0.0
+
+    def test_one_diagnostic_read_and_no_finalize_or_log_trade_market(
+            self, runtime):
+        venue = _UnprovenVenue()
+        ex = self._ex(runtime, venue)
+        finalized = self._spy_finalize(ex)
+        _market(ex)
+        assert venue.reads == [venue.oid], "exactly one diagnostic read"
+        assert finalized == [] and "log_trade" not in ex._logger.calls
+
+    def test_malformed_quantities_reported_unparseable_market(self, runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="partially_filled", qty=None, filled="abc", avg="nan"))
+        ex = self._ex(runtime, venue)
+        result = _market(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "filled_qty unparseable of not reported" in result.message
+        assert "filled_avg_price unparseable" in result.message
+        assert "filled_qty 0" not in result.message
+
+    def test_diagnostic_read_exception_reported_class_only_market(
+            self, runtime):
+        def answer(v, oid):
+            raise RuntimeError("SECRET broker body 0xdeadbeef")
+        venue = _UnprovenVenue(answer)
+        ex = self._ex(runtime, venue)
+        result = _market(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "diagnostic read UNREADABLE (RuntimeError)" in result.message
+        assert "SECRET" not in result.message
+
+    def test_interrupt_in_diagnostic_read_propagates_after_revocation_market(
+            self, runtime):
+        interrupt = KeyboardInterrupt()
+
+        def answer(v, oid):
+            raise interrupt
+        venue = _UnprovenVenue(answer)
+        ex = self._ex(runtime, venue)
+        record = _record()
+        with pytest.raises(KeyboardInterrupt) as raised:
+            _market(ex, record=record)
+        assert raised.value is interrupt
+        assert self._authority(ex).state is MutationAuthorityState.REVOKED
+        assert record.status is OrderStatus.SUBMITTED
+
+    def test_no_cancel_no_resend_one_retry_cap_market(self, runtime):
+        venue = _UnprovenVenue()
+        ex = self._ex(runtime, venue)
+        cancels = []
+        ex._protected_cancel = lambda **k: cancels.append(k)
+        record = _record()
+
+        _market(ex, record=record)
+
+        assert venue.cancels == [] and cancels == []
+        assert len(venue.submitted) == 1
+        assert record.order_type == "market"
+        try:
+            again = _market(ex, record=record)
+        except MutationHaltError:
+            again = None
+        assert again is None or again.success is False
+        assert len(venue.submitted) == 1, "the retry was retried"
+
+    def test_journal_state_stays_acknowledged_market(self, runtime):
+        _, path = runtime
+        venue = _UnprovenVenue()
+        ex = self._ex(runtime, venue)
+        _market(ex)
+        assert _states(path) == ["prepared", "acknowledged"]
+
+    def test_filled_poll_unchanged_control_market(self, runtime):
+        venue = _UnprovenVenue(lambda v, oid: v.order(
+            status="filled", qty="10", filled="10", avg="100.05"))
+        ex = self._ex(runtime, venue)
+        ex._timeout = 5
+        result = _market(ex)
+        assert result.success is True
+        assert result.order_record.status is OrderStatus.FILLED
+        assert self._authority(ex).state is MutationAuthorityState.ALLOWED
+
+    # -- R3 test 19: an interrupt in the retry poll (not enumerated in §8.2.7) --
+
+    def test_interrupt_in_retry_poll_revokes_then_propagates_market(
+            self, runtime):
+        from core.order_executor import REVOKE_REASON_RETRY_UNPROVEN
+        venue = _UnprovenVenue()
+        ex = self._ex(runtime, venue)
+        interrupt = KeyboardInterrupt()
+
+        def poll(*_a, **_k):
+            raise interrupt
+        ex._poll_for_fill = poll
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            _market(ex)
+        assert raised.value is interrupt
+        snap = self._authority(ex).snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_RETRY_UNPROVEN
+        assert venue.reads == [], "no diagnostics on an interrupt"

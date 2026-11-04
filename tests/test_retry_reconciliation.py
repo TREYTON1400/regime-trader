@@ -1125,3 +1125,242 @@ class TestStoppedAndDoneForDayRefuseTheReplacement:
         with pytest.raises(MutationHaltError):
             ex.submit_order(signal(), decision(10.0), intent=entry_intent())
         assert len(t.submitted) == sent, "no broker submission after revoke"
+
+
+# ===========================================================================
+# F17 RC-1: THE INITIAL POST-ACKNOWLEDGEMENT REGION (R3 §2, §5, §8.2.5)
+# and RD-10(a): THE CANCEL PATH REVOKES BEFORE IT REPORTS
+# ===========================================================================
+
+class TestInitialRegionContainment:
+    """
+    ONCE THE INITIAL ORDER IS ACKNOWLEDGED, AN UNFINISHED ASSESSMENT IS AN
+    UNPROVEN ORDER.
+
+    Any exception escaping the poll, reconciliation or the FILLED
+    finalizations revokes mutation authority through the single-call helper
+    and re-raises the ORIGINAL exception unchanged (T-6/T-7, RD-8 a). Reads
+    are identity-checked: another order's "filled" can neither end the poll
+    nor be finalized (RD-9). A poll value reconciliation does not recognise
+    is handed to reconciliation, never treated as FILLED.
+
+    RD-10(a). The four pre-existing cancel-unproven exits -- unreadable
+    post-read, unusable quantities, filled > qty, still open -- now revoke
+    BEFORE their incident log, whose alert can be synchronous network I/O.
+    Every incident those exits report is therefore reported with authority
+    already REVOKED.
+    """
+
+    class _Clock:
+        """`time` for the executor only: monotonic advances on sleep."""
+
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = 0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.sleeps += 1
+            self.now += seconds
+
+    @staticmethod
+    def _authority(ex):
+        return ex._mutation_lease_manager.authority
+
+    @staticmethod
+    def _incident_states(ex):
+        seen = []
+        real = ex._log_execution_incident
+        authority = ex._mutation_lease_manager.authority
+
+        def _spy(symbol, detail, *, alert):
+            seen.append(authority.state)
+            return real(symbol, detail, alert=alert)
+        ex._log_execution_incident = _spy
+        return seen
+
+    # -- T-6/T-7 -------------------------------------------------------------
+
+    def test_interrupt_in_initial_poll_revokes_then_propagates(self):
+        from core.order_executor import REVOKE_REASON_SUBMISSION_UNPROVEN
+        exc_type = KeyboardInterrupt
+        t = FakeTrading(reads=[("new", "10", "0")])
+        ex, _ = executor(t)
+        boom = exc_type("operator")
+
+        def _poll(*_a, **_k):
+            raise boom
+        ex._poll_for_fill = _poll
+
+        with pytest.raises(exc_type) as raised:
+            ex.submit_order(signal(), decision(10.0), intent=entry_intent())
+
+        assert raised.value is boom
+        snap = self._authority(ex).snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_SUBMISSION_UNPROVEN
+        assert snap.client_order_id == t.submitted[0].client_order_id
+        assert len(t.submitted) == 1 and t.cancels == []
+
+    def test_systemexit_in_initial_poll_revokes_then_propagates(self):
+        t = FakeTrading(reads=[("new", "10", "0")])
+        ex, _ = executor(t)
+        stop = SystemExit(3)
+
+        def _poll(*_a, **_k):
+            raise stop
+        ex._poll_for_fill = _poll
+
+        with pytest.raises(SystemExit) as raised:
+            ex.submit_order(signal(), decision(10.0), intent=entry_intent())
+        assert raised.value is stop
+        assert self._authority(ex).state is MutationAuthorityState.REVOKED
+        assert len(t.submitted) == 1 and t.cancels == []
+
+    # -- identity on the initial path ------------------------------------------
+
+    def test_post_cancel_read_mismatch_takes_unreadable_branch(self):
+        from core.order_executor import REVOKE_REASON_CANCEL_TARGET_UNRESOLVED
+
+        class _Swapped(FakeTrading):
+            def get_order_by_id(self, oid):
+                order = FakeTrading.get_order_by_id(self, oid)
+                if self.read_count >= 2:
+                    order.id = str(uuid.uuid4())     # another order
+                return order
+
+        t = _Swapped(reads=[("new", "10", "0"), ("canceled", "10", "0")])
+        result, t, _, ex = run_ex(t)
+
+        assert t.cancels, "the abandoned order was still cancelled"
+        assert "cancel_unconfirmed_unreadable" in result.message
+        assert retries(t) == [], "a foreign 'canceled' authorised a retry"
+        snap = self._authority(ex).snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_CANCEL_TARGET_UNRESOLVED
+
+    def test_poll_mismatched_filled_never_finalizes(self, monkeypatch):
+        import core.order_executor as module
+
+        class _Foreign(FakeTrading):
+            def get_order_by_id(self, oid):
+                self.read_count += 1
+                return FakeOrder(str(uuid.uuid4()), "filled", "10", "10")
+
+        clock = self._Clock()
+        monkeypatch.setattr(module, "time", clock)
+        t = _Foreign(reads=[("new", "10", "0")])
+        ex, _ = executor(t)
+        ex._timeout = 5
+        finalized = []
+        ex._finalize_fill = lambda *a, **k: finalized.append(a)
+
+        result = ex.submit_order(signal(), decision(10.0),
+                                 intent=entry_intent())
+
+        assert finalized == [], "another order's fill was finalized"
+        assert result.success is False
+        assert "identity_ID_MISMATCH" in result.message
+        assert result.order_record.filled_qty == 0.0
+        assert result.order_record.status is OrderStatus.PENDING
+        assert clock.sleeps == 1, "the foreign 'filled' ended the poll"
+        assert self._authority(ex).state is MutationAuthorityState.REVOKED
+        assert retries(t) == [] and t.cancels == []
+
+    def test_unrecognised_poll_value_is_handled_by_reconcile(self):
+        t = FakeTrading(reads=[("filled", "10", "10")])
+        ex, _ = executor(t)
+        sentinel = object()
+        ex._poll_for_fill = lambda *a, **k: sentinel
+        reconciled = []
+        real = ex._reconcile_for_retry
+
+        def _spy(*a, **k):
+            reconciled.append(a[0])
+            return real(*a, **k)
+        ex._reconcile_for_retry = _spy
+
+        result = ex.submit_order(signal(), decision(10.0),
+                                 intent=entry_intent())
+
+        assert len(reconciled) == 1, "an unknown value skipped reconcile"
+        assert result.success is True, "the matching read proved the fill"
+        assert self._authority(ex).state is MutationAuthorityState.ALLOWED
+
+    # -- RD-10(a): revoke before the incident on the cancel path ----------------
+
+    def _cancel_exit(self, **kw):
+        t = FakeTrading(**kw)
+        ex, _ = executor(t)
+        states = self._incident_states(ex)
+        result = ex.submit_order(signal(), decision(10.0),
+                                 intent=entry_intent())
+        return result, t, ex, states
+
+    def _assert_revoked_before_every_incident(self, result, t, ex, states,
+                                              token):
+        from core.order_executor import REVOKE_REASON_CANCEL_TARGET_UNRESOLVED
+        assert token in result.message
+        assert t.cancels, "a cancellation was attempted"
+        assert states, "the exit reported an incident"
+        assert set(states) == {MutationAuthorityState.REVOKED}, states
+        assert self._authority(ex).snapshot().reason == (
+            REVOKE_REASON_CANCEL_TARGET_UNRESOLVED)
+        assert retries(t) == []
+
+    def test_rd10_unreadable_post_read_revokes_before_incident(self):
+        self._assert_revoked_before_every_incident(
+            *self._cancel_exit(reads=[("new", "10", "0")],
+                               read_fails_after=1),
+            "cancel_unconfirmed_unreadable")
+
+    def test_rd10_unusable_quantities_revoke_before_incident(self):
+        self._assert_revoked_before_every_incident(
+            *self._cancel_exit(reads=[("new", "10", "0"),
+                                      ("new", "bad", "0")]),
+            "unusable_quantities")
+
+    def test_rd10_filled_exceeds_qty_revokes_before_incident(self):
+        self._assert_revoked_before_every_incident(
+            *self._cancel_exit(reads=[("new", "10", "0"),
+                                      ("new", "10", "11")]),
+            "filled_exceeds_qty")
+
+    def test_rd10_still_open_revokes_before_incident(self):
+        self._assert_revoked_before_every_incident(
+            *self._cancel_exit(reads=[("new", "10", "0"),
+                                      ("new", "10", "0")]),
+            "cancel_unconfirmed_open")
+
+    def test_rd10_revocation_is_structurally_first(self):
+        import ast
+        import pathlib
+        tree = ast.parse(pathlib.Path("core/order_executor.py").read_text())
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        recon = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                     and f.name == "_reconcile_for_retry")
+        firsts = []
+        for node in ast.walk(recon):
+            if not isinstance(node, ast.If):
+                continue
+            if not any(isinstance(n, ast.Call)
+                       and isinstance(n.func, ast.Attribute)
+                       and n.func.attr == "_revoke_for_unresolved_cancel_target"
+                       for n in ast.walk(node)):
+                continue
+            logs = [n for n in ast.walk(node) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and n.func.attr == "_log_execution_incident"]
+            if not logs or isinstance(node.body[0], ast.Raise):
+                continue
+            first = node.body[0]
+            if (isinstance(first, ast.If)
+                    and "target_unproven" in ast.unparse(first.test)
+                    and "_revoke_for_unresolved_cancel_target"
+                    in ast.unparse(first.body[0])):
+                firsts.append(ast.unparse(node.test))
+        # The four cancel-unproven exits that both report and revoke.
+        assert len(firsts) == 4, firsts

@@ -605,6 +605,41 @@ Recovery is to run the build that wrote it. Nothing is converted, skipped or rep
 
 ---
 
+## 8e. In-Process Mutation Halt: A Submitted Order Is Unproven (F17 RC-1)
+
+While the bot runs, the executor **revokes this process's mutation authority** when an order it
+submitted can no longer be accounted for. From that moment every later submission, retry or
+protected cancellation in this process is refused immediately with `MutationHaltError`, which the
+bar callbacks log. Reads (positions, quotes, order status) keep working. Nothing restores authority
+in-process.
+
+The authority's revocation reason is one of these two fixed texts:
+
+| Reason (exact text) | What triggered it |
+|---|---|
+| "a submitted order's state could not be established after its fill timeout; it may still fill and no further exposure may be created by this process" | After the initial limit order's fill timeout, the re-read failed or answered about a different order, **or** the post-acknowledgement assessment was interrupted (for example Ctrl-C during polling) |
+| "a retry order did not fill within its timeout and its disposition is unproven; it may still fill and no further exposure may be created by this process" | A bounded BUY or market SELL retry was acknowledged but not seen filled — timed out, or the venue reported any non-filled status, including `pending_cancel` — or its assessment was interrupted |
+
+**What it means:**
+- **The order may still fill.** Nothing was cancelled, retried, adopted or resent by this halt.
+- The order record shows `PENDING` with an explanatory error, never `CANCELLED` or `FILLED`. For a
+  retry, one diagnostic read is quoted as text (venue status, reported quantities, the prior
+  order's fill) and is **not** accounted.
+- The `[EXECUTION INCIDENT]` log line and alert are emitted **after** authority is already revoked,
+  so the alert cannot delay the halt. The existing "a cancellation attempt did not prove its target
+  order terminal" halt now follows the same revoke-first order.
+
+**Restart does not make it safe.** In-process revocation is not persisted. A restart re-grants
+mutation authority from journal replay **without examining this order**: an ACKNOWLEDGED submission
+does not block startup, and restart containment (K1) is not implemented. Do not restart expecting
+the order to have been checked.
+
+**No supported procedure clears this.** Stop, preserve the journal and logs, and escalate. Compare
+the broker's open orders and positions with intent before any further trading decision. Do not
+delete, re-provision or edit the journal.
+
+---
+
 ## 9. Credential Rotation
 
 Alpaca broker credentials live in the **project-root `.env`** file, not in

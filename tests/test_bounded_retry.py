@@ -1132,3 +1132,445 @@ class TestPositiveControls:
                              fetcher=Fetcher(quote(sym, bid, ask)))
             assert len(retries(t)) == 1, f"{sym} refused"
             assert float(retries(t)[0].limit_price) == ask
+
+
+# ===========================================================================
+# F17 RC-1: THE BOUNDED RETRY'S UNPROVEN EXITS (B-0..B-6; R3 §5, §8.2.6)
+# ===========================================================================
+
+from core.mutation_authority import MutationAuthorityState  # noqa: E402
+
+_SAME = object()
+
+
+class _RetryVenue:
+    """
+    An echoing venue for ONE bounded retry, scripting what reads return.
+
+    The retry is ACKNOWLEDGED (id and client order id echoed). Every later
+    read -- poll or the single diagnostic read -- is answered by `answer`,
+    a callable `(venue, oid) -> order` that may raise, or by a matching
+    working order by default.
+    """
+
+    def __init__(self, answer=None):
+        self.submitted = []
+        self.cancels = []
+        self.reads = []
+        self.cid = None
+        self.oid = None
+        self.answer = answer
+
+    def submit_order(self, order_data=None):
+        self.submitted.append(order_data)
+        self.cid = getattr(order_data, "client_order_id", None)
+        self.oid = str(uuid.uuid4())
+        order = FakeOrder(self.oid, "new", getattr(order_data, "qty", 0), 0.0)
+        order.client_order_id = self.cid
+        return order
+
+    def get_order_by_id(self, oid):
+        self.reads.append(oid)
+        if self.answer is None:
+            return self.order()
+        return self.answer(self, oid)
+
+    def order(self, status="new", qty="10", filled="0", avg="0", *,
+              oid=_SAME, cid=_SAME, **extra):
+        order = FakeOrder(self.oid if oid is _SAME else oid, status, qty,
+                          filled, avg)
+        order.client_order_id = self.cid if cid is _SAME else cid
+        for name, value in extra.items():
+            setattr(order, name, value)
+        return order
+
+    def cancel_order_by_id(self, oid):
+        self.cancels.append(oid)
+
+
+class _TradeLog:
+    """Counts every call the executor makes on its trade logger."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.calls.append(name)
+
+
+class TestBoundedRetryUnprovenExit:
+    """
+    EVERY BOUNDED-RETRY RESULT OTHER THAN FILLED IS UNPROVEN.
+
+    PENDING on a timeout, CANCELLED for ANY `_CANCELLED_STATUSES` member --
+    including the live `pending_cancel`, `pending_replace`, `replaced`,
+    `done_for_day`, `stopped` and `suspended` -- or a value the poll has
+    never returned: each revokes mutation authority FIRST (T-3/T-5), then
+    makes at most ONE identity-checked diagnostic read whose facts are TEXT
+    only, then sets the record PENDING and alerts. Nothing is cancelled,
+    resent or finalized; `filled_qty` keeps the prior order's fill; the
+    journal intent stays ACKNOWLEDGED. FILLED (a matching read) is the only
+    exit unchanged (B-0).
+    """
+
+    TRADE = "81753ae0-5dbc-4db3-97f9-1769a59f0b61"
+
+    @pytest.fixture
+    def rt(self, tmp_path):
+        from core.mutation_journal import JournalMode
+        from core.mutation_journal_session import open_journal_session
+        from core.mutation_runtime import MutationRuntime
+        path = tmp_path / "mj" / "paper" / "journal.jsonl"
+        session = open_journal_session(
+            mode=JournalMode.PAPER, account_id="acct-test-0001",
+            base=str(tmp_path), path=str(path), allow_create=True)
+        runtime = MutationRuntime(session=session)
+        try:
+            yield runtime, path
+        finally:
+            runtime.close()
+
+    def _ex(self, rt, venue, *, alerts=None):
+        runtime, _ = rt
+        ex = OrderExecutor(
+            FakeClient(venue), RiskManager(POLICY_CONFIG),
+            config={"broker": dict(EXEC_CONFIG["broker"])},
+            now_fn=lambda: NOW,
+            alert_manager=alerts if alerts is not None else FakeAlerts(),
+            quote_fetcher=Fetcher(),
+            quantity_rules_resolver=RulesResolver(),
+            submission_boundary=runtime.submission_boundary,
+            mutation_lease_manager=runtime.mutation_lease_manager,
+            cancel_boundary=runtime.cancel_boundary)
+        ex._logger = _TradeLog()
+        return ex
+
+    def _retry(self, ex, record=None):
+        from core.order_intent import OrderIntent
+        return ex._submit_bounded_retry(
+            signal(), record if record is not None else _record(), 10.0,
+            self.TRADE,
+            intent=OrderIntent(self.TRADE, IntentKind.BOUNDED_BUY_RETRY, 1))
+
+    @staticmethod
+    def _authority(ex):
+        return ex._mutation_lease_manager.authority
+
+    @staticmethod
+    def _spy_finalize(ex):
+        calls = []
+        ex._finalize_fill = lambda *a, **k: calls.append(a)
+        return calls
+
+    def _assert_unproven(self, ex, venue, result, record=None):
+        from core.order_executor import REVOKE_REASON_RETRY_UNPROVEN
+        snap = self._authority(ex).snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_RETRY_UNPROVEN
+        assert snap.client_order_id == venue.cid
+        assert result.success is False
+        assert result.order_record.status is OrderStatus.PENDING
+        assert "retry_not_filled:" in result.message
+        assert "mutation authority revoked" in result.message
+        assert "the order may still be working or filling" in (
+            result.message)
+
+    # -- B-1..B-3: every non-filled value ------------------------------------
+
+    @pytest.mark.parametrize("venue_status", [
+        None, "canceled", "expired", "rejected", "pending_cancel",
+        "pending_replace", "replaced", "done_for_day", "stopped",
+        "suspended", "unknown"])
+    def test_every_non_filled_poll_value_revokes(self, rt, venue_status):
+        alerts = FakeAlerts()
+        if venue_status in (None, "unknown"):
+            venue = _RetryVenue()
+            ex = self._ex(rt, venue, alerts=alerts)
+            if venue_status == "unknown":
+                sentinel = object()
+                ex._poll_for_fill = lambda *a, **k: sentinel
+            token = ("retry_not_filled:pending" if venue_status is None
+                     else "retry_not_filled:unrecognised")
+        else:
+            venue = _RetryVenue(lambda v, oid: v.order(status=venue_status))
+            ex = self._ex(rt, venue, alerts=alerts)
+            ex._timeout = 5
+            token = "retry_not_filled:cancelled"
+
+        result = self._retry(ex)
+
+        self._assert_unproven(ex, venue, result)
+        assert token in result.message
+        assert alerts.calls, "an unproven exit must alert"
+
+    @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
+    def test_status_is_pending_never_cancelled(self, rt, status):
+        venue = _RetryVenue(lambda v, oid: v.order(status=status))
+        ex = self._ex(rt, venue)
+        ex._timeout = 5
+        result = self._retry(ex)
+        assert result.order_record.status is OrderStatus.PENDING, status
+        assert result.order_record.status not in (
+            OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.FAILED)
+
+    def test_diagnostic_read_runs_after_revocation(self, rt):
+        states = []
+
+        def answer(venue, oid):
+            states.append(self._authority(ex).state)
+            return venue.order()
+        venue = _RetryVenue(answer)
+        ex = self._ex(rt, venue)
+
+        self._retry(ex)
+
+        assert states == [MutationAuthorityState.REVOKED], (
+            "the diagnostic read ran before authority was revoked")
+
+    def test_concurrent_submit_during_diagnostic_read_is_refused(self, rt):
+        import threading
+
+        from core.mutation_authority import MutationHaltError
+        outcome = {}
+
+        def other_thread():
+            try:
+                ex.submit_order(signal(), decision(), intent=entry_intent())
+                outcome["result"] = "sent"
+            except MutationHaltError:
+                outcome["result"] = "halted"
+
+        def answer(venue, oid):
+            outcome["state"] = self._authority(ex).state
+            worker = threading.Thread(target=other_thread, daemon=True)
+            worker.start()
+            worker.join(10)
+            outcome["finished"] = not worker.is_alive()
+            return venue.order()
+
+        venue = _RetryVenue(answer)
+        ex = self._ex(rt, venue)
+
+        self._retry(ex)
+
+        assert outcome["state"] is MutationAuthorityState.REVOKED
+        assert outcome["finished"] and outcome["result"] == "halted"
+        assert len(venue.submitted) == 1, "a second order reached the venue"
+
+    def test_admitted_lease_completes_across_revocation(self, rt):
+        import threading
+
+        from core.mutation_authority import MutationHaltError
+        venue = _RetryVenue()
+        ex = self._ex(rt, venue)
+        manager = ex._mutation_lease_manager
+        admitted, go, sent = threading.Event(), threading.Event(), []
+
+        def holder():
+            with manager.acquire():
+                admitted.set()
+                go.wait(10)
+                sent.append("holder-send")
+
+        worker = threading.Thread(target=holder, daemon=True)
+        real_poll = ex._poll_for_fill
+
+        def poll(oid, timeout):
+            worker.start()
+            assert admitted.wait(10)
+            return real_poll(oid, 0)
+        ex._poll_for_fill = poll
+
+        def answer(v, oid):
+            assert self._authority(ex).state is (
+                MutationAuthorityState.REVOKED)
+            go.set()
+            worker.join(10)
+            return v.order()
+        venue.answer = answer
+
+        self._retry(ex)
+
+        assert sent == ["holder-send"], "an admitted lease was undone"
+        with pytest.raises(MutationHaltError):
+            with manager.acquire():
+                pass
+
+    # -- the diagnostic read --------------------------------------------------
+
+    def test_diagnostic_identity_mismatch_is_reported_as_class_only(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="filled", filled="10", avg="123.45",
+            oid=str(uuid.uuid4())))
+        ex = self._ex(rt, venue)
+        result = self._retry(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "diagnostic read identity_ID_MISMATCH" in result.message
+        for leaked in ("venue reported", "123.45", "filled_qty 10"):
+            assert leaked not in result.message, leaked
+
+    def test_diagnostic_cid_mismatch_is_reported_as_class_only(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="filled", filled="10", avg="123.45", cid="someone-else"))
+        ex = self._ex(rt, venue)
+        result = self._retry(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "diagnostic read identity_CID_MISMATCH" in result.message
+        assert "venue reported" not in result.message
+        assert "123.45" not in result.message
+
+    def test_partial_snapshot_preserved_in_text_not_accounting(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="partially_filled", qty="10", filled="4", avg="100.02"))
+        ex = self._ex(rt, venue)
+        finalized = self._spy_finalize(ex)
+        record = _record()
+        record.filled_qty = 3.0
+
+        result = self._retry(ex, record)
+
+        self._assert_unproven(ex, venue, result)
+        assert record.filled_qty == 3.0, "the snapshot wrote accounting"
+        assert "retry order reported filled_qty 4 of 10" in result.message
+        assert "prior fill 3" in result.message
+        assert "venue reported partially_filled" in result.message
+        assert finalized == [] and "log_trade" not in ex._logger.calls
+
+    def test_dead_partial_snapshot_never_labelled_cancelled(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="canceled", qty="10", filled="4"))
+        ex = self._ex(rt, venue)
+        finalized = self._spy_finalize(ex)
+        result = self._retry(ex)
+        self._assert_unproven(ex, venue, result)
+        assert result.order_record.status is OrderStatus.PENDING
+        assert "filled_qty 4 of 10" in result.message
+        assert "venue reported canceled" in result.message
+        assert finalized == []
+
+    def test_late_fill_snapshot_is_text_only_no_finalize(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="filled", qty="10", filled="10", avg="100.05"))
+        ex = self._ex(rt, venue)
+        finalized = self._spy_finalize(ex)
+        result = self._retry(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "venue reported filled" in result.message
+        assert "not accounted" in result.message
+        assert finalized == [] and "log_trade" not in ex._logger.calls
+        assert result.order_record.filled_qty == 0.0
+
+    def test_one_diagnostic_read_and_no_finalize_or_log_trade(self, rt):
+        venue = _RetryVenue()
+        ex = self._ex(rt, venue)
+        finalized = self._spy_finalize(ex)
+        self._retry(ex)
+        assert venue.reads == [venue.oid], "exactly one diagnostic read"
+        assert finalized == [] and "log_trade" not in ex._logger.calls
+
+    def test_malformed_quantities_reported_unparseable(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="partially_filled", qty=None, filled="abc", avg="nan"))
+        ex = self._ex(rt, venue)
+        result = self._retry(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "filled_qty unparseable of not reported" in result.message
+        assert "filled_avg_price unparseable" in result.message
+        assert "filled_qty 0" not in result.message
+
+    def test_diagnostic_read_exception_reported_class_only(self, rt):
+        def answer(v, oid):
+            raise RuntimeError("SECRET broker body 0xdeadbeef")
+        venue = _RetryVenue(answer)
+        ex = self._ex(rt, venue)
+        result = self._retry(ex)
+        self._assert_unproven(ex, venue, result)
+        assert "diagnostic read UNREADABLE (RuntimeError)" in result.message
+        assert "SECRET" not in result.message
+
+    def test_interrupt_in_diagnostic_read_propagates_after_revocation(
+            self, rt):
+        interrupt = KeyboardInterrupt()
+
+        def answer(v, oid):
+            raise interrupt
+        venue = _RetryVenue(answer)
+        ex = self._ex(rt, venue)
+        record = _record()
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self._retry(ex, record)
+        assert raised.value is interrupt
+        assert self._authority(ex).state is MutationAuthorityState.REVOKED
+        assert record.status is OrderStatus.SUBMITTED, (
+            "no reassuring outcome was recorded on an interrupt")
+
+    # -- one mutation, no resend ---------------------------------------------
+
+    def test_no_cancel_no_resend_one_retry_cap(self, rt):
+        from core.mutation_authority import MutationHaltError
+        venue = _RetryVenue()
+        ex = self._ex(rt, venue)
+        cancels = []
+        ex._protected_cancel = lambda **k: cancels.append(k)
+        record = _record()
+
+        self._retry(ex, record)
+
+        assert venue.cancels == [] and cancels == []
+        assert len(venue.submitted) == 1
+        assert record.order_type == "limit_retry"
+        # A second attempt on the same record is refused -- by the existing
+        # one-retry cap (a failed result, before any lease) or, failing
+        # that, by the revoked authority. Either way nothing is sent.
+        try:
+            again = self._retry(ex, record)
+        except MutationHaltError:
+            again = None
+        assert again is None or again.success is False
+        assert len(venue.submitted) == 1, "the retry was retried"
+
+    def test_journal_state_stays_acknowledged(self, rt):
+        import json
+        import pathlib
+        _, path = rt
+        venue = _RetryVenue()
+        ex = self._ex(rt, venue)
+        self._retry(ex)
+        states = []
+        for line in pathlib.Path(path).read_text().splitlines():
+            payload = json.loads(line)["payload"]
+            if payload.get("record_type") == "prepared":
+                states.append("prepared")
+            elif payload.get("record_type") == "transition":
+                states.append(payload["state"])
+        assert states == ["prepared", "acknowledged"]
+
+    def test_filled_poll_unchanged_control(self, rt):
+        venue = _RetryVenue(lambda v, oid: v.order(
+            status="filled", qty="10", filled="10", avg="100.05"))
+        ex = self._ex(rt, venue)
+        ex._timeout = 5
+        result = self._retry(ex)
+        assert result.success is True
+        assert result.order_record.status is OrderStatus.FILLED
+        assert self._authority(ex).state is MutationAuthorityState.ALLOWED
+
+    # -- R3 test 19: an interrupt in the retry poll (not enumerated in §8.2.6) --
+
+    def test_interrupt_in_retry_poll_revokes_then_propagates(self, rt):
+        from core.order_executor import REVOKE_REASON_RETRY_UNPROVEN
+        venue = _RetryVenue()
+        ex = self._ex(rt, venue)
+        interrupt = KeyboardInterrupt()
+
+        def poll(*_a, **_k):
+            raise interrupt
+        ex._poll_for_fill = poll
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self._retry(ex)
+        assert raised.value is interrupt
+        snap = self._authority(ex).snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_RETRY_UNPROVEN
+        assert venue.reads == [], "no diagnostics on an interrupt"

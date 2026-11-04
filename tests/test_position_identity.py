@@ -1236,6 +1236,23 @@ class TestPreservation:
                     filled_avg_price="0",
                     client_order_id=getattr(order_data, "client_order_id", None))
 
+            def get_order_by_id(self, oid):
+                # F17 RC-1 FIXTURE CORRECTION (review 2b51e330,
+                # disposition 5). Without a reader the post-timeout read is
+                # unreadable, RC-1 revokes, and the next symbol's send is
+                # refused before this node's symbol assertions run. The
+                # venue therefore answers with a MATCHING (echoed id),
+                # fully filled order, so each send completes; every
+                # symbol / PREPARED / request-identity assertion below is
+                # unchanged.
+                n = int(oid[1:])
+                qty = getattr(self.submitted[n - 1], "qty", 0)
+                return SimpleNamespace(
+                    id=oid, status="filled", qty=qty, filled_qty=qty,
+                    filled_avg_price="100.5",
+                    client_order_id=getattr(self.submitted[n - 1],
+                                            "client_order_id", None))
+
         class _ProtectedClient:
             """Single-attempt relay + the two facts F17 asks of a client.
             Deliberately has NO `get_position`: the order half must not

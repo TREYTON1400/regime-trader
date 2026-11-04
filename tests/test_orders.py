@@ -528,12 +528,17 @@ class TestSubmitOrder:
         pending = MagicMock()
         ps = MagicMock(); ps.value = "pending_new"; pending.status = ps
         pending.qty = "25"; pending.filled_qty = "0"
+        # F17 RC-1 FIXTURE CORRECTION (review 2b51e330, disposition 4): a
+        # read describes THIS order, so it echoes its id -- an unset
+        # MagicMock id is now (correctly) not evidence about any order.
+        pending.id = submitted_order.id
         # ...and after the cancel request the broker confirms it is dead, so
         # this exercises the ordinary confirmed-cancel retry path.
         cancelled = MagicMock()
         cs = MagicMock(); cs.value = "canceled"; cancelled.status = cs
         cancelled.qty = "25"; cancelled.filled_qty = "0"
         cancelled.filled_avg_price = "0"
+        cancelled.id = submitted_order.id
         # THREE READS SINCE F17 SLICE B: the pre-read that decides whether
         # to enter the protected operation, the under-lease exact lookup
         # that authorises the DELETE, and the post-read that confirms what

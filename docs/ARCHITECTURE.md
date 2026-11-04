@@ -1427,6 +1427,64 @@ none of these fields.
 
 ---
 
+## In-Process Outstanding-Order Containment (F17 AUTH-1 + RC-1)
+
+An acknowledged order whose disposition this process cannot establish must not have new exposure
+created beside it. The containment is **in-process only** and has two layers.
+
+### Authority linearisation (AUTH-1, `core/mutation_authority.py`)
+
+- **Linearisation point (LP).** `MutationAuthority.revoke()` closes admission at its **first
+  instruction**: the store of a one-way instance latch, before any lock, lookup, call or allocation.
+  `require_allowed()` refuses on the latch without taking the authority lock, and so do the lease
+  admission and the three liquidation-permit checks that call it.
+- **G-AUTH.** On the supported runtime (CPython 3.9 with the GIL), once that instruction has run,
+  every later admission on every thread refuses. Nothing later in `revoke()` — an interrupt, an
+  allocation failure, a hostile diagnostic, a lock left held — can re-open admission. A lease
+  admitted **before** the LP may complete its send.
+- **U1 (accepted residual).** A failure delivered before the first instruction (an asynchronous
+  exception at the call boundary or frame entry, or allocation of the call machinery) leaves
+  authority ALLOWED. It propagates as an exception and is never reported as success.
+- **N-9 (accepted residual).** `state` reports the latch; `snapshot()` is the lock-published record
+  and may lag it. A lock left held by an interrupted `with` can block `snapshot()` and a later
+  `revoke()`'s publication, never admission refusal.
+
+### Executor containment (RC-1, `core/order_executor.py`)
+
+| Trigger | Where | Reason constant |
+|---|---|---|
+| T-1/T-2 | `_reconcile_for_retry` post-timeout pre-read unreadable, or not this order | `REVOKE_REASON_SUBMISSION_UNPROVEN` |
+| T-3/T-4/T-5 | Bounded / market retry poll returned anything but FILLED | `REVOKE_REASON_RETRY_UNPROVEN` |
+| T-6/T-7 | Any exception escaping the initial or retry post-acknowledgement region | the region's reason |
+
+- **Revoke first.** At each trigger the first statement is `_revoke_for_unproven_submission`: one
+  visible `authority.revoke(...)` call, with no retry, `except` or state read. Only then come at most
+  one diagnostic read (retry triggers only), the record update, the alerting incident and the result.
+  An ordinary failure in those steps is reported as "diagnostics incomplete"; an interrupt is
+  re-raised unchanged with a bare `raise`.
+- **The pre-existing cancel-path exits** (unreadable post-read, unusable quantities,
+  `filled_qty > qty`, still open) now revoke **before** their incident log, whose alert can be
+  synchronous network I/O.
+- **Exact read identity.** A broker read counts only when its id **matches** the requested one
+  (exact text or canonical UUID; for the retry diagnostic read, also the exact client order id).
+  `_read_order` returns a field-less marker for any other answer, `_poll_for_fill` ignores it like
+  a failed read, and the public `get_order_status` / `wait_for_fill` return the existing
+  error-shaped `OrderResult` with `error="identity_<CLASS>"` instead of another order's fields.
+  These read helpers never revoke and never take a lease.
+- **Truthful status, no invented accounting.** Unproven exits record `PENDING` with fixed text. They
+  never write `filled_qty`, `filled_avg_price` or `filled_at`, and never call `_finalize_fill` or
+  `log_trade`. Nothing is cancelled, retried or resent, and nothing restores authority.
+
+### What it does not do
+
+- **Restart (K1).** Revocation is not persisted. An ACKNOWLEDGED submission does not block startup,
+  so a restart re-grants authority from replay without examining the order. K1 is not implemented.
+- **Fill accounting on FILLED paths (RC-2).** `_finalize_fill`'s own re-read is unchanged.
+- **The order itself.** The order that triggered containment may still fill at the venue.
+- **Stage-2 release** and operational authorisation are separate and unauthorised.
+
+---
+
 ## Submission Determinations (F17 S1 Stage 1) — check-only evidence
 
 A **submission determination** is a durable, **non-discharging, check-only** journal record

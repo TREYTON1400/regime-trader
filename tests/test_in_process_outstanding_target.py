@@ -1129,5 +1129,364 @@ class TestRevocationIsOneWay:
                     and isinstance(n.func, ast.Attribute)
                     and n.func.attr == "revoke" for n in ast.walk(fn)):
                 owners.add(fn.name)
+        # F17 RC-1 INTENTIONAL CENSUS ADDITION (review 2b51e330,
+        # disposition 3): the single-call helper the unproven-submission
+        # triggers use. Nothing else gains a `revoke` call.
         assert owners == {"_protected_submit", "_protected_cancel",
-                          "_revoke_for_unresolved_cancel_target"}
+                          "_revoke_for_unresolved_cancel_target",
+                          "_revoke_for_unproven_submission"}
+
+
+# ===========================================================================
+# F17 RC-1: UNPROVEN SUBMISSION CONTAINMENT (R-1; R3 §2, §8.2.4)
+# ===========================================================================
+
+class TestUnprovenSubmissionContainment:
+    """
+    R-1: AFTER ITS FILL TIMEOUT, A SUBMITTED ORDER WHOSE STATE CANNOT BE
+    ESTABLISHED REVOKES AUTHORITY BEFORE ANYTHING IS REPORTED.
+
+    The post-timeout pre-read is the only evidence reconciliation has. If it
+    failed (T-1) or answered about a different order (T-2), no cancellation
+    can be decided and the order may still be working -- so the process must
+    create no exposure that could overlap it. Revocation is the FIRST thing
+    that branch does (review 2b51e330; R3 O-1): the incident log and its
+    possibly synchronous alert run only after admission is closed. An
+    interrupt anywhere in the initial post-acknowledgement region (T-6/T-7)
+    revokes and re-raises the original exception unchanged.
+
+    Diagnostics never undo containment: an ordinary failure while reporting
+    is absorbed as "diagnostics incomplete", an interrupt propagates after
+    the revocation it can no longer prevent, and nothing restores authority.
+    """
+
+    CID = "cid-r1-0001"
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def _reader(*answers):
+        """Successive reads; a BaseException instance is raised."""
+        seq = list(answers)
+        calls = {"n": 0}
+
+        def read():
+            calls["n"] += 1
+            item = seq[min(calls["n"], len(seq)) - 1]
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        return read
+
+    @staticmethod
+    def _foreign(status="filled"):
+        order = _Order(status=status, qty="10", filled="10")
+        order.id = "ffffffff-0000-4000-8000-000000000000"
+        return order
+
+    def _r1(self, ex, record=None):
+        return ex._reconcile_for_retry(TARGET, record or _record(), 10.0,
+                                       client_order_id=self.CID)
+
+    @staticmethod
+    def _incident_spy(ex, runtime):
+        seen = []
+        real = ex._log_execution_incident
+
+        def _spy(symbol, detail, *, alert):
+            seen.append(runtime.mutation_authority.state)
+            return real(symbol, detail, alert=alert)
+        ex._log_execution_incident = _spy
+        return seen
+
+    @staticmethod
+    def _submit_executor(rt, read, monkeypatch, *, alerts=None):
+        """
+        A real `submit_order` through the protected initial send: the venue
+        echoes the stamped identity (so the send is ACKNOWLEDGED) and answers
+        every read from `read`. Only evidence/pricing helpers ahead of the
+        boundary are stubbed, as `test_position_identity` 66c does.
+        """
+        class _Venue:
+            def __init__(self):
+                self.submitted = []
+
+            def submit_order(self, order_data=None):
+                self.submitted.append(order_data)
+                order = _Order(status="new")
+                order.client_order_id = getattr(order_data,
+                                                "client_order_id", None)
+                return order
+
+            def get_order_by_id(self, oid):
+                return read()
+
+        client = _client(answer=ACK)
+        client._trading = _Venue()
+        ex = OrderExecutor(
+            client, _Risk(),
+            config={"broker": {"paper_trading": True,
+                               "order_timeout_seconds": 0,
+                               "retry_as_market": True}},
+            dry_run=False, now_fn=lambda: NOW, alert_manager=alerts,
+            submission_boundary=rt.submission_boundary,
+            cancel_boundary=rt.cancel_boundary,
+            mutation_lease_manager=rt.mutation_lease_manager)
+        monkeypatch.setattr(ex, "_refuse_if_stale_for_new_exposure",
+                            lambda *a, **k: None)
+        monkeypatch.setattr(ex, "_resolve_shares", lambda s, d: 10.0)
+        monkeypatch.setattr(ex, "_initial_buy_limit_from_evidence",
+                            lambda *a, **k: (100.5, None))
+        monkeypatch.setattr(ex, "_crypto_quantity_refusal",
+                            lambda *a, **k: None)
+        return ex, client
+
+    @staticmethod
+    def _submit(ex):
+        from types import SimpleNamespace
+
+        import pandas as pd
+
+        from tests.conftest import entry_intent
+        signal = SimpleNamespace(
+            symbol="SPY", side="buy", entry_price=100.0, stop_loss=95.0,
+            regime_name="low_vol", confidence=0.8,
+            market_data_asof=pd.Timestamp(NOW), regime_asof=pd.Timestamp(NOW))
+        return ex.submit_order(signal, SimpleNamespace(approved=True),
+                               intent=entry_intent())
+
+    # -- R-1 triggers ------------------------------------------------------
+
+    def test_r1_unreadable_preread_revokes_before_diagnostics(self, runtime):
+        from core.order_executor import (REVOKE_REASON_SUBMISSION_UNPROVEN,
+                                         _UNPROVEN_REPORT)
+        client = _client(answer=ACK, post_read=self._reader(None))
+        ex = _executor(runtime, client)
+        seen = self._incident_spy(ex, runtime)
+        record = _record()
+
+        plan = self._r1(ex, record)
+
+        assert seen == [MutationAuthorityState.REVOKED], (
+            "the incident was reported before authority was revoked")
+        assert plan.reason == "order_unreadable" and plan.unproven
+        assert not plan.allowed and not plan.already_filled
+        assert record.status is OrderStatus.PENDING
+        assert "unreadable_after_timeout" in record.error
+        assert _UNPROVEN_REPORT in record.error
+        snap = runtime.mutation_authority.snapshot()
+        assert snap.reason == REVOKE_REASON_SUBMISSION_UNPROVEN
+        assert snap.client_order_id == self.CID
+        assert (client.cancel_calls, client.mutate_calls,
+                client.lookup_calls) == (0, 0, 0), "nothing was cancelled"
+
+    def test_r1_identity_mismatch_preread_revokes(self, runtime):
+        client = _client(answer=ACK,
+                         post_read=self._reader(self._foreign("filled")))
+        ex = _executor(runtime, client)
+        finalized = []
+        ex._finalize_fill = lambda *a, **k: finalized.append(a)
+        record = _record()
+
+        plan = self._r1(ex, record)
+
+        assert plan.reason == "identity_ID_MISMATCH"
+        assert not plan.already_filled, "another order's fill was trusted"
+        assert finalized == []
+        assert record.filled_qty == 0.0 and record.status is (
+            OrderStatus.PENDING)
+        assert "identity_ID_MISMATCH" in record.error
+        assert runtime.mutation_authority.state is (
+            MutationAuthorityState.REVOKED)
+        assert client.cancel_calls == 0
+
+    def test_r1_interrupt_from_preread_revokes_then_propagates(
+            self, runtime, monkeypatch):
+        from core.order_executor import REVOKE_REASON_SUBMISSION_UNPROVEN
+        interrupt = KeyboardInterrupt("operator")
+        ex, client = self._submit_executor(
+            runtime, self._reader(interrupt), monkeypatch)
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self._submit(ex)
+
+        assert raised.value is interrupt, "the original must propagate"
+        snap = runtime.mutation_authority.snapshot()
+        assert snap.state is MutationAuthorityState.REVOKED
+        assert snap.reason == REVOKE_REASON_SUBMISSION_UNPROVEN
+        sent = client._trading.submitted
+        assert len(sent) == 1 and snap.client_order_id == (
+            sent[0].client_order_id)
+        assert client.cancel_calls == 0
+
+    # -- the helper --------------------------------------------------------
+
+    def test_helper_makes_exactly_one_revoke_call(self, runtime):
+        calls = []
+        authority = runtime.mutation_authority
+        real = authority.revoke
+        authority.revoke = lambda **kw: (calls.append(kw), real(**kw))[1]
+        ex = _executor(runtime, _client(answer=ACK,
+                                        post_read=self._reader(None)))
+
+        self._r1(ex)
+
+        assert len(calls) == 1, calls
+        tree = ast.parse(pathlib.Path("core/order_executor.py").read_text())
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        helper = next(f for f in klass.body
+                      if isinstance(f, ast.FunctionDef)
+                      and f.name == "_revoke_for_unproven_submission")
+        revokes = [n for n in ast.walk(helper) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "revoke"]
+        assert len(revokes) == 1
+        assert not any(isinstance(n, (ast.For, ast.While, ast.Try))
+                       for n in ast.walk(helper)), (
+            "no loop, retry or except in the revocation helper")
+
+    def test_helper_without_lease_manager_raises_and_runs_no_diagnostics(
+            self, runtime):
+        ex = _executor(runtime, _client(answer=ACK,
+                                        post_read=self._reader(None)),
+                       capabilities=False)
+        reported = []
+        ex._log_execution_incident = lambda *a, **k: reported.append(a)
+        record = _record()
+
+        with pytest.raises(ProtectedSubmissionError):
+            self._r1(ex, record)
+
+        assert reported == []
+        assert record.status is OrderStatus.SUBMITTED and record.error is None
+        assert runtime.mutation_authority.state is (
+            MutationAuthorityState.ALLOWED), "a different runtime"
+
+    def test_helper_exception_propagates_and_no_success_result(
+            self, runtime):
+        class _Broken(Exception):
+            pass
+
+        def _raise(**_kw):
+            raise _Broken("revoke failed")
+        runtime.mutation_authority.revoke = _raise
+        ex = _executor(runtime, _client(answer=ACK,
+                                        post_read=self._reader(None)))
+        reported = []
+        ex._log_execution_incident = lambda *a, **k: reported.append(a)
+        record = _record()
+
+        with pytest.raises(_Broken):
+            self._r1(ex, record)
+        assert reported == [], "diagnostics ran after a failed revocation"
+        assert record.status is OrderStatus.SUBMITTED
+
+    def test_already_revoked_keeps_first_reason(self, runtime):
+        runtime.mutation_authority.revoke(reason="an earlier event")
+        record = _record()
+        plan = self._r1(_executor(runtime, _client(
+            answer=ACK, post_read=self._reader(None))), record)
+        assert plan.unproven and record.status is OrderStatus.PENDING
+        assert runtime.mutation_authority.snapshot().reason == (
+            "an earlier event")
+
+    def test_diagnostic_failure_cannot_undo_revocation(self, runtime):
+        from core.order_executor import _DIAGNOSTICS_INCOMPLETE
+        ex = _executor(runtime, _client(answer=ACK,
+                                        post_read=self._reader(None)))
+
+        def _fails(*_a, **_k):
+            raise RuntimeError("logging backend down")
+        ex._log_execution_incident = _fails
+        record = _record()
+
+        plan = self._r1(ex, record)
+
+        assert plan.unproven and plan.reason == "order_unreadable"
+        assert record.error.endswith(_DIAGNOSTICS_INCOMPLETE)
+        assert record.status is OrderStatus.PENDING
+        assert runtime.mutation_authority.state is (
+            MutationAuthorityState.REVOKED)
+
+        interrupt = KeyboardInterrupt()
+        ex2 = _executor(runtime, _client(answer=ACK,
+                                         post_read=self._reader(None)))
+        ex2._log_execution_incident = lambda *a, **k: (_ for _ in ()).throw(
+            interrupt)
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self._r1(ex2)
+        assert raised.value is interrupt
+        assert runtime.mutation_authority.state is (
+            MutationAuthorityState.REVOKED)
+
+    def test_alert_failure_returns_revoked_pending_result(
+            self, runtime, monkeypatch):
+        class _Alerts:
+            def __init__(self):
+                self.calls = 0
+
+            def system_error(self, *a, **k):
+                self.calls += 1
+                raise RuntimeError("smtp down")
+        alerts = _Alerts()
+        ex, client = self._submit_executor(
+            runtime, self._reader(None), monkeypatch, alerts=alerts)
+
+        result = self._submit(ex)
+
+        assert alerts.calls == 1
+        assert result.success is False
+        assert "order_unreadable" in result.message
+        assert "mutation authority revoked" in result.message
+        assert result.order_record.status is OrderStatus.PENDING
+        assert runtime.mutation_authority.state is (
+            MutationAuthorityState.REVOKED)
+
+    def test_revoke_precedes_diagnostics_structurally(self):
+        tree = ast.parse(pathlib.Path("core/order_executor.py").read_text())
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        fns = {f.name: f for f in klass.body
+               if isinstance(f, ast.FunctionDef)}
+
+        def is_helper_call(stmt):
+            return (isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Attribute)
+                    and stmt.value.func.attr
+                    == "_revoke_for_unproven_submission")
+
+        # R-1: the FIRST branch on the pre-read's result revokes first.
+        recon = fns["_reconcile_for_retry"]
+        branch = next(n for n in ast.walk(recon) if isinstance(n, ast.If)
+                      and "_UnmatchedRead" in ast.unparse(n.test))
+        assert is_helper_call(branch.body[0]), ast.unparse(branch.body[0])
+
+        # T-6/T-7 and T-3..T-5: every `except BaseException` region guard
+        # starts with the helper and re-raises; each retry's statement after
+        # its guarded poll is the helper.
+        for name in ("submit_order", "_submit_bounded_retry",
+                     "_submit_market_retry"):
+            guards = [h for n in ast.walk(fns[name])
+                      if isinstance(n, ast.Try) for h in n.handlers
+                      if isinstance(h.type, ast.Name)
+                      and h.type.id == "BaseException"
+                      and "_poll_for_fill" in ast.unparse(n)]
+            assert len(guards) == 1, name
+            handler = guards[0]
+            assert is_helper_call(handler.body[0]), name
+            assert isinstance(handler.body[-1], ast.Raise)
+            assert handler.body[-1].exc is None, "a bare raise, unchanged"
+        for name in ("_submit_bounded_retry", "_submit_market_retry"):
+            body = fns[name].body
+            idx = next(i for i, s in enumerate(body)
+                       if isinstance(s, ast.Try)
+                       and "_poll_for_fill" in ast.unparse(s))
+            assert is_helper_call(body[idx + 1]), name
+
+    def test_later_submission_halts_after_r1(self, runtime):
+        client = _client(answer=ACK, post_read=self._reader(None))
+        ex = _executor(runtime, client)
+        self._r1(ex)
+        assert _later_submission_attempt(ex, client) == 0

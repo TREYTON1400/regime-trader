@@ -227,6 +227,37 @@ REVOKE_REASON_CANCEL_TARGET_UNRESOLVED = (
     "a cancellation attempt did not prove its target order terminal; it "
     "may still fill and no further exposure may be created by this process"
 )
+#: F17 RC-1 (RD-2 b). TWO MORE, ONE PER TRIGGER FAMILY. A SUBMITTED order
+#: whose state could not be established after its fill timeout (R-1: the
+#: post-timeout read failed or answered about a different order, or the
+#: initial post-acknowledgement assessment was interrupted), and a RETRY
+#: order that did not fill within its timeout (R-2). Neither says
+#: "cancelled", "dead" or "filled": the executor has proven none of those,
+#: and the order may still execute at the venue. Constants, like the
+#: others, so `revoke()` never converts a broker payload.
+REVOKE_REASON_SUBMISSION_UNPROVEN = (
+    "a submitted order's state could not be established after its fill "
+    "timeout; it may still fill and no further exposure may be created by "
+    "this process"
+)
+REVOKE_REASON_RETRY_UNPROVEN = (
+    "a retry order did not fill within its timeout and its disposition is "
+    "unproven; it may still fill and no further exposure may be created by "
+    "this process"
+)
+
+#: F17 RC-1 reporting (RD-4, R3 §4.3). Fixed wording carried by
+#: `record.error` and the `FillResult` on every unproven exit. It states
+#: what this process did and did not do, never what the order became.
+_UNPROVEN_REPORT = (
+    "mutation authority revoked; no cancellation, retry or resend was "
+    "made; the order may still be working or filling"
+)
+#: Appended when a diagnostic step after revocation failed (R3 O-3). The
+#: revocation itself had already happened and cannot be undone.
+_DIAGNOSTICS_INCOMPLETE = "authority revoked; diagnostics incomplete"
+#: Bound on any single broker-sourced value quoted in diagnostic text.
+_DIAGNOSTIC_FIELD_MAX = 64
 
 
 def _request_enum_value(value: object) -> object:
@@ -403,6 +434,10 @@ class _RetryPlan(NamedTuple):
     filled_qty: float = 0.0
     order_qty: float = 0.0
     reason: str = ""
+    #: F17 RC-1. True only on the R-1 exits (T-1/T-2): authority has been
+    #: revoked and `record.error` carries the fixed unproven report, which
+    #: the caller appends to its message after the existing reason token.
+    unproven: bool = False
 
 
 def _alpaca_status_str(order) -> str:
@@ -411,6 +446,125 @@ def _alpaca_status_str(order) -> str:
     if hasattr(raw, "value"):
         return str(raw.value).lower()
     return str(raw).lower()
+
+
+# ---------------------------------------------------------------------------
+# F17 RC-1: exact read identity (R3 §3.1; RD-9, RD-13)
+# ---------------------------------------------------------------------------
+
+class _OrderIdentity(Enum):
+    """
+    What a broker read established about WHICH order it describes.
+
+    ONLY `MATCH` IS EVIDENCE. For every other class no field of the
+    returned object -- status, quantity, price, lineage -- may be used,
+    in a decision or in reported text; only the class token is reported.
+    """
+    UNREADABLE = "UNREADABLE"
+    ID_MISSING = "ID_MISSING"
+    ID_MALFORMED = "ID_MALFORMED"
+    MATCH = "MATCH"
+    ID_MISMATCH = "ID_MISMATCH"
+    CID_MISMATCH = "CID_MISMATCH"
+
+    @property
+    def token(self) -> str:
+        """The fixed, bounded token reported for this class."""
+        return "identity_" + self.value
+
+
+class _UnmatchedRead(NamedTuple):
+    """
+    A read that answered about something other than the requested order.
+
+    Returned by `_read_order` INSTEAD of the object, so nothing the wrong
+    object says can reach a decision: it carries the class and no broker
+    field. Callers treat it exactly as they treat an unreadable order.
+    """
+    identity: "_OrderIdentity"
+
+
+def _same_uuid(text: str, expected: str) -> bool:
+    """True when both parse as UUIDs with equal canonical form."""
+    try:
+        return uuid.UUID(text) == uuid.UUID(expected)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _order_identity_class(order, expected_broker_id,
+                          expected_cid: Optional[str] = None
+                          ) -> _OrderIdentity:
+    """
+    Classify a broker read against the order it was ISSUED for (R3 §3.1).
+
+    Mirrors `AlpacaClient.lookup_order_by_broker_order_id`: the returned id
+    must equal the requested one exactly, or both must parse as UUIDs with
+    equal canonical text. `type(...) is`, never `isinstance`, so a hostile
+    `__class__` cannot answer, and no `str()` is called on an id of any
+    other type -- a mock, bytes or an int is MALFORMED, not converted.
+
+    `expected_cid` is given only where the submission outcome's
+    `client_order_id` is known (the retry diagnostic read); it must then be
+    returned EXACTLY, never normalised.
+    """
+    if order is None:
+        return _OrderIdentity.UNREADABLE
+    expected = (str(expected_broker_id)
+                if type(expected_broker_id) is uuid.UUID
+                else expected_broker_id)
+    oid = getattr(order, "id", None)
+    if oid is None:
+        return _OrderIdentity.ID_MISSING
+    if type(oid) is str:
+        text = oid
+    elif type(oid) is uuid.UUID:
+        text = str(oid)
+    else:
+        return _OrderIdentity.ID_MALFORMED
+    if text == "":
+        return _OrderIdentity.ID_MISSING
+    if text != expected and not _same_uuid(text, expected):
+        return _OrderIdentity.ID_MISMATCH
+    if expected_cid is not None:
+        cid = getattr(order, "client_order_id", None)
+        if type(cid) is not str or cid != expected_cid:
+            return _OrderIdentity.CID_MISMATCH
+    return _OrderIdentity.MATCH
+
+
+def _warn_best_effort(message: str, *args) -> None:
+    """A warning that cannot raise (R3 O-3: diagnostics never escalate)."""
+    try:
+        logger.warning(message, *args)
+    except Exception:  # pragma: no cover - logging is best-effort here
+        pass
+
+
+def _quantity_text(value: object) -> str:
+    """
+    A broker quantity or price as reported text, never coerced to 0.
+
+    None is "not reported"; anything that is not a finite number is
+    "unparseable" (contrast `float(x or 0)`, which would turn an absent
+    fill into a reassuring zero).
+    """
+    if value is None:
+        return "not reported"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "unparseable"
+    if not math.isfinite(number):
+        return "unparseable"
+    return f"{number:g}"
+
+
+def _poll_value_text(final_status: object) -> str:
+    """The poll's return value as a bounded token, fail-closed."""
+    if type(final_status) is OrderStatus:
+        return final_status.value
+    return "unrecognised"
 
 
 # ---------------------------------------------------------------------------
@@ -1170,18 +1324,40 @@ class OrderExecutor:
         return qty
 
     def _read_order(self, alpaca_id: str):
-        """Re-read one order from the broker, or None if unreadable."""
+        """
+        Re-read one order: the order itself ONLY when its identity matches.
+
+        F17 RC-1 (RD-9). Returns the broker object when its id MATCHES
+        `alpaca_id` (exact text or canonical UUID); None when the read
+        failed or answered nothing; and `_UnmatchedRead(<class>)` when it
+        answered about something that is not this order -- a missing,
+        malformed or different id. The marker carries no broker field, so
+        a wrong-order "filled" can never steer reconciliation. Every caller
+        treats None and the marker alike as unreadable; the marker only
+        names why. Ordinary exceptions are swallowed to None, as before;
+        a `BaseException` propagates.
+        """
         try:
-            return self._client._trading.get_order_by_id(alpaca_id)
+            order = self._client._trading.get_order_by_id(alpaca_id)
+            identity = _order_identity_class(order, alpaca_id)
         except Exception as exc:
             logger.warning("_read_order failed for %s: %s", alpaca_id, exc)
             return None
+        if identity is _OrderIdentity.MATCH:
+            return order
+        if identity is _OrderIdentity.UNREADABLE:
+            return None
+        logger.warning("_read_order: ignoring read of %s (%s)",
+                       alpaca_id, identity.token)
+        return _UnmatchedRead(identity)
 
     def _reconcile_for_retry(
         self,
         alpaca_id: str,
         record: OrderRecord,
         requested_qty: float,
+        *,
+        client_order_id: Optional[str] = None,
     ) -> "_RetryPlan":
         """
         Establish the broker's authoritative view before any retry (R2-B3a).
@@ -1222,17 +1398,37 @@ class OrderExecutor:
         symbol = record.symbol
 
         order = self._read_order(alpaca_id)
-        if order is None:
-            # State cannot be established, so cancellation cannot be
-            # confirmed and the order may still be working. Refusing is the
-            # safe direction.
-            self._log_execution_incident(
-                symbol,
-                f"order {alpaca_id} could not be re-read after timeout, so "
-                f"neither its fill nor its cancellation could be confirmed",
-                alert=True)
-            record.error = "reconciliation failed: order unreadable"
-            return _RetryPlan(reason="order_unreadable")
+        if order is None or type(order) is _UnmatchedRead:
+            # F17 RC-1 R-1 (T-1 unreadable, T-2 not this order). State
+            # cannot be established, so neither a fill nor a cancellation
+            # can be confirmed and the order may still be working. REVOKE
+            # FIRST (R3 O-1): nothing -- no log, alert, record write or
+            # formatting -- runs before admission is closed, so another
+            # thread cannot be admitted beside this order while we report.
+            self._revoke_for_unproven_submission(
+                REVOKE_REASON_SUBMISSION_UNPROVEN, client_order_id)
+            if order is None:
+                reason, token = "order_unreadable", "unreadable_after_timeout"
+            else:
+                reason = token = order.identity.token
+            record.status = OrderStatus.PENDING
+            record.error = (f"reconciliation failed: order unreadable "
+                            f"({token}); {_UNPROVEN_REPORT}")
+            # DIAGNOSTICS CANNOT UNDO CONTAINMENT (R3 O-3). An ordinary
+            # failure here is recorded and absorbed; an interrupt
+            # propagates, after the revocation it can no longer prevent.
+            try:
+                self._log_execution_incident(
+                    symbol,
+                    f"order {alpaca_id} could not be re-read after timeout "
+                    f"({token}), so neither its fill nor its cancellation "
+                    f"could be confirmed; {_UNPROVEN_REPORT}",
+                    alert=True)
+            except Exception as exc:
+                record.error = f"{record.error}; {_DIAGNOSTICS_INCOMPLETE}"
+                _warn_best_effort("R-1 incident report failed after "
+                                  "revocation (%s)", type(exc).__name__)
+            return _RetryPlan(reason=reason, unproven=True)
 
         status = _alpaca_status_str(order)
         cancel_error: Optional[str] = None
@@ -1326,7 +1522,16 @@ class OrderExecutor:
                 if target_unproven and not cancel_ambiguous:
                     self._revoke_for_unresolved_cancel_target()
                 raise
-            if order is None:
+            if order is None or type(order) is _UnmatchedRead:
+                # F17 RC-1 RD-10(a): REVOKE BEFORE DIAGNOSTICS. AMBIGUITY
+                # ALREADY REVOKED, under the lease. This is the other half:
+                # a cancellation was attempted, nothing proved the target
+                # dead, and the read that was supposed to settle it failed
+                # or answered about another order. Revoking FIRST keeps the
+                # incident log and its (possibly synchronous, networked)
+                # alert from holding admission open beside a live order.
+                if target_unproven and not cancel_ambiguous:
+                    self._revoke_for_unresolved_cancel_target()
                 # AMBIGUITY IS THE STRONGER REASON, so it is the one
                 # recorded. "Could not re-read" and "the venue may hold a
                 # cancellation we cannot account for" are different
@@ -1336,22 +1541,19 @@ class OrderExecutor:
                 # clears it.
                 reason = ("cancel_ambiguous" if cancel_ambiguous
                           else "cancel_unconfirmed_unreadable")
+                read_note = ("" if order is None
+                             else f", {order.identity.token}")
                 self._log_execution_incident(
                     symbol,
                     f"order {alpaca_id} could not be re-read after a "
                     f"cancellation request, so cancellation is UNCONFIRMED "
-                    f"(cancel_error={cancel_error}, reason={reason})",
+                    f"(cancel_error={cancel_error}, reason={reason}"
+                    f"{read_note})",
                     alert=True)
                 record.error = (
                     "cancellation ambiguous: authority revoked"
                     if cancel_ambiguous
                     else "cancellation unconfirmed: order unreadable")
-                # AMBIGUITY ALREADY REVOKED, under the lease. This is the
-                # other half: a cancellation was attempted, nothing proved
-                # the target dead, and the read that was supposed to settle
-                # it failed.
-                if target_unproven and not cancel_ambiguous:
-                    self._revoke_for_unresolved_cancel_target()
                 return _RetryPlan(reason=reason)
             status = _alpaca_status_str(order)
 
@@ -1363,6 +1565,9 @@ class OrderExecutor:
         # Unusable broker arithmetic. Fail closed rather than guess which of
         # the two numbers to believe.
         if order_qty is None or filled is None or order_qty <= 0.0:
+            # F17 RC-1 RD-10(a): revoke before the incident is reported.
+            if target_unproven and not cancel_ambiguous:
+                self._revoke_for_unresolved_cancel_target()
             self._log_execution_incident(
                 symbol,
                 f"order {alpaca_id} reported unusable quantities "
@@ -1371,11 +1576,12 @@ class OrderExecutor:
                 f"status={status})",
                 alert=True)
             record.error = "reconciliation failed: unusable quantities"
-            if target_unproven and not cancel_ambiguous:
-                self._revoke_for_unresolved_cancel_target()
             return _RetryPlan(reason="unusable_quantities")
 
         if filled > order_qty:
+            # F17 RC-1 RD-10(a): revoke before the incident is reported.
+            if target_unproven and not cancel_ambiguous:
+                self._revoke_for_unresolved_cancel_target()
             self._log_execution_incident(
                 symbol,
                 f"order {alpaca_id} reported filled_qty={filled} greater "
@@ -1384,8 +1590,6 @@ class OrderExecutor:
                 alert=True)
             record.filled_qty = filled
             record.error = "reconciliation failed: filled_qty exceeds qty"
-            if target_unproven and not cancel_ambiguous:
-                self._revoke_for_unresolved_cancel_target()
             return _RetryPlan(filled_qty=filled, order_qty=order_qty,
                               reason="filled_exceeds_qty")
 
@@ -1424,14 +1628,6 @@ class OrderExecutor:
         # proof the order cannot still fill. The record must not claim
         # CANCELLED here.
         if status not in _TERMINAL_DEAD_STATUSES:
-            self._log_execution_incident(
-                symbol,
-                f"order {alpaca_id} is still {status!r} after a cancellation "
-                f"request, so it may still fill; cancellation is UNCONFIRMED "
-                f"(filled_qty={filled}, qty={order_qty}, "
-                f"cancel_error={cancel_error})",
-                alert=True)
-            record.error = f"cancellation unconfirmed: status={status}"
             # THE CASE THIS SLICE EXISTS FOR. A cancellation was attempted,
             # nothing proved the target dead, and the exact read above shows
             # it still capable of filling. It does not matter whether the
@@ -1442,9 +1638,18 @@ class OrderExecutor:
             # alive, the next bar computes its allocation from FILLED
             # positions, sees the same gap, and submits again while the old
             # order can still execute. Revoking is what makes that
-            # impossible.
+            # impossible -- and F17 RC-1 RD-10(a) makes it the FIRST thing
+            # this branch does, before the incident log and its alert.
             if target_unproven:
                 self._revoke_for_unresolved_cancel_target()
+            self._log_execution_incident(
+                symbol,
+                f"order {alpaca_id} is still {status!r} after a cancellation "
+                f"request, so it may still fill; cancellation is UNCONFIRMED "
+                f"(filled_qty={filled}, qty={order_qty}, "
+                f"cancel_error={cancel_error})",
+                alert=True)
+            record.error = f"cancellation unconfirmed: status={status}"
             return _RetryPlan(filled_qty=filled, order_qty=order_qty,
                               reason="cancel_unconfirmed_open")
 
@@ -1875,30 +2080,50 @@ class OrderExecutor:
         )
         self._order_log[trade_id] = record
 
-        # Poll for fill
-        final_status = self._poll_for_fill(alpaca_id, self._timeout)
+        # F17 RC-1 (T-6/T-7, RD-8 a). THE INITIAL POST-ACKNOWLEDGEMENT
+        # REGION: the poll, reconciliation (its pre-read, the protected
+        # cancel and the post-read) and the FILLED finalizations. The order
+        # is acknowledged at the venue from here on, so ANY exception that
+        # escapes this assessment -- an interrupt during the poll's sleep,
+        # a `SystemExit`, an unforeseen error -- leaves its disposition
+        # unproven. Authority is revoked through the single-call helper and
+        # the original exception is re-raised unchanged with a bare
+        # `raise`. If the helper itself fails, that failure propagates with
+        # the original as `__context__`; nothing here is ever reported as
+        # success. It ends BEFORE retry dispatch, because a dispatched
+        # retry means an identity-checked read proved the original dead.
+        try:
+            final_status = self._poll_for_fill(alpaca_id, self._timeout)
 
-        if final_status == OrderStatus.FILLED:
-            return self._finalize_fill(record, alpaca_id, success=True,
-                                       message="limit order filled")
+            if final_status == OrderStatus.FILLED:
+                return self._finalize_fill(record, alpaca_id, success=True,
+                                           message="limit order filled")
 
-        # Not filled within the timeout. Reconcile against the broker before
-        # considering a retry (R2-B3a).
-        #
-        # The pre-B3a code cancelled, swallowed any exception, asserted
-        # CANCELLED locally, and retried the ORIGINAL quantity -- which
-        # double-filled on a partial fill, on a late fill, and whenever the
-        # cancel raised. Reconciliation is now the only source of truth for
-        # both "can this order still fill?" and "how much is still owed?".
-        plan = self._reconcile_for_retry(alpaca_id, record, shares)
-        self._order_log[trade_id] = record
+            # Not filled within the timeout. Reconcile against the broker
+            # before considering a retry (R2-B3a).
+            #
+            # The pre-B3a code cancelled, swallowed any exception, asserted
+            # CANCELLED locally, and retried the ORIGINAL quantity -- which
+            # double-filled on a partial fill, on a late fill, and whenever
+            # the cancel raised. Reconciliation is now the only source of
+            # truth for both "can this order still fill?" and "how much is
+            # still owed?".
+            plan = self._reconcile_for_retry(
+                alpaca_id, record, shares,
+                client_order_id=outcome.client_order_id)
+            self._order_log[trade_id] = record
 
-        if plan.already_filled:
-            # Includes the late-fill race: the order filled after the last
-            # poll, so no retry is owed and the real fill is recorded.
-            return self._finalize_fill(
-                record, alpaca_id, success=True,
-                message=f"limit order filled ({plan.reason})")
+            if plan.already_filled:
+                # Includes the late-fill race: the order filled after the
+                # last poll, so no retry is owed and the real fill is
+                # recorded.
+                return self._finalize_fill(
+                    record, alpaca_id, success=True,
+                    message=f"limit order filled ({plan.reason})")
+        except BaseException:
+            self._revoke_for_unproven_submission(
+                REVOKE_REASON_SUBMISSION_UNPROVEN, outcome.client_order_id)
+            raise
 
         if not plan.allowed:
             # Reconciliation refused. It has already logged CRITICAL and, for
@@ -1910,12 +2135,17 @@ class OrderExecutor:
                     f"left unfinished: no safe retry was possible "
                     f"({plan.reason})",
                     alert=True)
+            # F17 RC-1: the established reason token stays first, and an
+            # R-1 exit appends its fixed unproven report after it.
+            message = (f"limit order not filled within timeout; no retry "
+                       f"submitted ({plan.reason})")
+            if plan.unproven:
+                message = f"{message}; {record.error}"
             return FillResult(
                 trade_id=trade_id,
                 order_record=record,
                 success=False,
-                message=(f"limit order not filled within timeout; no retry "
-                         f"submitted ({plan.reason})"),
+                message=message,
             )
 
         retry_qty = plan.qty
@@ -2190,21 +2420,38 @@ class OrderExecutor:
             timeout_seconds: Maximum seconds to wait.
 
         Returns:
-            OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.EXPIRED,
-            or OrderStatus.PENDING on timeout.
+            OrderStatus.FILLED, OrderStatus.CANCELLED, or OrderStatus.PENDING
+            on timeout. (EXPIRED is never returned: every venue status that
+            stops the wait maps to CANCELLED.)
+
+        F17 RC-1 IDENTITY FILTER (RD-9, RD-13). A read whose identity does
+        not MATCH `alpaca_order_id` is treated exactly like a failed read:
+        one bounded log line with the class token, then polling continues.
+        So `FILLED` and `CANCELLED` can only come from a matching read, and
+        another order's "filled" can never end the wait. The return
+        contract, `_CANCELLED_STATUSES`, the sleep and the timeout are
+        unchanged. This helper only REPORTS: it never revokes, never
+        acquires a lease, and does not catch `BaseException`.
         """
         deadline = time.monotonic() + timeout_seconds
 
         while time.monotonic() < deadline:
             try:
                 order = self._client._trading.get_order_by_id(alpaca_order_id)
-                status_str = _alpaca_status_str(order)
+                identity = _order_identity_class(order, alpaca_order_id)
+                if identity is not _OrderIdentity.MATCH:
+                    logging.getLogger(__name__).warning(
+                        "_poll_for_fill: ignoring read of %s (%s)",
+                        alpaca_order_id, identity.token,
+                    )
+                else:
+                    status_str = _alpaca_status_str(order)
 
-                if status_str in _FILLED_STATUSES:
-                    return OrderStatus.FILLED
+                    if status_str in _FILLED_STATUSES:
+                        return OrderStatus.FILLED
 
-                if status_str in _CANCELLED_STATUSES:
-                    return OrderStatus.CANCELLED
+                    if status_str in _CANCELLED_STATUSES:
+                        return OrderStatus.CANCELLED
 
                 # partially_filled — keep waiting
             except Exception as exc:
@@ -2408,6 +2655,118 @@ class OrderExecutor:
             )
         lease_manager.authority.revoke(
             reason=REVOKE_REASON_CANCEL_TARGET_UNRESOLVED)
+
+    def _revoke_for_unproven_submission(
+            self, reason: str, client_order_id: Optional[str]) -> None:
+        """
+        Halt this process's mutation authority: a submitted order is unproven.
+
+        F17 RC-1 (R3 §2.3). ONE CALL, NO RETRY, NO `except`, NO STATE READ.
+        Admission safety comes from the authority itself (F17 AUTH-1): once
+        the first instruction of `revoke()` has run, every later admission
+        on every thread refuses, and nothing after it can re-open
+        admission. Everything that follows this call, here and in the
+        caller, is diagnostic. The visible `.revoke(` call shape is kept
+        deliberately (RD-15 a) so the revoke-caller census can see it.
+
+        FAIL CLOSED IF THERE IS NOTHING TO REVOKE. No protected send reaches
+        ACKNOWLEDGED without the lease manager, so a missing one here is an
+        invariant violation; refusing loudly is the honest answer, and the
+        caller then runs no diagnostics.
+
+        ONE-WAY. Nothing in this class restores authority; a restart's fresh
+        replay decides -- and until K1 exists that restart does NOT examine
+        this order (the D2 gap).
+
+        Args:
+            reason: One of the module's revocation reason constants.
+            client_order_id: The submission's own identity, or None.
+        """
+        lease_manager = self._mutation_lease_manager
+        if lease_manager is None:
+            raise ProtectedSubmissionError(
+                "a submitted order's disposition is unproven and this "
+                "executor holds no mutation lease manager, so mutation "
+                "authority cannot be revoked. Refusing rather than "
+                "continuing with authority this process can no longer "
+                "justify."
+            )
+        lease_manager.authority.revoke(
+            reason=reason, client_order_id=client_order_id)
+
+    def _diagnostic_snapshot_text(self, retry_id: str,
+                                  client_order_id: Optional[str],
+                                  record: OrderRecord) -> str:
+        """
+        ONE post-revocation read of a retry order, as bounded text (RD-3 b).
+
+        Runs only AFTER authority is revoked. Raw `get_order_by_id` with no
+        `_with_retry`: exactly one GET. The answer is classified with the
+        exact identity rule INCLUDING the client order id; only a MATCH
+        contributes facts, and those facts are TEXT -- nothing here writes
+        `filled_qty`, `filled_avg_price`, `filled_at` or a status, calls
+        `_finalize_fill` or `log_trade` (R3 §4.2). An ordinary read failure
+        is reported by exception CLASS only; an interrupt propagates.
+        """
+        try:
+            order = self._client._trading.get_order_by_id(retry_id)
+            identity = _order_identity_class(order, retry_id,
+                                             client_order_id)
+        except Exception as exc:
+            return f"diagnostic read UNREADABLE ({type(exc).__name__})"
+        if identity is not _OrderIdentity.MATCH:
+            return f"diagnostic read {identity.token}"
+        status = _alpaca_status_str(order)[:_DIAGNOSTIC_FIELD_MAX]
+        lineage = ", ".join(
+            "%s %s" % (name, "present"
+                       if getattr(order, name, None) is not None
+                       else "absent")
+            for name in ("replaced_by", "replaces", "legs"))
+        local_time = datetime.now().astimezone().isoformat(
+            timespec="seconds")
+        return (
+            f"diagnostic read identity_MATCH; venue reported {status} at "
+            f"{local_time}; not accounted; retry order reported filled_qty "
+            f"{_quantity_text(getattr(order, 'filled_qty', None))} of "
+            f"{_quantity_text(getattr(order, 'qty', None))}; "
+            f"filled_avg_price "
+            f"{_quantity_text(getattr(order, 'filled_avg_price', None))}; "
+            f"prior fill {_quantity_text(record.filled_qty)}; "
+            f"lineage {lineage}")
+
+    def _report_unproven_retry(self, final_status: object,
+                               record: OrderRecord, *, retry_id: str,
+                               client_order_id: Optional[str],
+                               trade_id: str, symbol: str,
+                               label: str) -> FillResult:
+        """
+        Report an unproven retry exit (T-3/T-4/T-5) AFTER revocation.
+
+        R3 O-2 order: at most one diagnostic read, then `record.status` and
+        `record.error`, then the alerting incident, then the result. The
+        status is PENDING -- never CANCELLED, EXPIRED or FILLED -- because
+        this executor has proven none of those (RD-4). An ordinary failure
+        in any step is absorbed and reported as "diagnostics incomplete"
+        (O-3); an interrupt propagates. Never a success-shaped result.
+        """
+        text = (f"retry_not_filled:{_poll_value_text(final_status)}; "
+                f"{_UNPROVEN_REPORT}")
+        try:
+            text = (f"{text}; "
+                    f"{self._diagnostic_snapshot_text(retry_id, client_order_id, record)}")  # noqa: E501
+            record.status = OrderStatus.PENDING
+            record.error = text
+            self._log_execution_incident(
+                symbol, f"{label} order {retry_id}: {text}", alert=True)
+        except Exception as exc:
+            text = f"{text}; {_DIAGNOSTICS_INCOMPLETE}"
+            record.status = OrderStatus.PENDING
+            record.error = text
+            _warn_best_effort("%s: diagnostics after revocation failed (%s)",
+                              label, type(exc).__name__)
+        return FillResult(
+            trade_id=trade_id, order_record=record, success=False,
+            message=f"{label} not filled within timeout; {text}")
 
     @staticmethod
     def _cancel_error_note(outcome) -> Optional[str]:
@@ -3536,18 +3895,36 @@ class OrderExecutor:
             verdict.quote_asof.isoformat(), assessment.spread_bps,
         )
 
-        final_status = self._poll_for_fill(retry_id, self._timeout)
+        # F17 RC-1 (T-6, RD-8 a). THE RETRY POST-ACKNOWLEDGEMENT REGION.
+        # The retry is acknowledged at the venue; an exception escaping the
+        # poll or the FILLED finalization leaves it unproven, so authority
+        # is revoked and the original exception re-raised unchanged.
+        try:
+            final_status = self._poll_for_fill(retry_id, self._timeout)
 
-        if final_status == OrderStatus.FILLED:
-            return self._finalize_fill(
-                original_record, retry_id, success=True,
-                message="filled via bounded limit retry",
-                prior_filled=prior_filled)
+            if final_status == OrderStatus.FILLED:
+                return self._finalize_fill(
+                    original_record, retry_id, success=True,
+                    message="filled via bounded limit retry",
+                    prior_filled=prior_filled)
+        except BaseException:
+            self._revoke_for_unproven_submission(
+                REVOKE_REASON_RETRY_UNPROVEN, outcome.client_order_id)
+            raise
 
-        original_record.status = final_status
-        return FillResult(
-            trade_id=trade_id, order_record=original_record, success=False,
-            message="bounded limit retry not filled within timeout")
+        # F17 RC-1 (T-3/T-5). EVERY value other than FILLED -- PENDING on a
+        # timeout, CANCELLED for ANY `_CANCELLED_STATUSES` member including
+        # the live `pending_cancel`, or any value a future poll might
+        # return -- leaves this retry's disposition unproven. REVOKE FIRST
+        # (R3 O-1): nothing touches `original_record`, logs, alerts or
+        # reads before admission is closed. The retry is never retried and
+        # nothing is cancelled or resent.
+        self._revoke_for_unproven_submission(
+            REVOKE_REASON_RETRY_UNPROVEN, outcome.client_order_id)
+        return self._report_unproven_retry(
+            final_status, original_record, retry_id=retry_id,
+            client_order_id=outcome.client_order_id, trade_id=trade_id,
+            symbol=signal.symbol, label="bounded limit retry")
 
     def _submit_market_retry(
         self,
@@ -3718,22 +4095,31 @@ class OrderExecutor:
         original_record.status = OrderStatus.SUBMITTED
         self._order_log[trade_id] = original_record
 
-        final_status = self._poll_for_fill(market_alpaca_id, self._timeout)
+        # F17 RC-1 (T-6, RD-8 a). THE RETRY POST-ACKNOWLEDGEMENT REGION;
+        # see `_submit_bounded_retry`.
+        try:
+            final_status = self._poll_for_fill(market_alpaca_id,
+                                               self._timeout)
 
-        if final_status == OrderStatus.FILLED:
-            return self._finalize_fill(
-                original_record, market_alpaca_id, success=True,
-                message="filled via market retry",
-                prior_filled=prior_filled,
-            )
+            if final_status == OrderStatus.FILLED:
+                return self._finalize_fill(
+                    original_record, market_alpaca_id, success=True,
+                    message="filled via market retry",
+                    prior_filled=prior_filled,
+                )
+        except BaseException:
+            self._revoke_for_unproven_submission(
+                REVOKE_REASON_RETRY_UNPROVEN, outcome.client_order_id)
+            raise
 
-        original_record.status = final_status
-        return FillResult(
-            trade_id=trade_id,
-            order_record=original_record,
-            success=False,
-            message="market retry not filled within timeout",
-        )
+        # F17 RC-1 (T-4/T-5). Every non-FILLED value is unproven; revoke
+        # first, then report. See `_submit_bounded_retry`.
+        self._revoke_for_unproven_submission(
+            REVOKE_REASON_RETRY_UNPROVEN, outcome.client_order_id)
+        return self._report_unproven_retry(
+            final_status, original_record, retry_id=market_alpaca_id,
+            client_order_id=outcome.client_order_id, trade_id=trade_id,
+            symbol=signal.symbol, label="market retry")
 
     def _find_active_record(self, symbol: str) -> Optional[OrderRecord]:
         """
@@ -3883,9 +4269,29 @@ class OrderExecutor:
 
         Returns:
             OrderResult reflecting current fill state.
+
+        F17 RC-1 IDENTITY (RD-13 a, R3 §3.4). The returned object is used
+        ONLY when its id MATCHES `order_id` (exact text or canonical UUID).
+        Otherwise the same error-shaped `OrderResult` an ordinary failure
+        produces is returned, with the fixed `error="identity_<CLASS>"` --
+        never another order's symbol, side, quantities or status under the
+        requested id. Read-only: it never revokes and never takes a lease;
+        a `BaseException` propagates unchanged.
         """
         try:
             order = self._client._trading.get_order_by_id(order_id)
+            identity = _order_identity_class(order, order_id)
+            if identity is not _OrderIdentity.MATCH:
+                return OrderResult(
+                    order_id=order_id,
+                    symbol="",
+                    side=OrderSide.BUY,
+                    qty=0,
+                    filled_qty=0,
+                    filled_avg_price=0,
+                    status="error",
+                    error=identity.token,
+                )
             side_str = _alpaca_status_str(order)
             side_enum = OrderSide.BUY if "buy" in str(order.side).lower() else OrderSide.SELL
             return OrderResult(
