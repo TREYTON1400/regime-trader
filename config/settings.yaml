@@ -37,6 +37,15 @@ broker:
     - SOL/USD
   crypto_allocation_scale: 0.5     # Scale factor applied to crypto vs stock allocation
   timeframe: "1Day"                # Alpaca timeframe string
+  # F17 K1 startup assessment of ACKNOWLEDGED submitted orders (PAPER and
+  # dry run alike; read-only broker lookups; see docs/RUNBOOK.md section 8f).
+  # Owner values. More acknowledged intents than the cap refuses startup
+  # before any read. The deadline is COOPERATIVE: it is checked before each
+  # lookup and never interrupts one in flight, so it is not a startup time
+  # limit. A missing key means these values; null, a bool, a non-number or
+  # a value <= 0 refuses startup. No value disables the assessment.
+  acknowledged_assessment_cap: 100
+  acknowledged_assessment_deadline_seconds: 300
 
 hmm:
   n_candidates: [3, 4, 5, 6, 7]   # Regime counts to evaluate during model selection

@@ -142,6 +142,11 @@ python main.py --mode status   # should report "no snapshot" or show stale times
 > outstanding. Orders are not cancelled on any path. If cleanup keeps logging
 > `SHUTDOWN INCOMPLETE`, read the reason it gives before forcing anything.
 
+> **The next start may refuse (F17 K1).** Every start — paper and dry run alike — reads each
+> order the journal records as acknowledged, and refuses unless every one is dead with a reported
+> fill of exactly zero. An order left working, or one that filled, makes the next start refuse.
+> See §8f.
+
 ---
 
 ## 4. Emergency Procedures
@@ -629,14 +634,100 @@ The authority's revocation reason is one of these two fixed texts:
   so the alert cannot delay the halt. The existing "a cancellation attempt did not prove its target
   order terminal" halt now follows the same revoke-first order.
 
-**Restart does not make it safe.** In-process revocation is not persisted. A restart re-grants
-mutation authority from journal replay **without examining this order**: an ACKNOWLEDGED submission
-does not block startup, and restart containment (K1) is not implemented. Do not restart expecting
-the order to have been checked.
+**Restart does not make it safe.** In-process revocation is not persisted. An ACKNOWLEDGED
+submission still does not block the journal's replay verdict. Startup now also runs the K1
+assessment (§8f), which reads this order and **refuses** the start unless it is dead with a reported
+zero fill. K1 does not adopt, cancel or reconcile the order: a refused start stays refused, and an
+admitted start has proven only that the journal-named orders were dead and unfilled when read.
 
 **No supported procedure clears this.** Stop, preserve the journal and logs, and escalate. Compare
 the broker's open orders and positions with intent before any further trading decision. Do not
 delete, re-provision or edit the journal.
+
+---
+
+## 8f. Startup Refuses: Acknowledged Orders Not Established (F17 K1)
+
+**Status: implemented, not authorised for operational use** (C22 owner acceptance of this text and
+of the refusal vocabulary is pending). This section describes behaviour; it is not approval to
+trade.
+
+**What happens at every start.** After the journal replays SAFE (and after any cancellation pass
+and its fresh replay), and **before** the liquidation policy is declared or any order-capable
+component exists, the bot reads — once each, by exact `client_order_id`, in sorted order — every
+order the journal records as **ACKNOWLEDGED**. This applies to **PAPER and dry run alike**: a dry
+run makes the same broker reads and can refuse. LIVE is refused earlier by the bootstrap.
+
+Startup continues only if **every** read shows the same order (client id and broker UUID), with the
+journal's exact symbol, side, type, time-in-force, quantity and limit price, a simple order with no
+replacement or legs, a dead status (`canceled`, `cancelled`, `expired`, `rejected`) and an
+**explicitly reported** fill of exactly zero. Anything else refuses. The first refusal stops the
+pass.
+
+**What it does not do.** It writes nothing to the journal and sends nothing to the broker: no
+order is cancelled, closed, adopted or cleared, no debt is discharged and no authority is restored.
+It attributes no fill and does not reconcile positions or the account. It sees only orders the
+journal names — manual orders, orders from another process or account, and pre-journal orders are
+never read. A dead read can still be followed by a broker correction.
+
+**The refusal.** `Startup failed: F17 K1 startup refusal: <token> for client_order_id <id> (<n> of
+<m> acknowledged order(s) admitted before the stop, <k> not assessed). Nothing was cancelled,
+closed, adopted, cleared or written. The named order may still be working or filling. No supported
+procedure ends or adopts it: escalate. A restart repeats the same broker reads.`
+
+| Token | Meaning |
+|---|---|
+| `k1_replay_malformed` | The journal replay is not the shape a verified journal has (never treated as "no history") |
+| `k1_mode_mismatch` | The client or the journal is not PAPER |
+| `k1_over_cap` | More acknowledged orders than the cap (default 100); refused before any read |
+| `k1_duplicate_broker_order_id` | Two journal intents name one broker order |
+| `k1_broker_order_id_malformed` | A journal broker id is missing or not a UUID |
+| `k1_prepared_unsupported` | A notional (dollar-amount) intent; no exact quantity to compare |
+| `k1_shutdown_requested` | Ctrl-C / SIGTERM was seen at a lookup boundary |
+| `k1_deadline` | The cooperative deadline (default 300 s) had passed before the next lookup |
+| `k1_lookup_identity_mismatch` | The venue answered about a different order |
+| `k1_lookup_argument_invalid` | The client id was rejected locally |
+| `k1_lookup_exception:<Class>` | The lookup raised; only the exception class is shown |
+| `k1_absent` | The venue says the order does not exist (old orders may no longer be retained) |
+| `k1_inconclusive` / `k1_permanent_failure` | The read established nothing (network, rate limit, credentials) |
+| `k1_unrecognised_outcome` | An outcome this build does not know |
+| `k1_broker_id_mismatch` | The returned broker UUID is not the journal's |
+| `k1_field_conflict:<field>` | symbol, side, type, time_in_force, qty or limit_price differs |
+| `k1_lineage_present` | Not a simple order, or replaced / replacing / with legs |
+| `k1_unknown_status` | A status outside the known list |
+| `k1_working:<status>` | Still working or not final (includes `pending_cancel`, `partially_filled`, `done_for_day`) |
+| `k1_replaced` | Replaced; its successor is not journal-named |
+| `k1_fill_not_reported` | No fill quantity was reported (a shown `0` is not proof) |
+| `k1_fill_unparseable` / `k1_fill_inconsistent` | The reported fill is unusable or contradicts the status |
+| `k1_filled` | The order filled completely |
+| `k1_dead_partial` | The order is dead after a partial fill |
+
+**Filled orders refuse restart, and history only grows.** The journal never closes an acknowledged
+intent, so every start re-reads every acknowledged order ever placed. Consequently, until a
+separately designed and authorised mechanism exists, the next start refuses permanently once:
+any acknowledged order has filled (fully or partially), more acknowledged orders exist than the cap,
+or an old order reads absent. **There is no supported automatic recovery, exemption, retirement or
+bypass.** Do not edit, delete or re-provision the journal, and do not raise the cap to get past a
+refusal. Stop, preserve the journal and logs, and escalate.
+
+**Time and interrupts.** The cap bounds the number of lookups, not the time. The deadline is
+**cooperative**: it is checked before each lookup and never interrupts one in flight. One lookup can
+take many minutes (up to ten retried attempts with back-off and rate-limit waits; a slowly
+trickling response is not bounded). With the bot's signal handlers installed, Ctrl-C and SIGTERM
+only set a flag that is seen at the next lookup boundary; a second Ctrl-C is also only a flag. There
+is no startup time limit. Killing the process is not a routine way to end a slow start; it is safe
+with respect to K1 (K1 writes nothing and the OS releases the journal lock), but it does not make
+the rest of startup transactional.
+
+**Settings** (`broker` in `config/settings.yaml`): `acknowledged_assessment_cap` (100) and
+`acknowledged_assessment_deadline_seconds` (300). A missing key means these values. `null`, a
+true/false value, a non-number, a non-finite number or a value of zero or below **refuses startup**
+rather than falling back. No setting disables the assessment.
+
+**Not certified.** Broker semantics K1 relies on — terminal-status stability, retention of old
+orders, the crypto symbol form returned for orders, the `order_class` value for simple orders, and
+read-after-acknowledgement consistency — are unverified; each fails closed. K1 is containment, not
+order ownership, and does not satisfy the Stage-2 restart-owner requirement.
 
 ---
 

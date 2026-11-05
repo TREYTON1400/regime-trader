@@ -207,6 +207,16 @@ def _safe_runtime_double():
     # as a MagicMock it would be a truthy non-record, which the trip
     # coordinator correctly refuses to restore as a halt.
     runtime.session.replay.accepted_risk_trip = None
+    # F17 K1 (authorized fixture correction): the double's replay is a
+    # WELL-FORMED, EMPTY, PAPER replay -- the shape a verified RESUMED
+    # journal with no acknowledged history has. Left as a MagicMock, K1
+    # correctly refuses it as `k1_replay_malformed` before the phase these
+    # tests exercise. K1's refusal of a malformed replay is pinned in
+    # tests/test_acknowledged_restart_assessment.py.
+    from core.mutation_journal import JournalMode
+    runtime.session.replay.acknowledged = ()
+    runtime.session.replay.intents = {}
+    runtime.session.replay.mode = JournalMode.PAPER
     return runtime
 
 
@@ -228,7 +238,7 @@ class TestStartup:
         @contextlib.contextmanager
         def _cm():
             with (
-                patch("core.alpaca_client.AlpacaClient"),
+                patch("core.alpaca_client.AlpacaClient") as mock_client_cls,
                 patch("core.orchestrator.Path") as mock_path_cls,
                 patch("core.market_data.MarketData"),
                 patch("core.feature_engineering.FeatureEngineer"),
@@ -245,6 +255,9 @@ class TestStartup:
                       return_value=_safe_runtime_double()),
             ):
                 mock_path_cls.return_value.exists.return_value = lock_exists
+                # F17 K1 (authorized fixture correction): the client double
+                # resolves to PAPER, as the bootstrap already requires.
+                mock_client_cls.return_value.is_paper = True
                 mock_strat.return_value.initialize = MagicMock()
                 t = mock_tracker.return_value
                 t.start = t.sync = t.reconcile = MagicMock()
@@ -990,10 +1003,21 @@ class TestLiquidationPolicyDeclarationFailure:
         from core.mutation_journal import JournalMode
         from core.mutation_journal_session import open_journal_session
         from core.mutation_runtime import MutationRuntime
+        # F17 K1 (reviewed fixture correction): production bootstrap only
+        # ever yields a RESUMED session, so the journal is created, closed
+        # and RESUMED -- an empty acknowledged history K1 admits -- and the
+        # node still reaches and pins the declaration failure. A CREATED
+        # session's `replay` is None, which K1 refuses.
+        journal_path = str(tmp_path / "mj" / "j.jsonl")
+        open_journal_session(
+            mode=JournalMode.PAPER, account_id="acct-orc-l2c",
+            base=str(tmp_path), path=journal_path,
+            allow_create=True).close()
         session = open_journal_session(
             mode=JournalMode.PAPER, account_id="acct-orc-l2c",
-            base=str(tmp_path), path=str(tmp_path / "mj" / "j.jsonl"),
-            allow_create=True)
+            base=str(tmp_path), path=journal_path, allow_create=False)
+        assert session.replay is not None
+        assert session.replay.acknowledged == ()
         runtime = MutationRuntime(session=session)
         runtime.liquidation_authorizer.declare_execution_policy(dry_run=False)
         orchestrator._dry_run = True

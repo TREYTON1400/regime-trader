@@ -1780,7 +1780,13 @@ class _Verdict:
 
 class _Session:
     def __init__(self):
-        self.replay = object()
+        # F17 K1 (reviewed fixture correction): a well-formed, empty PAPER
+        # replay. K1 refuses a malformed replay, so `object()` would stop
+        # startup before the loop behaviour these tests pin.
+        from types import SimpleNamespace
+        from core.mutation_journal import JournalMode
+        self.replay = SimpleNamespace(
+            acknowledged=(), intents={}, mode=JournalMode.PAPER)
         self.writer = object()
 
 
@@ -1837,8 +1843,12 @@ class TestStartupLoopBehaviour:
         orch._mutation_bootstrap_attempted = False
         orch._mutation_runtime = None
 
+        # F17 K1 (authorized fixture correction): a client that resolves to
+        # PAPER, which K1 re-checks. Nothing else on it is reachable.
+        from types import SimpleNamespace
         monkeypatch.setattr(AC, "AlpacaClient",
-                            lambda *a, **k: object(), raising=True)
+                            lambda *a, **k: SimpleNamespace(is_paper=True),
+                            raising=True)
 
         class _NoLock:
             def __init__(self, *a, **k):

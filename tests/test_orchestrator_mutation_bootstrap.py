@@ -1168,3 +1168,480 @@ class TestStructuralIsolation:
         assert len(calls) == 1
         assert [k.arg for k in calls[0].keywords] == ["client"]
         assert calls[0].args == []
+
+
+# ===========================================================================
+# F17 K1  ACKNOWLEDGED-ORDER ASSESSMENT AT STARTUP (add-only; real journals)
+# ===========================================================================
+
+def _k1_seed_acknowledged(n, account_id=ACCOUNT_A):
+    """
+    A real journal at the default path holding *n* ACKNOWLEDGED intents
+    (PREPARED -> ACKNOWLEDGED, LIMIT 10 @ 100.05). Returns
+    [(client_order_id, broker_order_id)] in sorted cid order.
+    """
+    import datetime as dt
+
+    from core.mutation_journal_record import (
+        JournalOrderType, JournalSide, JournalState, JournalTimeInForce,
+        new_prepared_record, new_transition_record,
+    )
+    from core.order_intent import IntentKind, new_intent
+
+    now = dt.datetime(2026, 11, 4, 15, tzinfo=dt.timezone.utc)
+    out = []
+    session = open_journal_session(mode=JournalMode.PAPER,
+                                   account_id=account_id, allow_create=True)
+    try:
+        w = session.writer
+        for i in range(1, n + 1):
+            rec = new_prepared_record(
+                new_intent("c0ffee00-0000-4000-8000-%012d" % i,
+                           IntentKind.ENTRY, 1),
+                symbol="SPY", side=JournalSide.BUY,
+                order_type=JournalOrderType.LIMIT,
+                time_in_force=JournalTimeInForce.DAY, created_at=now,
+                seq=w.next_seq, qty=10.0, limit_price=100.05)
+            w.append_prepared(rec)
+            broker_id = "d0000000-1111-4222-8333-%012d" % i
+            w.append_transition(new_transition_record(
+                client_order_id=rec.client_order_id, seq=w.next_seq,
+                prev_state=JournalState.PREPARED,
+                state=JournalState.ACKNOWLEDGED, transition_at=now,
+                broker_order_id=broker_id))
+            out.append((rec.client_order_id, broker_id))
+    finally:
+        session.close()
+    return sorted(out)
+
+
+def _k1_evidence(cid, broker_id, *, status="canceled", filled_qty=0.0):
+    from core.alpaca_client import OrderEvidenceResult, OrderLookupOutcome
+    return OrderEvidenceResult(
+        outcome=OrderLookupOutcome.FOUND, client_order_id=cid,
+        order={"id": broker_id, "client_order_id": cid, "symbol": "SPY",
+               "side": "buy", "type": "limit", "qty": 10.0,
+               "filled_qty": filled_qty, "limit_price": 100.05,
+               "status": status, "time_in_force": "day"},
+        filled_qty_present=True, order_class="simple", replaces=None,
+        replaced_by=None, legs_present=False)
+
+
+class _K1Client(_Client):
+    """`_Client` plus the ONE read K1 may make. Records every call."""
+
+    def __init__(self, answers=None, *, paper=True, on_call=None):
+        super().__init__(paper=paper)
+        self.answers = dict(answers or {})
+        self.lookups = []
+        self._on_call = on_call
+
+    def lookup_order_evidence_by_client_order_id(self, cid):
+        self.lookups.append(cid)
+        if self._on_call is not None:
+            self._on_call(cid)
+        answer = self.answers[cid]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def _k1_journal_bytes():
+    return pathlib.Path(default_journal_path(JournalMode.PAPER)).read_bytes()
+
+
+class TestAcknowledgedAssessmentAtStartup:
+    """
+    F17 K1 wired into the REAL `_startup` over REAL journals: the assessment
+    runs on the final SAFE replay, before the liquidation policy is declared
+    and before any component exists; a refusal leaves through the existing
+    cleanup boundary and releases the lock; nothing is written.
+    """
+
+    def _trace(self, monkeypatch, trace, *, journal_bytes=None):
+        real_assess = O.assess_acknowledged_orders
+        real_declare = Orchestrator._declare_liquidation_policy
+
+        def _assess(**kw):
+            trace.append("k1")
+            if journal_bytes is not None:
+                journal_bytes.append(_k1_journal_bytes())
+            try:
+                return real_assess(**kw)
+            finally:
+                if journal_bytes is not None:
+                    journal_bytes.append(_k1_journal_bytes())
+
+        def _declare(self):
+            trace.append("declare")
+            return real_declare(self)
+
+        def _components(self):
+            trace.append("components")
+            if journal_bytes is not None:
+                journal_bytes.append(_k1_journal_bytes())
+
+        monkeypatch.setattr(O, "assess_acknowledged_orders", _assess)
+        monkeypatch.setattr(Orchestrator, "_declare_liquidation_policy",
+                            _declare)
+        monkeypatch.setattr(Orchestrator, "_startup_components", _components)
+
+    def _assert_nothing_built(self, orc):
+        assert orc._mutation_runtime is None
+        assert orc.order_executor is None
+        assert orc._risk_worker is None
+        assert orc.tracker is None
+        assert orc.market_data is None
+        assert orc._components_initialized is False
+
+    # --- admission ----------------------------------------------------------
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_k1_01_admission_orders_k1_then_declare_then_components(
+            self, journal_cwd, monkeypatch, dry_run):
+        """KD-6 (a): dry run and non-dry run both read, exactly once per ACK."""
+        seeded = _k1_seed_acknowledged(3)
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        trace = []
+        self._trace(monkeypatch, trace)
+        orc = _orc(monkeypatch, dry_run=dry_run, client=client)
+        orc._startup()
+        try:
+            assert trace == ["k1", "declare", "components"], trace
+            assert client.lookups == [c for c, _ in seeded]
+            assert (orc._mutation_runtime.liquidation_authorizer
+                    is not None)
+        finally:
+            orc._release_mutation_runtime()
+
+    def test_k1_02_an_empty_history_proceeds_with_zero_reads(
+            self, journal_cwd, monkeypatch):
+        _seed()
+        client = _K1Client()
+        trace = []
+        self._trace(monkeypatch, trace)
+        orc = _orc(monkeypatch, client=client)
+        orc._startup()
+        try:
+            assert trace == ["k1", "declare", "components"]
+            assert client.lookups == []
+        finally:
+            orc._release_mutation_runtime()
+
+    def test_k1_03_the_assessment_sees_the_held_sessions_replay(
+            self, journal_cwd, monkeypatch):
+        seeded = _k1_seed_acknowledged(1)
+        seen = []
+        real = O.assess_acknowledged_orders
+        monkeypatch.setattr(O, "assess_acknowledged_orders",
+                            lambda **kw: (seen.append(kw), real(**kw))[1])
+        monkeypatch.setattr(Orchestrator, "_startup_components",
+                            lambda self: None)
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        orc = _orc(monkeypatch, client=client)
+        orc._startup()
+        try:
+            assert len(seen) == 1
+            assert seen[0]["replay"] is orc._mutation_runtime.session.replay
+            assert seen[0]["client"] is client
+            assert (seen[0]["cap"], seen[0]["deadline_seconds"]) == (100,
+                                                                     300.0)
+            assert "writer" not in seen[0] and "runtime" not in seen[0]
+        finally:
+            orc._release_mutation_runtime()
+
+    # --- refusal: nothing built, lock released, epoch consumed --------------
+
+    @pytest.mark.parametrize("status,filled,token", [
+        ("new", 0.0, "k1_working:new"),
+        ("filled", 10.0, "k1_filled"),
+        ("canceled", 4.0, "k1_dead_partial"),
+        ("pending_cancel", 0.0, "k1_working:pending_cancel"),
+    ])
+    def test_k1_04_a_refusal_builds_nothing_and_releases_the_lock(
+            self, journal_cwd, monkeypatch, status, filled, token):
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(2)
+        answers = {c: _k1_evidence(c, b) for c, b in seeded}
+        last_cid, last_bid = seeded[-1]
+        answers[last_cid] = _k1_evidence(last_cid, last_bid, status=status,
+                                         filled_qty=filled)
+        client = _K1Client(answers)
+        trace = []
+        self._trace(monkeypatch, trace)
+        orc = _orc(monkeypatch, client=client)
+        with pytest.raises(AcknowledgedOrderAssessmentRefused) as info:
+            orc._startup()
+        assert info.value.report.token == token
+        assert info.value.report.client_order_id == last_cid
+        assert trace == ["k1"], "no declaration, no component"
+        self._assert_nothing_built(orc)
+        assert _reopen(), "the flock must be released"
+        assert client.lookups == [c for c, _ in seeded]
+        with pytest.raises(RuntimeError, match="already attempted"):
+            orc._startup()
+        assert trace == ["k1"] and len(client.lookups) == 2
+
+    def test_k1_05_a_refusal_writes_nothing(self, journal_cwd, monkeypatch):
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(2)
+        before = _k1_journal_bytes()
+        client = _K1Client({c: _k1_evidence(c, b, status="accepted")
+                            for c, b in seeded})
+        snapshots = []
+        self._trace(monkeypatch, [], journal_bytes=snapshots)
+        orc = _orc(monkeypatch, client=client)
+        with pytest.raises(AcknowledgedOrderAssessmentRefused):
+            orc._startup()
+        assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
+        assert _k1_journal_bytes() == before
+
+    def test_k1_06_an_admission_writes_nothing_up_to_the_components(
+            self, journal_cwd, monkeypatch):
+        seeded = _k1_seed_acknowledged(2)
+        before = _k1_journal_bytes()
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        snapshots = []
+        self._trace(monkeypatch, [], journal_bytes=snapshots)
+        orc = _orc(monkeypatch, client=client)
+        orc._startup()
+        try:
+            assert len(snapshots) == 3
+            assert snapshots[0] == snapshots[1] == snapshots[2] == before
+        finally:
+            orc._release_mutation_runtime()
+
+    @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])
+    def test_k1_07_a_base_exception_in_a_lookup_releases_and_propagates(
+            self, journal_cwd, monkeypatch, exc_type):
+        seeded = _k1_seed_acknowledged(1)
+        raised = exc_type()
+        client = _K1Client({seeded[0][0]: raised})
+        trace = []
+        self._trace(monkeypatch, trace)
+        orc = _orc(monkeypatch, client=client)
+        with pytest.raises(exc_type) as info:
+            orc._startup()
+        assert info.value is raised
+        assert trace == ["k1"]
+        self._assert_nothing_built(orc)
+        assert _reopen()
+
+    def test_k1_08_the_shutdown_flag_refuses_before_the_first_read(
+            self, journal_cwd, monkeypatch):
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(2)
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        orc = _orc(monkeypatch, client=client)
+        orc._shutdown_requested = True
+        monkeypatch.setattr(Orchestrator, "_startup_components",
+                            lambda self: pytest.fail("components started"))
+        with pytest.raises(AcknowledgedOrderAssessmentRefused) as info:
+            orc._startup()
+        assert info.value.report.token == "k1_shutdown_requested"
+        assert client.lookups == []
+        assert _reopen()
+
+    def test_k1_09_a_request_during_a_lookup_is_seen_at_the_next_boundary(
+            self, journal_cwd, monkeypatch):
+        """Ctrl-C under the installed handlers only sets the flag: the read
+        in flight completes; the NEXT boundary refuses."""
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(3)
+        holder = {}
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded},
+                           on_call=lambda cid: holder["orc"].request_shutdown())
+        orc = _orc(monkeypatch, client=client)
+        holder["orc"] = orc
+        monkeypatch.setattr(Orchestrator, "_startup_components",
+                            lambda self: pytest.fail("components started"))
+        with pytest.raises(AcknowledgedOrderAssessmentRefused) as info:
+            orc._startup()
+        assert info.value.report.token == "k1_shutdown_requested"
+        assert len(client.lookups) == 1
+        assert info.value.report.admitted_count == 1
+        assert _reopen()
+
+    def test_k1_10_the_cap_refuses_before_any_read(self, journal_cwd,
+                                                   monkeypatch):
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(3)
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        orc = _orc(monkeypatch, client=client)
+        orc.config = dict(_CONFIG, broker=dict(
+            _CONFIG["broker"], acknowledged_assessment_cap=2))
+        with pytest.raises(AcknowledgedOrderAssessmentRefused) as info:
+            orc._startup()
+        assert info.value.report.token == "k1_over_cap"
+        assert client.lookups == []
+        assert _reopen()
+
+    def test_k1_11_the_deadline_is_checked_before_each_lookup(
+            self, journal_cwd, monkeypatch):
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(3)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(O.time, "monotonic", lambda: clock["t"])
+        client = _K1Client(
+            {c: _k1_evidence(c, b) for c, b in seeded},
+            on_call=lambda cid: clock.__setitem__("t", clock["t"] + 200.0))
+        orc = _orc(monkeypatch, client=client)
+        with pytest.raises(AcknowledgedOrderAssessmentRefused) as info:
+            orc._startup()
+        assert info.value.report.token == "k1_deadline"
+        assert len(client.lookups) == 2, "300 s owner deadline: 0, 200, 400"
+        assert _reopen()
+
+    # --- settings: missing means the owner value; invalid refuses -----------
+
+    def test_k1_12_missing_settings_keys_use_the_owner_cap(self, journal_cwd,
+                                                           monkeypatch):
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        assert "acknowledged_assessment_cap" not in _CONFIG["broker"]
+        seeded = _k1_seed_acknowledged(101)
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        orc = _orc(monkeypatch, client=client)
+        with pytest.raises(AcknowledgedOrderAssessmentRefused) as info:
+            orc._startup()
+        assert info.value.report.token == "k1_over_cap"
+        assert client.lookups == []
+        assert _reopen()
+
+    @pytest.mark.parametrize("key,value", [
+        ("acknowledged_assessment_cap", None),
+        ("acknowledged_assessment_cap", True),
+        ("acknowledged_assessment_cap", 0),
+        ("acknowledged_assessment_cap", "100"),
+        ("acknowledged_assessment_deadline_seconds", None),
+        ("acknowledged_assessment_deadline_seconds", False),
+        ("acknowledged_assessment_deadline_seconds", float("nan")),
+        ("acknowledged_assessment_deadline_seconds", float("inf")),
+        ("acknowledged_assessment_deadline_seconds", -1),
+    ])
+    def test_k1_13_an_invalid_setting_refuses_before_any_read(
+            self, journal_cwd, monkeypatch, key, value):
+        seeded = _k1_seed_acknowledged(1)
+        client = _K1Client({c: _k1_evidence(c, b) for c, b in seeded})
+        orc = _orc(monkeypatch, client=client)
+        orc.config = dict(_CONFIG, broker=dict(_CONFIG["broker"],
+                                               **{key: value}))
+        monkeypatch.setattr(Orchestrator, "_startup_components",
+                            lambda self: pytest.fail("components started"))
+        with pytest.raises(ValueError):
+            orc._startup()
+        assert client.lookups == []
+        self._assert_nothing_built(orc)
+        assert _reopen()
+
+    # --- modes ----------------------------------------------------------------
+
+    def test_k1_14_live_is_refused_before_any_k1_read(self, journal_cwd,
+                                                      monkeypatch):
+        _k1_seed_acknowledged(1)
+        client = _K1Client(paper=False)
+        orc = _orc(monkeypatch, client=client)
+        calls = []
+        monkeypatch.setattr(O, "assess_acknowledged_orders",
+                            lambda **kw: calls.append(kw))
+        with pytest.raises(RuntimeError, match="did not resolve to PAPER"):
+            orc._startup()
+        assert calls == [], "LIVE never reaches K1"
+        assert client.lookups == []
+        assert orc._mutation_runtime is None
+
+    def test_k1_15_run_live_logs_the_refusal_as_a_startup_failure(
+            self, journal_cwd, monkeypatch, caplog):
+        import logging
+
+        from core.acknowledged_restart_assessment import (
+            AcknowledgedOrderAssessmentRefused)
+        seeded = _k1_seed_acknowledged(1)
+        client = _K1Client({seeded[0][0]: _k1_evidence(
+            *seeded[0], status="filled", filled_qty=10.0)})
+        orc = _orc(monkeypatch, client=client)
+        with caplog.at_level(logging.CRITICAL, logger=O.logger.name):
+            with pytest.raises(AcknowledgedOrderAssessmentRefused):
+                orc.run_live(dry_run=True, show_dashboard=False)
+        assert any("Startup failed" in r.getMessage() and "k1_filled"
+                   in r.getMessage() for r in caplog.records)
+        assert _reopen()
+
+    # --- the cancel pass runs first; K1 sees the FRESH replay ------------------
+
+    def test_k1_16_after_a_cancel_pass_k1_runs_once_on_the_fresh_replay(
+            self, monkeypatch):
+        from types import SimpleNamespace
+
+        replays = [SimpleNamespace(acknowledged=(), intents={},
+                                   mode=JournalMode.PAPER) for _ in range(2)]
+        verdicts = [
+            SimpleNamespace(eligibility=ReplayEligibility.RECONCILIATION_REQUIRED,
+                            blocking_cancel_ids=("c1",),
+                            blocking_client_order_ids=(),
+                            blocking_liquidation_attempt_ids=()),
+            SimpleNamespace(eligibility=ReplayEligibility.SAFE_TO_MUTATE,
+                            blocking_cancel_ids=(),
+                            blocking_client_order_ids=(),
+                            blocking_liquidation_attempt_ids=()),
+        ]
+        trace, seen = [], []
+
+        class _Auth:
+            def declare_execution_policy(self, *, dry_run):
+                trace.append("declare")
+
+        def _bootstrap(*, client):
+            i = len([e for e in trace if e.startswith("bootstrap")])
+            trace.append("bootstrap%d" % (i + 1))
+            return SimpleNamespace(
+                replay_verdict=verdicts[i],
+                session=SimpleNamespace(replay=replays[i], writer=object()),
+                liquidation_authorizer=_Auth())
+
+        real = O.assess_acknowledged_orders
+        monkeypatch.setattr(O, "bootstrap_mutation_runtime", _bootstrap)
+        monkeypatch.setattr(O, "reconcile_cancellation_debt",
+                            lambda **kw: trace.append("reconcile") or True)
+        monkeypatch.setattr(O, "assess_acknowledged_orders",
+                            lambda **kw: (trace.append("k1"),
+                                          seen.append(kw["replay"]),
+                                          real(**kw))[2])
+        orc = _orc(monkeypatch, client=_K1Client())
+        monkeypatch.setattr(orc, "_release_mutation_runtime",
+                            lambda: trace.append("release"), raising=False)
+        monkeypatch.setattr(Orchestrator, "_startup_components",
+                            lambda self: trace.append("components"))
+        orc._startup()
+        assert trace == ["bootstrap1", "reconcile", "release", "bootstrap2",
+                         "k1", "declare", "components"], trace
+        assert seen == [replays[1]] and seen[0] is replays[1]
+
+    # --- no bypass ------------------------------------------------------------
+
+    def test_k1_17_startup_is_the_only_path_to_the_components(self):
+        tree = ast.parse(_code_only("core/orchestrator.py"))
+        cls = [n for n in tree.body if isinstance(n, ast.ClassDef)
+               and n.name == "Orchestrator"][0]
+        to_components = [m.name for m in cls.body
+                         if isinstance(m, ast.FunctionDef)
+                         and "self._startup_components()" in ast.unparse(m)]
+        assert to_components == ["_startup"]
+        to_k1 = [m.name for m in cls.body if isinstance(m, ast.FunctionDef)
+                 and "self._assess_acknowledged_orders()" in ast.unparse(m)]
+        assert to_k1 == ["_startup"]
+        startup = [m for m in cls.body if isinstance(m, ast.FunctionDef)
+                   and m.name == "_startup"][0]
+        src = ast.unparse(startup)
+        assert src.count("self._assess_acknowledged_orders()") == 1
+        assert (src.index("self._assess_acknowledged_orders()")
+                < src.index("self._declare_liquidation_policy()")
+                < src.index("self._startup_components()"))
+        assert (src.rindex("bootstrap_mutation_runtime")
+                < src.index("self._assess_acknowledged_orders()"))

@@ -1477,11 +1477,72 @@ created beside it. The containment is **in-process only** and has two layers.
 
 ### What it does not do
 
-- **Restart (K1).** Revocation is not persisted. An ACKNOWLEDGED submission does not block startup,
-  so a restart re-grants authority from replay without examining the order. K1 is not implemented.
+- **Restart (K1).** Revocation is not persisted, and an ACKNOWLEDGED submission still does not block
+  the replay verdict. The separate K1 startup assessment (below) reads such orders and refuses the
+  start unless each is dead with a reported zero fill; it is refusal-only containment, not an owner.
 - **Fill accounting on FILLED paths (RC-2).** `_finalize_fill`'s own re-read is unchanged.
 - **The order itself.** The order that triggered containment may still fill at the venue.
 - **Stage-2 release** and operational authorisation are separate and unauthorised.
+
+---
+
+## Restart Containment: Acknowledged-Order Assessment (F17 K1)
+
+`core/acknowledged_restart_assessment.py`, called once from `Orchestrator._assess_acknowledged_orders`.
+Refusal-only containment: it is **not** an order owner and grants nothing.
+
+**Startup sequence (`Orchestrator._startup`).**
+
+1. Broker client constructed (health check); `trading_halted.lock` refusal; market hours (non-dry-run).
+2. The bootstrap epoch is consumed; `bootstrap_mutation_runtime` resumes the journal under its
+   exclusive `flock`. The runtime constructs `MutationAuthority` / `MutationLeaseManager` iff SAFE
+   (unchanged). Cancellation debt gets one read-only pass, a release and a fresh replay from disk.
+3. Inside the single guarded block (`except BaseException` → `_release_mutation_runtime()`):
+   1. **K1** — `_assess_acknowledged_orders()`, the first statement;
+   2. `_declare_liquidation_policy()`;
+   3. `_startup_components()` — risk worker, tracker, `OrderExecutor` (the first consumer of the
+      lease manager), worker/tracker start.
+4. `run_live` then starts the dashboard and bar streams.
+
+The authority object already exists when K1 runs, but no mutation-capable consumer can reach it
+until step 3.3; a K1 refusal releases the runtime with that authority unused. Replay, the gate and
+the meaning of SAFE are unchanged: K1 is an **additional** startup requirement, in every mode
+including dry run. LIVE is refused earlier by the bootstrap; K1 re-checks PAPER on the client and
+the journal header.
+
+**What it reads.** Exactly `replay.acknowledged` (sorted), from the held session's in-memory replay —
+no second session and no lock handoff. Pre-read checks with zero broker reads: malformed replay,
+non-PAPER, over the cap (100), duplicate broker ids, malformed broker ids, notional intents. Then one
+`AlpacaClient.lookup_order_evidence_by_client_order_id` per intent (the additive evidence read,
+which keeps `filled_qty_present` and the lineage facts). No retry at K1 level; the first refusal
+stops the pass.
+
+**What admits.** Only `dead_zero_fill`: same client id and canonical broker UUID, exact
+symbol/side/type/time-in-force/qty/limit price, a simple order with no replacement or legs, a dead
+status, and an explicitly reported fill of exactly zero. Working, `pending_cancel`, replaced, filled,
+dead-partial, absent, inconclusive, unknown and malformed evidence all refuse (closed literal status
+and token vocabularies; owner policy KD-3 (b)).
+
+**Guarantees.** The module imports only `core.alpaca_client` and the standard library, receives no
+runtime, writer, lease or authority, and its only client call is the evidence lookup: zero journal
+writes, zero broker mutations. A refusal raises `AcknowledgedOrderAssessmentRefused` (a
+`RuntimeError`) carrying a bounded report with the exception class name only, never broker text.
+
+**Limits.**
+- **Cooperative deadline only.** The 300 s deadline and the shutdown flag are checked before each
+  lookup. A lookup in flight runs under the client's retry policy (up to ten attempts, back-off,
+  rate-limit waits; a trickled response is unbounded) and is not interrupted. No startup time bound
+  and no Ctrl-C responsiveness beyond the next boundary is provided.
+- **History only grows.** No production writer closes an acknowledged intent, so every start
+  re-reads lifetime history. A filled or partially filled order, more acknowledged orders than the
+  cap, or an old order read as absent makes every later start refuse. There is no exemption,
+  retirement or bypass (K2 is not designed).
+- **Coverage.** Orders the journal does not name (manual, other process/account, pre-journal) are
+  never read; no open-orders listing is used. A terminal read is not account or position
+  reconciliation and attributes no fill. Terminal-status stability, retention and several broker
+  field forms are unverified and fail closed.
+- **Not Stage 2.** K1 does not satisfy the restart-owner requirement; Stage-2 release and
+  operational use remain unauthorised.
 
 ---
 

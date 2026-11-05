@@ -505,7 +505,11 @@ class TestOrchestratorDeclaration:
                            for s in t.body)]
         assert len(guarded) == 1
         body = [ast.unparse(s) for s in guarded[0].body]
-        assert body == ["self._declare_liquidation_policy()",
+        # F17 K1 (reviewed intentional pin change): the read-only
+        # acknowledged-order assessment is the first statement, still
+        # before the one declaration and any component.
+        assert body == ["self._assess_acknowledged_orders()",
+                        "self._declare_liquidation_policy()",
                         "self._startup_components()"], body
         sites = [n.lineno for n in ast.walk(tree)
                  if isinstance(n, ast.Call)

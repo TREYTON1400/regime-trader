@@ -34,6 +34,10 @@ from core.data_freshness import (
     latest_bar_timestamp,
     regime_asof_from_state,
 )
+from core.acknowledged_restart_assessment import (
+    assess_acknowledged_orders,
+    assessment_limits_from_settings,
+)
 from core.cancel_reconciler import reconcile_cancellation_debt
 from core.liquidation_boundary import LiquidationRuntimeBusyError
 from core.mutation_bootstrap import bootstrap_mutation_runtime
@@ -558,12 +562,59 @@ class Orchestrator:
         # would otherwise hold the flock for the life of the process and
         # make the next start refuse with a lock conflict that describes
         # nothing about what actually went wrong.
+        #
+        # F17 K1 IS THE FIRST STATEMENT. The read-only acknowledged-order
+        # assessment runs on the FINAL SAFE replay (after any cancel pass
+        # and its fresh replay) and before the liquidation policy is
+        # declared or any mutation-capable component exists. Its refusal
+        # leaves through this same boundary, so the runtime -- and the
+        # authority object it already holds, never handed to a consumer --
+        # is released unused.
         try:
+            self._assess_acknowledged_orders()
             self._declare_liquidation_policy()
             self._startup_components()
         except BaseException:
             self._release_mutation_runtime()
             raise
+
+    def _assess_acknowledged_orders(self) -> None:
+        """
+        F17 K1: refuse startup unless every journal-ACKNOWLEDGED order reads
+        as dead with an explicitly reported zero fill.
+
+        THE ONLY CALLER IS `_startup`, as the first statement of its guarded
+        block. K1 receives the held session's in-memory replay and the
+        broker client -- never the runtime, writer, lease manager or
+        authority -- so it can neither write the journal nor reach a
+        mutation. It runs in EVERY mode, dry run included (KD-6 (a)): a dry
+        run therefore makes these broker reads too, and can refuse.
+
+        COOPERATIVE STOP ONLY. `_shutdown_requested` and the deadline are
+        checked before each lookup. A lookup in flight is not interrupted
+        by either, and with the process signal handlers installed Ctrl-C
+        only sets that flag. No startup time limit is promised.
+
+        Settings: `broker.acknowledged_assessment_cap` and
+        `broker.acknowledged_assessment_deadline_seconds`. An ABSENT key
+        means the owner value (100; 300 s); a present but invalid value
+        refuses startup. No setting disables the assessment.
+
+        Raises:
+            ValueError: a configured limit is invalid (before any read).
+            AcknowledgedOrderAssessmentRefused: K1 refused startup.
+        """
+        cap, deadline = assessment_limits_from_settings(
+            self.config.get("broker", {}))
+        report = assess_acknowledged_orders(
+            replay=self._mutation_runtime.session.replay,
+            client=self.client,
+            cap=cap,
+            deadline_seconds=deadline,
+            monotonic=time.monotonic,
+            stop_requested=lambda: self._shutdown_requested is not False,
+        )
+        logger.warning("%s (dry_run=%s)", report.describe(), self._dry_run)
 
     def _declare_liquidation_policy(self) -> None:
         """
