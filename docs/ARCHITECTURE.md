@@ -1480,9 +1480,136 @@ created beside it. The containment is **in-process only** and has two layers.
 - **Restart (K1).** Revocation is not persisted, and an ACKNOWLEDGED submission still does not block
   the replay verdict. The separate K1 startup assessment (below) reads such orders and refuses the
   start unless each is dead with a reported zero fill; it is refusal-only containment, not an owner.
-- **Fill accounting on FILLED paths (RC-2).** `_finalize_fill`'s own re-read is unchanged.
 - **The order itself.** The order that triggered containment may still fill at the venue.
 - **Stage-2 release** and operational authorisation are separate and unauthorised.
+
+### Fill accounting on FILLED paths (RC-2, `_finalize_fill`)
+
+`_finalize_fill` is the only place a FILLED outcome is accounted for. It is called from four sites,
+each inside an RC-1 post-acknowledgement region: F-1 (poll saw FILLED), F-2 (reconciliation proved
+the order already filled), F-3 (bounded BUY retry), F-4 (market SELL retry). Production finalizes
+each record at most once; a retry finalizes the **same** `OrderRecord` object as the original.
+
+**Evidence — all from ONE identity-checked broker read** (`get_order_by_id(alpaca_id)`, no retry):
+
+| Check | Requirement | On failure |
+|---|---|---|
+| E-0 | the read returns | Unproven `finalize_read_unreadable:<Class>` |
+| E-1 | `_order_identity_class` is `MATCH` (broker id) | Unproven `finalize_read_identity_<CLASS>` |
+| E-2 | status (enum `.value` or `str`) is `filled` | Unproven `fill_status_not_filled` |
+| E-3 / E-4 | `filled_qty` ≥ 0 and `qty` > 0 parse under the strict grammar | Unproven `fill_qty_invalid` / `order_qty_invalid` |
+| E-5 | `filled_qty == qty` exactly (Decimal) | Unproven `fill_qty_inconsistent` |
+| E-6 | `filled_avg_price` parses, > 0, finite as float | Unproven `fill_price_invalid` |
+| E-P | `prior_filled` parses, ≥ 0 | Unproven `prior_qty_invalid` |
+| E-A | `prior + filled` is exact (100 digits) and finite as float | Unproven `aggregate_qty_unrepresentable` |
+| E-S | the submitted quantity is an exact finite `float` > 0 | Quantity-mismatch `submitted_qty_invalid` |
+| E-7 | `qty == Decimal(float.__repr__(submitted))` | Quantity-mismatch `fill_qty_mismatch` |
+
+**Strict grammar (`_exact_quantity`).** A `str` must match `\A[0-9]+(?:\.[0-9]+)?\Z`; an exact `int` is
+taken as is; an exact finite `float` as the decimal text of its repr. Whitespace, signs, exponents,
+underscores, non-ASCII digits, `"10."`, `".5"`, `"NaN"`, `"Infinity"`, `bool`, `Decimal`, numpy
+scalars and mocks are not evidence.
+
+**Exact quantity binding.** Requested = what the strategy asked for; submitted = the `qty` attribute of
+the request object that was drift-checked and sent (F-4: the in-lease clamped quantity); returned =
+the read's `qty`. The returned quantity must equal the submitted one exactly as decimals — no
+tolerance, no rounding, no direction. Any difference (including venue-side normalisation) is the
+Quantity-mismatch outcome. Direct calls without `submitted_qty` exist only in tests.
+
+**Outcomes.**
+
+| Outcome | Revoke | Publication (one call, `status` last) | Status | Trade log | Alert | `success` |
+|---|---|---|---|---|---|---|
+| Proven | no | `filled_qty, filled_avg_price, filled_at, status` | `FILLED` | once | no | True |
+| Quantity-mismatch | **first** | `filled_qty, filled_avg_price, filled_at, error, status` | `FILLED` (broker-reported) | once, `qty_basis="broker_reported_mismatch"`, `submitted_qty` | yes, exact text | False |
+| Unproven | **first**, then diagnostics | `error, status` | `PENDING` | never | yes | False |
+| Second caller | no | none | unchanged | never | only if the attempt is in progress or failed | False |
+
+Unproven is revoke → diagnostics → one publication, so a diagnostics failure is carried in the same
+publication (`_DIAGNOSTICS_INCOMPLETE`). Mismatch incidents print exact decimal text (`submitted 10.0,
+returned 10.000000001`), never `:g`-rounded. Nothing in finalize cancels, retries, resends, takes the
+mutation lease or restores authority; the revocation reason is the caller's existing constant.
+
+**Pricing (Rule TP: a published price describes exactly the quantity it is paired with).**
+- **T-2.** Reconciliation keeps the original leg's price only when the same read's `filled_avg_price`
+  parses under the strict grammar, is > 0 and finite, **and** its `filled_qty` parses under the strict
+  grammar and equals the recorded `filled` exactly as `Decimal(float.__repr__(filled))` (G-1(a)).
+  Otherwise the price stays `0.0`. When both legs are proven the retry finalization publishes the VWAP.
+- **T-1 fallback.** If either leg's price is not proven: the record shows `filled_qty = q₁ + q₂` with
+  `filled_avg_price = 0.0`, meaning "aggregate price not proven" (zero-as-unknown on a `FILLED`
+  record); the trade-log line is the retry leg only (`q₂ @ p₂`, `price_basis="retry_leg"`,
+  `aggregate_qty`, `prior_qty`); the message ends `"; aggregate price not proven"`. The dashboard's
+  entry price is then the retry-leg price, not the position VWAP, and recent trades show only `q₂`.
+  Accepted RC-2 presentation limitation.
+
+**Exact arithmetic.** Quantities and prices are `Decimal`. The aggregate is `prior + filled` in a
+100-digit context with `Inexact` trapped; the VWAP numerator and denominator are exact and the
+quotient is rounded once to 50 significant digits (half-even). Every operation uses a **fresh copy**
+of a module template context (`_EXACT_CTX`, `_QUOT_CTX`), so no thread shares a context or its sticky
+flags. Record fields stay `float`: `float(Decimal)` is the nearest double. The published VWAP is
+faithfully rounded (one of the two doubles adjacent to the exact quotient; error < 1 ulp) and equals
+the correctly rounded double except when the exact quotient lies within 10⁻⁵⁰ relative of a binary64
+rounding midpoint. Binary64 rounding of published values is retained for compatibility.
+
+**Finalization lifecycle.** Each executor holds `_finalize_claim_lock` (a plain `threading.Lock`) and
+`_finalize_claims`, keyed by `id(record)`. Under the lock, with only dict operations, a caller inserts
+a `_FinalizeClaim` (strong record reference, `phase`, `failed`) if none exists and the record is not
+already decided (`FILLED`, or `PENDING` with `fill_unaccounted:`). Insertion is the commitment:
+finalization is **at most once after claim commitment** — no other call in this process will read,
+publish, revoke or log for that record. A claim-allocation failure before insertion leaves no claim
+and nothing read or published. Claims are **never removed**, so any failed attempt is terminal for the
+record. Phases (`claimed`, `reading`, `revoking`, `diagnosing`, `publishing`, `published`, `logging`,
+`reporting`, `done`) and the `failed` flag are diagnostic only.
+
+| Failure (phase) | Authority | Record | Trade log |
+|---|---|---|---|
+| interrupt in the read (`reading`) | the RC-1 region revokes | unchanged (`SUBMITTED`) | none |
+| revocation raises / interrupted before `revoke()` starts (`revoking`) | refused loudly / may stay `ALLOWED` (AUTH-1 U1; the region's revoke is the backstop) | unchanged | none |
+| diagnostics `Exception` / interrupt (`diagnosing`) | revoked | one `PENDING` publication with `_DIAGNOSTICS_INCOMPLETE` / unchanged | none |
+| publication raises (`publishing`) | Proven: region revokes; others already revoked | **partial**: earlier fields applied, `status` unchanged | none |
+| interrupt after publication (`published`) | region revokes | complete | **none, ever** |
+| `log_trade` `Exception` / interrupt (`logging`) | unchanged / region revokes | complete | attempted once, never re-attempted |
+| mismatch incident fails (`reporting`) | revoked | complete | once |
+
+**One attempt is not complete or atomic accounting.** A failed attempt can leave the record unaccounted
+or partially published for the rest of the process, and nothing repairs it (no repair write). In
+particular a `SUBMITTED` record left by a failure still looks active to `_find_active_record`
+(local-only stop modification), and a partial proven publication can set `filled_at` on a `SUBMITTED`
+record, which `get_fills_today` (no production caller) would report. Operators see the failure through
+the revocation, the incident trail (a later refusal of a failed claim alerts), and K1 at restart.
+
+**Claim identity is the record object.** Two different records under one broker id finalize
+independently; production must keep passing the same `OrderRecord` object for a logical trade. A
+replacement record would be a new identity.
+
+**Publication (P-1).** `_publish_record` is the single writer of `filled_qty`, `filled_avg_price`,
+`filled_at`, `status` and `error` inside finalize: plain per-field assignment in a fixed order with
+`status` last. Readers are not locked: an un-locked reader can observe intermediate fields during an
+ordinary publication. The only production reader, `modify_stop` via `_find_active_record`, decides on
+`status` (written last; `SUBMITTED` and `FILLED` are both active), `symbol` and `submitted_at`, so a
+torn read is equivalent to a read just before publication. The claim serialises finalizers, not
+readers.
+
+**Logging.** `log_trade` failures are swallowed inside the logger; the executor cannot observe a failed
+write. `success=True` means "broker fill proven against the submitted quantity and record published;
+trade-log write not confirmed". An ordinary exception from `log_trade` is warned, not revoked.
+Logging is not durable, exactly-once or crash-safe. Single-order Proven lines are unchanged (no
+extras); combined lines add `price_basis`, `aggregate_qty`, `prior_qty`.
+
+**Memory.** Each finalized record retains a small claim (one slotted object, a dict entry and an int
+key, roughly 120 bytes on CPython 3.9) for the process lifetime. This is bounded retained claim
+metadata proportional to finalized records; records themselves already live in `_order_log`, which is
+never pruned. If pruning is ever introduced, claim retention must be revisited.
+
+**Limitations.** The finalize read is a second read after the poll; no per-read account identity; a
+proven snapshot is evidence, not account state (later broker corrections are not seen). A transient
+read failure, any venue quantity normalisation or any failed attempt revokes, with no automatic
+restoration. A broker `qty` returned as a JSON number has already lost digits beyond double precision.
+**OBS-1:** reconciliation still derives the original leg's quantity (`filled`, later `prior_filled`)
+with the loose `_safe_qty` parser; only the original-leg **price** capture is strict. Claims are
+in-memory; a crash loses them and restart goes through replay and K1, which still refuses FILLED and
+dead-partial history. RC-2 establishes no account reconciliation, position attribution or restart
+clearance.
 
 ---
 

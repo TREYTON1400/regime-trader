@@ -530,6 +530,7 @@ class TestBoundedRetryProtection:
                                 qty=order.qty)
                 filled.status = "filled"
                 filled.filled_qty = order.qty
+                filled.filled_avg_price = "100"
                 return filled
 
         client = _Client(_FillingTrading(_echo))

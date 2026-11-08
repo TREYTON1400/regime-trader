@@ -132,10 +132,12 @@ class _Trading:
         # F17-6: a real broker echoes the submitted client_order_id, and
         # SubmissionBoundary requires that echo to record ACKNOWLEDGED.
         order.client_order_id = getattr(order_data, "client_order_id", None)
+        self.__dict__.setdefault("orders", {})[order.id] = order
         return order
 
     def get_order_by_id(self, oid):
-        return _Order(oid, "filled", "1")
+        known = self.__dict__.get("orders", {}).get(oid)
+        return known if known is not None else _Order(oid, "filled", "1")
 
     def cancel_order_by_id(self, oid):
         pass

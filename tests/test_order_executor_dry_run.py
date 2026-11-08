@@ -147,6 +147,7 @@ def _broker_client():
     order = MagicMock()
     order.id = "33333333-4444-4555-8666-777777777777"
     order.status = "filled"
+    order.qty = "10"
     order.filled_qty = "10"
     order.filled_avg_price = "100"
     trading.submit_order.return_value = order
@@ -167,6 +168,9 @@ def _broker_client():
 
     def _echo_submit(order_data=None, **kwargs):
         order.client_order_id = getattr(order_data, "client_order_id", None)
+        echoed = getattr(order_data, "qty", None)
+        if echoed is not None:
+            order.qty = order.filled_qty = str(echoed)
         return order
 
     trading.submit_order.side_effect = _echo_submit

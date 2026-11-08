@@ -801,7 +801,8 @@ class TestBoundaries:
         assert dec.approved, dec.message
         assert len(calls) == 1
 
-        ex, t, f = build(reads=[("filled", "10", "10")])
+        sized = repr(float(dec.adjusted_size))
+        ex, t, f = build(reads=[("filled", sized, sized)])
         ex.submit_order(sig, dec, intent=entry_intent())
         assert len(calls) == 1, "the executor re-fetched the B2 quote"
         assert f.count == 0

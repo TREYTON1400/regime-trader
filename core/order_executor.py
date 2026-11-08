@@ -8,6 +8,10 @@ All orders must be pre-approved by RiskManager before reaching this module.
 
 import logging
 import math
+import re
+import threading
+import decimal
+from decimal import Decimal
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -533,6 +537,171 @@ def _order_identity_class(order, expected_broker_id,
     return _OrderIdentity.MATCH
 
 
+# ---------------------------------------------------------------------------
+# F17 RC-2: fill accounting helpers (exact evidence, exact arithmetic,
+# retained finalization claims, single publication point).
+# ---------------------------------------------------------------------------
+
+#: FD-12 plain-decimal grammar for broker/request quantities and prices:
+#: ASCII digits, optional fraction with at least one digit, nothing else.
+#: Rejects whitespace, sign, exponent, underscores, non-ASCII digits, "10.",
+#: ".5", "NaN" and "Infinity".
+_PLAIN_DECIMAL = re.compile(r"\A[0-9]+(?:\.[0-9]+)?\Z")
+
+
+def _exact_quantity(value: object) -> Optional[Decimal]:
+    """
+    Exact Decimal of a broker or request number, or None when it is not one.
+
+    An exact `str` must match `_PLAIN_DECIMAL`; an exact `int` is taken as
+    is; an exact finite `float` is taken as the decimal text of its shortest
+    repr (the text the SDK serialises). Anything else -- `bool`, `Decimal`,
+    numpy scalars, mocks, None -- is not evidence.
+    """
+    if type(value) is str:
+        return Decimal(value) if _PLAIN_DECIMAL.match(value) else None
+    if type(value) is int:
+        return Decimal(value)
+    if type(value) is float and math.isfinite(value):
+        return Decimal(float.__repr__(value))
+    return None
+
+
+#: Context TEMPLATES (R4-NB5). They are never used for an operation: every
+#: helper takes a fresh `.copy()` per call, so no thread shares a context's
+#: sticky flags and results never depend on another caller. Sums and
+#: products must be exact (Inexact is trapped); the VWAP quotient is rounded
+#: once at 50 significant digits, half-even.
+_EXACT_CTX = decimal.Context(prec=100, rounding=decimal.ROUND_HALF_EVEN,
+                             traps=[decimal.Inexact, decimal.InvalidOperation,
+                                    decimal.Overflow, decimal.DivisionByZero])
+_QUOT_CTX = decimal.Context(prec=50, rounding=decimal.ROUND_HALF_EVEN,
+                            traps=[decimal.InvalidOperation, decimal.Overflow,
+                                   decimal.DivisionByZero])
+
+#: Finalization phases (diagnostic only; admission never consults them).
+_PH_CLAIMED = "claimed"
+_PH_READING = "reading"
+_PH_REVOKING = "revoking"
+_PH_DIAGNOSING = "diagnosing"
+_PH_PUBLISHING = "publishing"
+_PH_PUBLISHED = "published"
+_PH_LOGGING = "logging"
+_PH_REPORTING = "reporting"
+_PH_DONE = "done"
+
+
+class _FinalizeClaim:
+    """
+    The single finalization attempt for one record (RC-2 FD-9, FD-L(a)).
+
+    Inserted once, under the executor's claim lock, and never removed: its
+    existence is what refuses every later finalizer of the same record. The
+    strong `record` reference keeps `id(record)` from being reused while the
+    entry exists. `phase` and `failed` are diagnostics for operators.
+    """
+    __slots__ = ("record", "phase", "failed")
+
+    def __init__(self, record):
+        self.record = record
+        self.phase = _PH_CLAIMED
+        self.failed = False
+
+
+def _publish_record(record, values: dict) -> None:
+    """
+    THE single publication point of a finalization attempt (FD-P = P-1).
+
+    Plain per-field assignment in the order given; callers always place
+    `status` last, so a failure part-way leaves the record's previous status
+    in place. Readers are not locked: an un-locked reader may observe the
+    intermediate fields (documented RC-2 residual).
+    """
+    for name, value in values.items():
+        setattr(record, name, value)
+
+
+def _float_of(value) -> Optional[float]:
+    """float() of a Decimal when finite and > 0, else None."""
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return number if math.isfinite(number) and number > 0.0 else None
+
+
+def _decimal_text(value) -> str:
+    """Exact decimal text for an incident, bounded (never `:g`-rounded)."""
+    text = format(value, "f") if isinstance(value, Decimal) else "unparseable"
+    if len(text) <= _DIAGNOSTIC_FIELD_MAX:
+        return text
+    return text[:_DIAGNOSTIC_FIELD_MAX] + "..."
+
+
+def _fill_evidence_exact(order):
+    """
+    Typed fill evidence from ONE identity-matched read (RC-2 E-2...E-6).
+
+    Returns (token, filled, qty, price): token is None and the three are
+    Decimals when the read proves a complete fill; otherwise token names the
+    first failed check and the rest are None.
+    """
+    status = getattr(order, "status", None)
+    raw = getattr(status, "value", status)
+    if type(raw) is not str or raw.lower() not in _FILLED_STATUSES:
+        return "fill_status_not_filled", None, None, None
+    filled = _exact_quantity(getattr(order, "filled_qty", None))
+    if filled is None or filled < 0:
+        return "fill_qty_invalid", None, None, None
+    qty = _exact_quantity(getattr(order, "qty", None))
+    if qty is None or qty <= 0:
+        return "order_qty_invalid", None, None, None
+    if filled != qty:
+        return "fill_qty_inconsistent", None, None, None
+    price = _exact_quantity(getattr(order, "filled_avg_price", None))
+    if price is None or price <= 0 or _float_of(price) is None:
+        return "fill_price_invalid", None, None, None
+    return None, filled, qty, price
+
+
+def _exact_sum(a: Decimal, b: Decimal) -> Optional[Decimal]:
+    """Exact a + b in a fresh exact context, or None if not exact (E-A)."""
+    try:
+        return _EXACT_CTX.copy().add(a, b)
+    except decimal.DecimalException:
+        return None
+
+
+def _decimal_vwap(q1, p1, q2, p2) -> Optional[Decimal]:
+    """
+    Quantity-weighted price of two proven legs, or None (T-1 fallback).
+
+    Numerator and denominator are exact; the quotient is rounded once to 50
+    significant digits. Converting that to binary64 makes the published
+    value faithfully rounded (one of the two doubles adjacent to the exact
+    quotient; error < 1 ulp); it equals the correctly rounded double except
+    when the exact quotient lies within 1e-50 relative of a binary64
+    rounding midpoint (R4-NB6).
+    """
+    if q1 <= 0 or q2 <= 0 or p1 is None or p1 <= 0:
+        return None
+    exact = _EXACT_CTX.copy()
+    try:
+        num = exact.add(exact.multiply(q1, p1), exact.multiply(q2, p2))
+        den = exact.add(q1, q2)
+        vwap = _QUOT_CTX.copy().divide(num, den)
+    except decimal.DecimalException:
+        return None
+    return vwap if _float_of(vwap) is not None else None
+
+
+def _record_decided(record) -> bool:
+    """True when a record's fill is already decided by other means."""
+    return (record.status is OrderStatus.FILLED
+            or (record.status is OrderStatus.PENDING
+                and str(record.error or "").startswith("fill_unaccounted:")))
+
+
 def _warn_best_effort(message: str, *args) -> None:
     """A warning that cannot raise (R3 O-3: diagnostics never escalate)."""
     try:
@@ -680,6 +849,14 @@ class OrderExecutor:
         #: only when live exposure may differ from intent. None is safe --
         #: every use is guarded and the CRITICAL log is the durable record.
         self._alert_manager = alert_manager
+        #: F17 RC-2: retained per-record finalization claims, keyed by
+        #: id(record). The lock guards check-and-insert only (dict
+        #: operations); it is never held across a read, revoke, publication
+        #: or log, and no entry is ever removed. Bounded retained metadata:
+        #: one small claim per finalized record (records already live for
+        #: the process lifetime in `_order_log`).
+        self._finalize_claim_lock = threading.Lock()
+        self._finalize_claims = {}
         #: Execution-time evidence source for the bounded BUY retry (R2-B3b).
         #: Narrow contract -- symbol -> normalized Quote -- injected rather
         #: than constructed: an executor that could build its own market-data
@@ -1597,6 +1774,19 @@ class OrderExecutor:
         # must be recorded. Leaving 0.0 here is what made the order log
         # under-report real exposure on the late-fill path.
         record.filled_qty = filled
+        # F17 RC-2 T-2 (H3): keep the original leg's price only when this
+        # same read proves it under the strict grammar AND its filled_qty is
+        # exactly the recorded `filled` (G-1(a), Decimal domain). Otherwise
+        # the price stays 0.0 and a retry finalization falls back to T-1.
+        if filled > 0.0:
+            leg_price = _exact_quantity(
+                getattr(order, "filled_avg_price", None))
+            leg_qty = _exact_quantity(getattr(order, "filled_qty", None))
+            if (leg_price is not None and leg_price > 0
+                    and _float_of(leg_price) is not None
+                    and leg_qty is not None
+                    and leg_qty == Decimal(float.__repr__(filled))):
+                record.filled_avg_price = _float_of(leg_price)
 
         # Fully filled -- including a fill that landed after the last poll or
         # during the cancellation attempt. No retry is owed.
@@ -2097,7 +2287,9 @@ class OrderExecutor:
 
             if final_status == OrderStatus.FILLED:
                 return self._finalize_fill(record, alpaca_id, success=True,
-                                           message="limit order filled")
+                                           message="limit order filled",
+                                           client_order_id=outcome.client_order_id,
+                                           submitted_qty=order_req.qty)
 
             # Not filled within the timeout. Reconcile against the broker
             # before considering a retry (R2-B3a).
@@ -2119,7 +2311,9 @@ class OrderExecutor:
                 # recorded.
                 return self._finalize_fill(
                     record, alpaca_id, success=True,
-                    message=f"limit order filled ({plan.reason})")
+                    message=f"limit order filled ({plan.reason})",
+                    client_order_id=outcome.client_order_id,
+                    submitted_qty=order_req.qty)
         except BaseException:
             self._revoke_for_unproven_submission(
                 REVOKE_REASON_SUBMISSION_UNPROVEN, outcome.client_order_id)
@@ -3563,59 +3757,228 @@ class OrderExecutor:
         # always set adjusted_size, but this prevents a crash)
         return max(1.0, float(signal.proposed_weight))
 
-    def _finalize_fill(
+    def _finalize_fill(self, record, alpaca_id, success, message,
+                       prior_filled=0.0, **kwargs):
+        """
+        Account for a FILLED outcome: at most one attempt per record (RC-2).
+
+        The record is claimed under `_finalize_claim_lock` (dict operations
+        only). Insertion is the commitment: from then on no other call in
+        this process reads, publishes, revokes or logs for this record --
+        "at most once after claim commitment" (R4-NB1). The claim is never
+        removed, so a failed attempt is terminal for the record (FD-L(a));
+        nothing repairs a stale or partially published record (FD-R(a)).
+        A claim-allocation failure before insertion leaves no claim and
+        nothing read or published. Claim identity is the record OBJECT
+        (R4-NB2): every production caller passes the same `OrderRecord` for
+        a logical trade.
+
+        `prior_filled` carries a partial fill from an EARLIER order on the
+        same logical trade (one record represents the initial order and its
+        retry), so the record reports total exposure.
+        """
+        key = id(record)
+        claim = existing = None
+        with self._finalize_claim_lock:            # dict ops only
+            existing = self._finalize_claims.get(key)
+            if existing is None and not _record_decided(record):
+                claim = _FinalizeClaim(record)
+                self._finalize_claims[key] = claim
+        if claim is None:
+            return self._refuse_finalization(record, alpaca_id, existing)
+        try:
+            result = self._finalize_fill_claimed(
+                claim, record, alpaca_id, success, message, prior_filled,
+                **kwargs)
+        except BaseException:
+            claim.failed = True                    # diagnostic only
+            raise
+        claim.phase = _PH_DONE
+        return result
+
+    def _refuse_finalization(self, record, alpaca_id, existing):
+        """A second caller: nothing read, published, revoked or logged."""
+        if existing is None:
+            state, alert = "decided", False
+        else:
+            state = existing.phase + (" after failure" if existing.failed
+                                      else "")
+            alert = existing.phase != _PH_DONE or existing.failed
+        _warn_best_effort("finalize: duplicate finalization of %s refused "
+                          "(%s)", alpaca_id, state)
+        if alert:
+            try:
+                self._log_execution_incident(
+                    record.symbol,
+                    f"order {alpaca_id}: second finalization refused "
+                    f"({state}); finalization of a record is attempted once",
+                    alert=True)
+            except Exception as exc:
+                _warn_best_effort("finalize: refusal incident failed (%s)",
+                                  type(exc).__name__)
+        return FillResult(trade_id=record.trade_id, order_record=record,
+                          success=False,
+                          message=f"duplicate finalization refused ({state}); "
+                                  f"nothing read, published or logged")
+
+    def _finalize_fill_claimed(
         self,
+        claim,
         record: OrderRecord,
         alpaca_id: str,
         success: bool,
         message: str,
         prior_filled: float = 0.0,
+        *,
+        client_order_id: Optional[str] = None,
+        revoke_reason: str = REVOKE_REASON_SUBMISSION_UNPROVEN,
+        submitted_qty: Optional[float] = None,
+        prior_avg_price: float = 0.0,
     ) -> FillResult:
         """
-        Fetch the final fill details from the broker and update the record.
+        The claimed attempt: ONE identity-checked broker read, typed evidence
+        (E-0...E-6, E-P, E-A), exact quantity binding against the quantity
+        that was sent (E-S, E-7), then exactly one outcome:
 
-        `prior_filled` (R2-B3a) carries a partial fill from an EARLIER order
-        on the same logical trade. One OrderRecord deliberately represents
-        both the initial order and its retry -- they share a trade_id "so the
-        caller sees a single logical trade" -- so without this the retry's
-        own filled_qty would OVERWRITE the original's partial and the record
-        would under-report total exposure: 4 filled on the limit plus 6 on
-        the retry would be logged as 6.
+        - Proven: one publication, one trade-log call.
+        - Quantity-mismatch: revoke first, publish the broker-reported fill,
+          log once with `qty_basis`, alert with exact quantity text.
+        - Unproven: revoke, diagnostics, one publication (`PENDING`), no log.
+
+        `submitted_qty` is None only for test-only direct calls; every
+        production site passes the `qty` of the request object it sent.
+        Never retries, resends or cancels; never takes the mutation lease.
         """
+        claim.phase = _PH_READING
+        token = None
+        filled = qty = price = None
         try:
             order = self._client._trading.get_order_by_id(alpaca_id)
-            record.filled_qty = float(order.filled_qty or 0) + prior_filled
-            record.filled_avg_price = float(order.filled_avg_price or 0)
-            record.filled_at = datetime.utcnow()
-        except Exception:
-            pass  # Use whatever we have; the fill status is already confirmed
+            identity = _order_identity_class(order, alpaca_id)
+        except Exception as exc:
+            token = "finalize_read_unreadable:" + type(exc).__name__[:40]
+        else:
+            if identity is not _OrderIdentity.MATCH:
+                token = "finalize_read_" + identity.token
+            else:
+                token, filled, qty, price = _fill_evidence_exact(order)
+        prior = _exact_quantity(prior_filled)
+        if token is None and (prior is None or prior < 0):
+            token = "prior_qty_invalid"
+        aggregate = None
+        if token is None:
+            aggregate = _exact_sum(prior, filled)
+            if aggregate is None or _float_of(aggregate) is None:
+                token = "aggregate_qty_unrepresentable"
 
-        record.status = OrderStatus.FILLED if success else record.status
+        if token is not None:
+            # UNPROVEN: revoke -> diagnostics -> ONE publication.
+            text = f"fill_unaccounted:{token}; {_UNPROVEN_REPORT}"
+            claim.phase = _PH_REVOKING
+            self._revoke_for_unproven_submission(revoke_reason,
+                                                 client_order_id)
+            claim.phase = _PH_DIAGNOSING
+            try:
+                self._log_execution_incident(
+                    record.symbol, f"order {alpaca_id}: {text}", alert=True)
+            except Exception as exc:
+                text = f"{text}; {_DIAGNOSTICS_INCOMPLETE}"
+                _warn_best_effort("finalize: diagnostics after revocation "
+                                  "failed (%s)", type(exc).__name__)
+            values = {"error": text, "status": OrderStatus.PENDING}
+            claim.phase = _PH_PUBLISHING
+            _publish_record(record, values)
+            claim.phase = _PH_PUBLISHED
+            return FillResult(trade_id=record.trade_id, order_record=record,
+                              success=False,
+                              message=f"fill not accounted; {text}")
+
+        # Quantity binding (E-S, E-7).
+        mismatch = None
+        if submitted_qty is not None:
+            if (type(submitted_qty) is not float
+                    or not math.isfinite(submitted_qty)
+                    or submitted_qty <= 0.0):
+                mismatch = "submitted_qty_invalid"
+            elif qty != Decimal(float.__repr__(submitted_qty)):
+                mismatch = "fill_qty_mismatch"
+
+        # Pricing (T-2 with T-1 representation as fallback).
+        basis = None
+        filled_f, price_f, agg_f = (_float_of(filled), _float_of(price),
+                                    _float_of(aggregate))
+        if prior > 0:
+            vwap = _decimal_vwap(prior, _exact_quantity(prior_avg_price),
+                                 filled, price)
+            if vwap is not None:
+                basis = "aggregate"
+                rec_price = log_price = _float_of(vwap)
+                log_qty = agg_f
+            else:
+                basis = "retry_leg"
+                rec_price, log_qty, log_price = 0.0, filled_f, price_f
+        else:
+            rec_price, log_qty, log_price = price_f, filled_f, price_f
+        extras = {}
+        if basis is not None:
+            extras.update(price_basis=basis, aggregate_qty=agg_f,
+                          prior_qty=_float_of(prior) or 0.0)
+        if mismatch is not None:
+            extras.update(qty_basis="broker_reported_mismatch",
+                          submitted_qty=submitted_qty)
+        values = {"filled_qty": agg_f, "filled_avg_price": rec_price,
+                  "filled_at": datetime.utcnow()}
+        if mismatch is not None:
+            values["error"] = f"{mismatch}; {_UNPROVEN_REPORT}"
+        values["status"] = OrderStatus.FILLED if success else record.status
+        incident = (None if mismatch is None else
+                    f"order {alpaca_id}: {mismatch} (submitted "
+                    f"{_decimal_text(_exact_quantity(submitted_qty))}, "
+                    f"returned {_decimal_text(qty)}); {_UNPROVEN_REPORT}")
+
+        if mismatch is not None:
+            claim.phase = _PH_REVOKING
+            self._revoke_for_unproven_submission(revoke_reason,
+                                                 client_order_id)
+        claim.phase = _PH_PUBLISHING
+        _publish_record(record, values)
+        claim.phase = _PH_PUBLISHED
 
         if self._logger:
+            claim.phase = _PH_LOGGING
             try:
                 self._logger.log_trade(
-                    record.trade_id,
-                    record.symbol,
-                    record.side,
-                    record.filled_qty,
-                    record.filled_avg_price,
+                    record.trade_id, record.symbol, record.side,
+                    log_qty, log_price,
                     getattr(record, "order_type", "market"),
                     getattr(record, "stop_loss", None),
                     getattr(record, "take_profit", None),
                     getattr(record, "regime", ""),
                     getattr(record, "confidence", 0.0),
                     record.trade_id,
+                    **extras,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_best_effort("finalize: trade log write raised (%s); "
+                                  "the fill is published", type(exc).__name__)
 
-        return FillResult(
-            trade_id=record.trade_id,
-            order_record=record,
-            success=success,
-            message=message,
-        )
+        if mismatch is not None:
+            claim.phase = _PH_REPORTING
+            try:
+                self._log_execution_incident(record.symbol, incident,
+                                             alert=True)
+            except Exception as exc:
+                _warn_best_effort("finalize: mismatch incident failed (%s)",
+                                  type(exc).__name__)
+            return FillResult(
+                trade_id=record.trade_id, order_record=record, success=False,
+                message="fill quantity does not match the submitted "
+                        "quantity; authority revoked; broker-reported fill "
+                        "published")
+        if basis == "retry_leg":
+            message = f"{message}; aggregate price not proven"
+        return FillResult(trade_id=record.trade_id, order_record=record,
+                          success=success, message=message)
 
     def _submit_bounded_retry(
         self,
@@ -3837,6 +4200,7 @@ class OrderExecutor:
                 message=f"bounded BUY retry refused ({refusal})")
 
         prior_filled = float(getattr(original_record, "filled_qty", 0.0) or 0.0)
+        prior_avg_price = original_record.filled_avg_price
 
         order_req = LimitOrderRequest(
             symbol=signal.symbol,
@@ -3906,7 +4270,11 @@ class OrderExecutor:
                 return self._finalize_fill(
                     original_record, retry_id, success=True,
                     message="filled via bounded limit retry",
-                    prior_filled=prior_filled)
+                    prior_filled=prior_filled,
+                    client_order_id=outcome.client_order_id,
+                    revoke_reason=REVOKE_REASON_RETRY_UNPROVEN,
+                    submitted_qty=order_req.qty,
+                    prior_avg_price=prior_avg_price)
         except BaseException:
             self._revoke_for_unproven_submission(
                 REVOKE_REASON_RETRY_UNPROVEN, outcome.client_order_id)
@@ -4008,6 +4376,8 @@ class OrderExecutor:
         # retry's finalization so the record reports total exposure for this
         # logical trade rather than only the retry's share.
         prior_filled = float(getattr(original_record, "filled_qty", 0.0) or 0.0)
+        prior_avg_price = original_record.filled_avg_price
+        sent_qty = [None]
 
         def _revalidated_market_request():
             """
@@ -4046,12 +4416,14 @@ class OrderExecutor:
                     f"re-established after mutation-lease admission, so the "
                     f"market SELL retry was refused before anything was "
                     f"recorded or sent")
-            return MarketOrderRequest(
+            _sent = MarketOrderRequest(
                 symbol=signal.symbol,
                 qty=final_qty,
                 side=alpaca_side,
                 time_in_force=self._time_in_force_for(signal.symbol),
             )
+            sent_qty[0] = _sent.qty
+            return _sent
 
         # THE PROTECTED RETRY SEND (audit F17-7). Same shared core as the
         # initial entry send and the bounded BUY retry; see
@@ -4106,6 +4478,10 @@ class OrderExecutor:
                     original_record, market_alpaca_id, success=True,
                     message="filled via market retry",
                     prior_filled=prior_filled,
+                    client_order_id=outcome.client_order_id,
+                    revoke_reason=REVOKE_REASON_RETRY_UNPROVEN,
+                    submitted_qty=sent_qty[0],
+                    prior_avg_price=prior_avg_price,
                 )
         except BaseException:
             self._revoke_for_unproven_submission(

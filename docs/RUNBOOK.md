@@ -731,6 +731,33 @@ order ownership, and does not satisfy the Stage-2 restart-owner requirement.
 
 ---
 
+## 8g. Fill Accounting Incidents (F17 RC-2)
+
+When a limit order or retry is seen FILLED, the executor re-reads that one order and accounts for the
+fill only if the read proves it exactly. These are the incidents it can raise. None of them cancels,
+retries or resends anything, and none restores authority.
+
+| Text in the record error / incident | What happened | Authority | Record |
+|---|---|---|---|
+| `fill_unaccounted:<token>` | The fill could not be proven from the re-read (unreadable, another order, not `filled`, quantities or price unparseable or inconsistent, invalid prior quantity, or an inexact aggregate) | **revoked** | `PENDING`; earlier fields untouched; no trade-log line |
+| `fill_qty_mismatch` | The venue reports a filled quantity different from the quantity this process **sent** (any difference, including rounding) | **revoked** | `FILLED` with the **broker-reported** quantity and price; one trade-log line with `qty_basis="broker_reported_mismatch"` and `submitted_qty` |
+| `submitted_qty_invalid` | The sent quantity itself was not a valid finite positive number | **revoked** | as for `fill_qty_mismatch` |
+| `second finalization refused (<phase>[ after failure])` | A finalize attempt for this record failed or was still in progress, and another caller was refused. The record is terminal in this process and may be **stale or partially published** (for example `filled_at` set while status is still `SUBMITTED`) | already revoked by the failing path or its caller | never repaired |
+
+**What to do.** Treat every one of these as "exposure not accounted by this process". Inspect the
+broker's order (by its broker id), positions and fills directly. For a mismatch, compare `submitted`
+with `returned` in the incident text — they are exact decimals. The trade log is not proof of a
+write: logger failures are swallowed, and a log line interrupted mid-write is never retried. A line
+with `price_basis="retry_leg"` describes **only the retry leg**; the record's `filled_avg_price = 0.0`
+means "aggregate price not proven", and the dashboard entry price and recent-trades quantity show the
+retry leg only.
+
+**Restart does not clear it.** Revocation is in-memory. On restart, K1 (§8f) still refuses FILLED and
+dead-partial history; no supported procedure clears these incidents. Stop, preserve the journal and
+logs, and escalate.
+
+---
+
 ## 9. Credential Rotation
 
 Alpaca broker credentials live in the **project-root `.env`** file, not in
