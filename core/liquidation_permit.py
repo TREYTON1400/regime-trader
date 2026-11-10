@@ -440,6 +440,14 @@ class LiquidationAuthorizer:
         """
         Acquire the mutation lease, then issue ONE permit inside it.
 
+        TIMEOUT SCOPE (R-W1 OD-1, owner-approved). `timeout` bounds ONLY
+        the wait to acquire the mutation lease. The readiness and
+        durable-trip reads made before and inside the lease take the
+        journal writer lock and wait for any append in progress,
+        including its durability barrier. Those storage waits are
+        outside `timeout` and unbounded on hung storage; this method can
+        therefore take longer than `timeout` without timing out.
+
         The permit is bound to the durably accepted trip this runtime's
         journal holds -- read from the writer, never supplied by a caller --
         to this lease body and to this thread. It expires when the block

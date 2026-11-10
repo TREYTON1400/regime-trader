@@ -51,6 +51,7 @@ from core.alpaca_client import (
     OrderLookupOutcome,
 )
 from core.mutation_journal import (
+    JournalPoisonedError,
     MutationJournalError,
     MutationJournalWriter,
     WriterState,
@@ -165,6 +166,9 @@ class DeterminationPassReason(Enum):
     CLOCK_INVALID = "clock_invalid"
     CLOCK_REGRESSION = "clock_regression"
     APPEND_REFUSED = "append_refused"
+    #: R-W1. An earlier append is unresolved (ARMED or POISONED); the
+    #: next record did not start. Only a fresh verified replay decides.
+    PRIOR_APPEND_UNCERTAIN = "prior_append_uncertain"
 
 
 class SubmissionDeterminationRefused(RuntimeError):
@@ -654,8 +658,10 @@ def _run_pass(session: Any, client: Any,
     lookups = 0
     for cid in ids:
         if writer.state is not WriterState.READY:
-            return _not_recorded(DeterminationPassReason.WRITER_NOT_READY,
-                                 lookups)
+            return _not_recorded(
+                DeterminationPassReason.PRIOR_APPEND_UNCERTAIN
+                if writer.durability_unresolved
+                else DeterminationPassReason.WRITER_NOT_READY, lookups)
         try:
             result = client.lookup_order_evidence_by_client_order_id(cid)
         except OrderLookupIdentityError:
@@ -757,15 +763,24 @@ def _run_pass(session: Any, client: Any,
     # P5: append, in sorted order. Interrupts are never caught.
     recorded: Tuple[str, ...] = ()
     stopped = False
+    stop_reason = DeterminationPassReason.APPEND_REFUSED
     for index, record in enumerate(records):
         cid = record.client_order_id
         if writer.state is not WriterState.READY:
             stopped = True
+            if writer.durability_unresolved:
+                stop_reason = DeterminationPassReason.PRIOR_APPEND_UNCERTAIN
             break
         try:
             writer.append_submission_determination_at_next_seq(record)
+        except JournalPoisonedError:
+            # R-W1: this record did not start; an earlier append is
+            # unresolved.
+            stopped = True
+            stop_reason = DeterminationPassReason.PRIOR_APPEND_UNCERTAIN
+            break
         except MutationJournalError as exc:
-            if writer.state is not WriterState.POISONED:
+            if not writer.durability_unresolved:
                 stopped = True
                 break
             raise SubmissionDeterminationAppendUncertain(
@@ -788,11 +803,15 @@ def _run_pass(session: Any, client: Any,
     intents = tuple(_intent_result(cid, decided[cid][0], decided[cid][1],
                                    decided[cid][2], replay, writer, ctx)
                     for cid in ids)
+    if not stopped and writer.durability_unresolved:
+        # R-W1: never success-shaped over an unresolved append.
+        stopped = True
+        stop_reason = DeterminationPassReason.PRIOR_APPEND_UNCERTAIN
     if stopped:
         return SubmissionDeterminationPassResult(
             status=DeterminationPassStatus.STOPPED, lookups=lookups,
             intents=intents, obligations_remaining_blocking=ids,
-            pass_reason=DeterminationPassReason.APPEND_REFUSED)
+            pass_reason=stop_reason)
     return SubmissionDeterminationPassResult(
         status=DeterminationPassStatus.EVALUATED, lookups=lookups,
         intents=intents, obligations_remaining_blocking=ids)

@@ -213,9 +213,11 @@ class TestSurfaces:
         assert top["core.alpaca_client"] == {
             "OrderEvidenceResult", "OrderLookupIdentityError",
             "OrderLookupOutcome"}
+        # R-W1 OD-3 (D7): `JournalPoisonedError` classifies an entry
+        # refusal (THIS append did not start) apart from prior uncertainty.
         assert top["core.mutation_journal"] == {
             "MutationJournalError", "MutationJournalWriter", "WriterState",
-            "account_fingerprint"}
+            "JournalPoisonedError", "account_fingerprint"}
         assert top["core.mutation_journal_session"] == {
             "JournalOrigin", "JournalSession"}
         assert lazy == {"core.alpaca_client": {"AlpacaClient"}}

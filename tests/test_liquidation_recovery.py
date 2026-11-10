@@ -839,12 +839,28 @@ class TestFaults:
             writer.append_liquidation_recovery_observation_at_next_seq(
                 observation(attempt, outcome))
         disarm()
-        assert writer.state is J.WriterState.READY
+        # R-W1 OD-2: published but never committed -> ARMED, refusing.
+        assert writer.state is J.WriterState.ARMED
+        assert writer.durability_unresolved
         assert len(writer.liquidation_recovery_observations) == 1
-        writer.append_liquidation_recovery_observation_at_next_seq(
-            observation(attempt, outcome, ORDER_B, symbol="QQQ"))
-        assert rows(tmp_path, ROW) == 2
+        before = file_bytes(tmp_path)
+        with pytest.raises(J.JournalPoisonedError, match="ARMED"):
+            writer.append_liquidation_recovery_observation_at_next_seq(
+                observation(attempt, outcome, ORDER_B, symbol="QQQ"))
+        assert file_bytes(tmp_path) == before
+        assert rows(tmp_path, ROW) == 1
         s.close()
+        self._reopen_and_check(tmp_path, 1)
+        # Recovery evidence continues after the verified reopen.
+        resumed = open_session(tmp_path, create=False)
+        try:
+            r = resumed.replay
+            resumed.writer.append_liquidation_recovery_observation_at_next_seq(
+                observation(r.liquidation_attempt, r.liquidation_outcome,
+                            ORDER_B, symbol="QQQ"))
+        finally:
+            resumed.close()
+        assert rows(tmp_path, ROW) == 2
         self._reopen_and_check(tmp_path, 2)
 
     def test_55_a_fault_before_any_write_is_not_poisoning(

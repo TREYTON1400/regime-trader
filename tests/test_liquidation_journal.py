@@ -883,11 +883,13 @@ class TestPublicationFaults:
             writer.append_liquidation_prepared_at_next_seq(
                 prepared_for(trip))
         disarm()
-        assert writer.state is J.WriterState.READY
+        # R-W1 OD-2: published but never committed -> ARMED, refusing.
+        assert writer.state is J.WriterState.ARMED
+        assert writer.durability_unresolved
         published = writer.liquidation_attempt
         assert published is not None and published.seq == trip.seq + 1
         self._second_append_refused(s, trip, tmp_path,
-                                    J.MutationJournalError)
+                                    J.JournalPoisonedError)
         assert writer.liquidation_attempt is published
         s.close()
         self._reopen_and_check(tmp_path, seam="post-publication")

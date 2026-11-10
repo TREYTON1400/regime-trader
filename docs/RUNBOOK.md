@@ -758,6 +758,58 @@ logs, and escalate.
 
 ---
 
+## 8h. In-Process Journal Halt: An Append Did Not Finish (F17 R-W1)
+
+Every journal append arms the writer before its first byte and returns it to ready only after the
+record is written, made durable and recorded in memory. If anything interrupts an append part-way
+(a storage error, an interrupt, a fault inside the append), the writer stays **ARMED** (or
+**POISONED** after a write or durability failure). From then on, in this process:
+
+| Refused | How it shows |
+|---|---|
+| Every journal-backed broker mutation: new orders, retries, **protective cancellations** and **liquidation** | `JournalPoisonedError` naming the journal writer as ARMED or POISONED |
+| Every other journal record (risk baselines, trips, observations, determinations) | the same error |
+
+This is deliberate. The record that was being written may or may not be on disk, and the process's
+in-memory view of the journal can no longer be trusted. Nothing re-enables the writer in-process,
+and no authority is restored.
+
+**What to do.**
+
+```bash
+# 1. Stop the process (Ctrl-C once; let shutdown finish). Do not retry orders by hand.
+# 2. Keep the journal and logs exactly as they are:
+grep -i "ARMED\|POISONED\|prior_append_uncertain" logs/main.log | tail -20
+# 3. Start again. Startup replays the journal from disk; that fresh, verified replay is what
+#    decides whether the interrupted record exists, and startup refuses (§8b–§8f) if it owes
+#    reconciliation.
+```
+
+> **Do NOT delete, edit, truncate or move the journal.** A torn final record is reported by startup
+> and preserved for inspection; it is never repaired automatically.
+
+**Protective actions are unavailable until restart.** While the writer is ARMED, the process cannot
+cancel or liquidate through the journal. If exposure must be reduced before a restart is possible,
+use the broker's own interface, and treat the journal as owing reconciliation on the next start.
+
+**Evidence commands (§8c, §8d).** Outcome `prior_append_uncertain`, **exit 4**, means: the command's
+next record did not start, and an earlier append in the same journal is unresolved. It is not a
+broker rejection and not a clean partial run. Every obligation remains blocking; restart and let the
+fresh replay decide.
+
+**Storage waits are not bounded by timeouts.** Reads of the writer's state wait for any append that
+is in progress, including its durability barrier. On slow or hung storage they wait without bound,
+and lease or authorisation timeouts do not cover that wait (`LiquidationAuthorizer.authorize`'s
+`timeout` bounds only the lease wait). A process that appears stuck in such a read is waiting on
+the disk: check storage health before anything else.
+
+**Journal input refusals.** `JournalInputTypeError` means a caller handed the journal a value that
+is not an exact library type and could not be copied safely (for example a `datetime` subclass, or
+a time zone object other than `datetime.timezone`). Nothing was written and the writer stays ready.
+It indicates a code defect in the caller, not a journal fault: report it; do not work around it.
+
+---
+
 ## 9. Credential Rotation
 
 Alpaca broker credentials live in the **project-root `.env`** file, not in

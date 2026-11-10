@@ -1310,7 +1310,10 @@ class TestApiAndWiring:
                           "append_submission_determination_at_next_seq",
                           "submission_determinations",
                           "close", "path", "mode", "fingerprint", "state",
-                          "next_seq"}
+                          "next_seq",
+                          # R-W1 OD-1/OD-3: one locked, read-only predicate
+                          # (ARMED or POISONED). Grants and clears nothing.
+                          "durability_unresolved"}
 
     def test_73_no_raw_append_or_caller_supplied_framing(self):
         import inspect
@@ -1448,8 +1451,11 @@ class TestApiAndWiring:
                           if isinstance(n, ast.ImportFrom)
                           and n.module == "core.mutation_journal"
                           for a in n.names}
+        # R-W1 OD-3: `JournalPoisonedError` classifies an entry refusal
+        # (THIS append did not start) apart from prior uncertainty.
         assert recorder_names == {"MutationJournalWriter", "WriterState",
                                   "MutationJournalError",
+                                  "JournalPoisonedError",
                                   "account_fingerprint"}, recorder_names
 
     def test_75c_the_journal_layer_ends_in_a_leaf(self):

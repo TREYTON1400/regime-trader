@@ -596,15 +596,30 @@ class TestFaults:
             writer.append_liquidation_outcome_at_next_seq(
                 outcome_for(attempt))
         disarm()
-        assert writer.state is J.WriterState.READY
+        # R-W1 OD-2: published but never committed -> ARMED, refusing.
+        assert writer.state is J.WriterState.ARMED
+        assert writer.durability_unresolved
         published = writer.liquidation_outcome
         assert published is not None
-        with pytest.raises(J.MutationJournalError, match="conflicting"):
+        before = file_bytes(tmp_path)
+        with pytest.raises(J.JournalPoisonedError, match="ARMED"):
             writer.append_liquidation_outcome_at_next_seq(
                 outcome_for(attempt, Out.AMBIGUOUS))
+        assert file_bytes(tmp_path) == before
         assert rows(tmp_path, "liquidation_outcome") == 1
         s.close()
         self._reopen_and_check(tmp_path)
+        # The conflicting-outcome rule still holds where it is authoritative:
+        # on the writer of a verified reopen.
+        resumed = open_session(tmp_path, create=False)
+        try:
+            with pytest.raises(J.MutationJournalError, match="conflicting"):
+                resumed.writer.append_liquidation_outcome_at_next_seq(
+                    outcome_for(resumed.replay.liquidation_attempt,
+                                Out.AMBIGUOUS))
+        finally:
+            resumed.close()
+        assert rows(tmp_path, "liquidation_outcome") == 1
 
     def test_35_a_fault_before_any_write_is_not_poisoning(
             self, prepared, tmp_path, monkeypatch):

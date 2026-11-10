@@ -112,6 +112,11 @@ from core.mutation_journal_record import (
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA
 
+# R-W1 CE-3 (OD-4, B-SNAPSHOT): the pre-lock exact input snapshot.
+import datetime as _rw1_datetime
+import core.mutation_journal_record as _rw1_record_module
+import core.order_intent as _rw1_intent_module
+
 __all__ = [
     "MutationJournalError",
     "JournalExistsError",
@@ -212,6 +217,15 @@ class WriterState(Enum):
 
     INITIALIZING = "initializing"
     READY = "ready"
+    #: R-W1. An append passed validation and may have changed bytes, but
+    #: has not committed publication. Terminal for appends: entered
+    #: BEFORE the first byte, so no post-write handler is needed to keep
+    #: a failed append from leaving a usable writer. Left only by
+    #: `_commit_locked` after publication. OD-2 (owner-approved): a
+    #: failed armed append refuses EVERY later journal-backed append --
+    #: including protective cancellation and liquidation -- until a
+    #: verified restart and fresh replay. Nothing re-grants in process.
+    ARMED = "armed"
     POISONED = "poisoned"
     CLOSED = "closed"
 
@@ -624,6 +638,244 @@ class _SubmissionWriteState(NamedTuple):
     broker_order_id: Optional[str]
 
 
+# ---------------------------------------------------------------------------
+# R-W1 CE-3 input boundary B-SNAPSHOT (OD-4, with C-DT)
+# ---------------------------------------------------------------------------
+#
+# Purpose: no caller-defined code may run while the writer lock is held.
+# Method: before the lock, replace the caller's record by an exact-typed
+# snapshot, using ONLY base-type C slot copies and exact NamedTuple rebuilds,
+# so nothing the caller defined is ever invoked -- not before, not under the
+# lock. Accept-set preserving: a subclass is converted only at a field path
+# the baseline acceptance census shows is accepted today; every other
+# non-exact value is refused here, before the lock (it is refused today too,
+# except the explicit C-DT tightening below).
+#
+# C-DT (explicit tightening): datetime/date subclasses and
+# tzinfo objects that are not exactly `datetime.timezone` are refused. No
+# pure conversion exists for them, and no production producer emits them.
+
+
+class JournalInputTypeError(MutationJournalError, JournalRecordError):
+    """A caller-defined type was refused BEFORE the journal lock (CE-3).
+    Pre-write and non-poisoning; matches handlers of either base class."""
+
+
+#: (record type name, field path) where a str/int/float SUBCLASS is accepted
+#: by today's validators and writer. Allowlist version 1, taken from the
+#: acceptance census at d8f92c4; changing it needs a reviewed version
+#: bump and updated compatibility tests.
+_RW1_CANON_FIELDS = frozenset((
+    ('CancelPreparedRecord', 'journal_schema'),
+    ('CancelPreparedRecord', 'seq'),
+    ('CancelTransitionRecord', 'journal_schema'),
+    ('CancelTransitionRecord', 'last_observation.broker_code'),
+    ('CancelTransitionRecord', 'last_observation.exception_type'),
+    ('CancelTransitionRecord', 'last_observation.http_status'),
+    ('CancelTransitionRecord', 'last_observation.note'),
+    ('CancelTransitionRecord', 'seq'),
+    ('LiquidationOutcomeRecord', 'journal_schema'),
+    ('LiquidationOutcomeRecord', 'observations[*].failure_code'),
+    ('LiquidationOutcomeRecord', 'observations[*].http_status'),
+    ('LiquidationOutcomeRecord', 'prepared_seq'),
+    ('LiquidationOutcomeRecord', 'seq'),
+    ('LiquidationOutcomeRecord', 'trip_record_seq'),
+    ('LiquidationPreparedRecord', 'journal_schema'),
+    ('LiquidationPreparedRecord', 'seq'),
+    ('LiquidationPreparedRecord', 'trip_record_seq'),
+    ('LiquidationRecoveryObservationRecord', 'evidence.exception_type'),
+    ('LiquidationRecoveryObservationRecord', 'evidence.http_status'),
+    ('LiquidationRecoveryObservationRecord', 'journal_schema'),
+    ('LiquidationRecoveryObservationRecord', 'outcome_seq'),
+    ('LiquidationRecoveryObservationRecord', 'prepared_seq'),
+    ('LiquidationRecoveryObservationRecord', 'seq'),
+    ('LiquidationRecoveryObservationRecord', 'trip_record_seq'),
+    ('PreparedRecord', 'client_order_id'),
+    ('PreparedRecord', 'id_schema'),
+    ('PreparedRecord', 'journal_schema'),
+    ('PreparedRecord', 'limit_price'),
+    ('PreparedRecord', 'ordinal'),
+    ('PreparedRecord', 'qty'),
+    ('PreparedRecord', 'seq'),
+    ('PreparedRecord', 'symbol'),
+    ('PreparedRecord', 'trade_id'),
+    ('RiskBaselineRecord', 'equity'),
+    ('RiskBaselineRecord', 'journal_schema'),
+    ('RiskBaselineRecord', 'seq'),
+    ('RiskBaselineRecord', 'week'),
+    ('RiskTripAcceptedRecord', 'daily_dd'),
+    ('RiskTripAcceptedRecord', 'journal_schema'),
+    ('RiskTripAcceptedRecord', 'peak_dd'),
+    ('RiskTripAcceptedRecord', 'seq'),
+    ('RiskTripAcceptedRecord', 'trip_seq'),
+    ('RiskTripAcceptedRecord', 'weekly_dd'),
+    ('SubmissionDeterminationRecord', 'journal_schema'),
+    ('SubmissionDeterminationRecord', 'seq'),
+    ('SubmissionRecoveryObservationRecord', 'journal_schema'),
+    ('SubmissionRecoveryObservationRecord', 'seq'),
+    ('TransitionRecord', 'client_order_id'),
+    ('TransitionRecord', 'journal_schema'),
+    ('TransitionRecord', 'last_observation.broker_code'),
+    ('TransitionRecord', 'last_observation.exception_type'),
+    ('TransitionRecord', 'last_observation.http_status'),
+    ('TransitionRecord', 'last_observation.note'),
+    ('TransitionRecord', 'seq'),
+))
+#: record types whose container subclass is accepted today (rebuilt exactly).
+_RW1_CANON_CONTAINERS = frozenset((
+    'CancelPreparedRecord',
+    'CancelTransitionRecord',
+    'PreparedRecord',
+    'RiskBaselineRecord',
+    'RiskTripAcceptedRecord',
+    'TransitionRecord',
+))
+_RW1_MAX_DEPTH = 8
+
+
+#: Version of the explicit input allowlist: `_RW1_CANON_FIELDS`,
+#: `_RW1_CANON_CONTAINERS`, `_RW1_RECORD_TYPES` and `_RW1_ENUM_TYPES`. Any
+#: change to them -- a new record, enum, field or accepted subclass path --
+#: is a reviewed change that bumps this number and updates the compatibility
+#: tests (tests/test_journal_input_snapshot.py). An unlisted type is refused
+#: before the lock; nothing is discovered at import time.
+_RW1_ALLOWLIST_VERSION = 1
+
+#: The exact record (NamedTuple) types admitted, by identity.
+_RW1_RECORD_TYPES = (
+    _rw1_record_module.Observation,
+    _rw1_record_module.PreparedRecord,
+    _rw1_record_module.TransitionRecord,
+    _rw1_record_module.JournalHeader,
+    _rw1_record_module.CancelPreparedRecord,
+    _rw1_record_module.CancelTransitionRecord,
+    _rw1_record_module.RiskBaselineRecord,
+    _rw1_record_module.RiskBaselineState,
+    _rw1_record_module.RiskTripAcceptedRecord,
+    _rw1_record_module.LiquidationPreparedRecord,
+    _rw1_record_module.LiquidationPositionObservation,
+    _rw1_record_module.LiquidationEvidence,
+    _rw1_record_module.LiquidationOutcomeRecord,
+    _rw1_record_module.LiquidationRecoveryObservationRecord,
+    _rw1_record_module.SubmissionLookupEvidence,
+    _rw1_record_module.SubmissionRecoveryObservationRecord,
+    _rw1_record_module.SubmissionObservationState,
+    _rw1_record_module.SubmissionDeterminationRecord,
+    _rw1_record_module.SubmissionDeterminationState,
+    _rw1_intent_module.OrderIntent,
+)
+
+#: The exact Enum types whose members are admitted, by identity.
+_RW1_ENUM_TYPES = (
+    _rw1_record_module.JournalState,
+    _rw1_record_module.JournalSide,
+    _rw1_record_module.JournalOrderType,
+    _rw1_record_module.JournalTimeInForce,
+    _rw1_record_module.JournalMode,
+    _rw1_record_module.CancelJournalState,
+    _rw1_record_module.RiskBaselineKind,
+    _rw1_record_module.RiskBaselineOrigin,
+    _rw1_record_module.RiskTripStatus,
+    _rw1_record_module.LiquidationOperation,
+    _rw1_record_module.LiquidationOutcomeState,
+    _rw1_record_module.LiquidationPositionResult,
+    _rw1_record_module.LiquidationMalformation,
+    _rw1_record_module.LiquidationLookupDisposition,
+    _rw1_record_module.LiquidationOrderStatus,
+    _rw1_record_module.SubmissionObservationKind,
+    _rw1_record_module.SubmissionOrderStatus,
+    _rw1_record_module.OwnershipSource,
+    _rw1_record_module.SubmissionDeterminationReason,
+    _rw1_record_module.DeterminationSuitability,
+    _rw1_record_module.DeterminationStaleReason,
+    _rw1_intent_module.IntentKind,
+)
+
+
+def _rw1_refuse(where, value):
+    raise JournalInputTypeError(
+        "record refused before the journal lock: %s has type %s, which is "
+        "not an exact library type and is not convertible without running "
+        "caller-defined code (R-W1 CE-3). Nothing was written."
+        % (where, type(value).__qualname__))
+
+
+def _rw1_snapshot(value, rname, path, depth):
+    if depth > _RW1_MAX_DEPTH:
+        _rw1_refuse(path or rname, value)
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None \
+            or t is _rw1_datetime.date:
+        return value
+    if t is _rw1_datetime.datetime:
+        tz = value.tzinfo
+        if tz is None or type(tz) is _rw1_datetime.timezone:
+            return value
+        _rw1_refuse(path + ".tzinfo", tz)
+    for enum_type in _RW1_ENUM_TYPES:
+        if t is enum_type:
+            return value
+    for record_type in _RW1_RECORD_TYPES:
+        if t is record_type:
+            return _rw1_rebuild(value, record_type, rname, path, depth)
+    if t is tuple:
+        items = [_rw1_snapshot(item, rname, path + "[*]", depth + 1)
+                 for item in tuple.__iter__(value)]
+        if all(a is b for a, b in zip(items, tuple.__iter__(value))):
+            return value
+        return tuple(items)
+    if (rname, path) in _RW1_CANON_FIELDS:
+        if issubclass(t, str):
+            return str.__str__(value)
+        if issubclass(t, float):
+            return float.__float__(value)
+        if issubclass(t, int) and not issubclass(t, bool):
+            return int.__int__(value)
+    _rw1_refuse(path or rname, value)
+
+
+def _rw1_rebuild(value, record_type, rname, path, depth):
+    old = list(tuple.__iter__(value))
+    new = [_rw1_snapshot(item, rname,
+                         (path + "." if path else "") + name, depth + 1)
+           for name, item in zip(record_type._fields, old)]
+    if type(value) is record_type and all(a is b for a, b in zip(new, old)):
+        return value
+    return record_type._make(new)
+
+
+def _rw1_canonical_record(record, expected):
+    """Exact snapshot of *record*, built BEFORE the writer lock."""
+    t = type(record)
+    if t is not expected:
+        if expected.__name__ in _RW1_CANON_CONTAINERS \
+                and issubclass(t, expected):
+            record = expected._make(tuple.__iter__(record))
+        else:
+            _rw1_refuse("record", record)
+    return _rw1_rebuild(record, expected, expected.__name__, "", 0)
+
+
+def _rw1_canonical_payload(payload, depth=0):
+    """`_append_payload` only: exact dict/list/scalars; nothing converted."""
+    t = type(payload)
+    if depth > _RW1_MAX_DEPTH:
+        _rw1_refuse("payload", payload)
+    if t is str or t is int or t is float or t is bool or payload is None:
+        return payload
+    if t is list:
+        for item in payload:
+            _rw1_canonical_payload(item, depth + 1)
+        return payload
+    if t is dict:
+        for key in payload:
+            if type(key) is not str:
+                _rw1_refuse("payload key", key)
+            _rw1_canonical_payload(dict.__getitem__(payload, key), depth + 1)
+        return payload
+    _rw1_refuse("payload", payload)
+
+
 class MutationJournalWriter:
     """
     Exclusive, durable, append-only writer for ONE new journal.
@@ -797,7 +1049,44 @@ class MutationJournalWriter:
 
     @property
     def state(self) -> WriterState:
-        return self._state
+        """
+        The writer's lifecycle state, read UNDER THE WRITER LOCK.
+
+        R-W1 OD-1 (owner-approved). Every state transition happens under
+        this lock, and a successful append is ARMED only while it holds
+        it, so this read never returns a transient ARMED: an ARMED it
+        returns is an abandoned append.
+
+        WAITING CONTRACT. The read waits for any append in progress,
+        including its write and durability barrier. On slow or hung
+        storage that wait is unbounded, and it is NOT covered by any
+        mutation-lease or authorisation timeout: those bound only their
+        own lock acquisition. Callers needing a bound must not rely on
+        this read for it.
+
+        NOT RE-ENTRANT. The writer lock is a plain `threading.Lock`.
+        Reading this property while the same thread holds the writer lock
+        deadlocks. No code in this module does so, and no supported
+        caller can be holding the writer lock: it is private, taken only
+        by this module, and released before every append returns.
+        CE-3 (OD-4, B-SNAPSHOT): every record is snapshotted to exact
+        library types, or refused, BEFORE the lock, so no caller-defined
+        code can run while it is held and re-enter it.
+        """
+        with self._lock:
+            return self._state
+
+    @property
+    def durability_unresolved(self) -> bool:
+        """
+        True iff an append by this writer object may have changed bytes
+        without committing (ARMED) or failed during write/barrier
+        (POISONED). False proves only that no such append is pending in
+        THIS object now; only a fresh verified replay decides the file.
+        """
+        with self._lock:
+            return (self._state is WriterState.ARMED
+                    or self._state is WriterState.POISONED)
 
     @property
     def next_seq(self) -> int:
@@ -1307,6 +1596,24 @@ class MutationJournalWriter:
     def _poison(self) -> None:
         self._state = WriterState.POISONED
 
+    def _commit_locked(self, seq: int) -> None:
+        """
+        R-W1: ARMED -> READY. Lock held. The ONLY post-construction store
+        of READY, and the LAST statement of every append critical section,
+        after the sequence advance and every family publication. If it
+        is never reached -- any exception or interrupt anywhere after the
+        arm -- the writer stays ARMED and refuses every later append.
+        """
+        if self._state is not WriterState.ARMED \
+                or self._next_seq != seq + 1:
+            self._poison()
+            raise MutationJournalError(
+                f"append commit refused for {self._path!r}: the writer is "
+                f"{self._state.value} with next sequence {self._next_seq}, "
+                f"which does not match the append of sequence {seq}. The "
+                f"writer is POISONED.")
+        self._state = WriterState.READY
+
     def _require_ready(self) -> None:
         if self._state is WriterState.POISONED:
             raise JournalPoisonedError(
@@ -1315,6 +1622,14 @@ class MutationJournalWriter:
                 f"Bytes may already be on disk, so retrying could add a "
                 f"second physical record for one sequence number. Only "
                 f"close and a VERIFIED reopen (F17-3c) can clear this."
+            )
+        if self._state is WriterState.ARMED:
+            raise JournalPoisonedError(
+                f"journal writer for {self._path!r} is ARMED: an earlier "
+                f"append may have changed bytes but never committed its "
+                f"publication, so this writer's sequence and family state "
+                f"are not authoritative. THIS append did not start. Only "
+                f"close and a VERIFIED reopen can continue."
             )
         if self._state is WriterState.CLOSED:
             raise MutationJournalError(
@@ -1350,8 +1665,11 @@ class MutationJournalWriter:
         duplicating the framing and barrier, which would be a second place
         for durability rules to drift.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        payload = _rw1_canonical_payload(payload)
         with self._lock:
             self._append_payload_locked(payload, seq)
+            self._commit_locked(seq)  # R-W1
 
     def _append_payload_locked(self, payload: Mapping[str, Any],
                                seq: int) -> None:
@@ -1386,6 +1704,10 @@ class MutationJournalWriter:
         # would reuse a sequence the file already holds, and the next replay
         # would refuse the journal. Everything above this point writes
         # nothing and stays non-poisoning.
+        # R-W1 PRE-ARM: the last statement before the first byte. From
+        # here until `_commit_locked` the writer refuses every append, and
+        # no handler below -- including `_poison` -- is load-bearing.
+        self._state = WriterState.ARMED
         try:
             self._write_all(fd, line)
             _durability_barrier(fd)
@@ -1406,6 +1728,8 @@ class MutationJournalWriter:
         malformed, or a second PREPARED for a known identity -- is refused
         here first, with nothing written and the writer still READY.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, PreparedRecord)
         payload = serialize_prepared(record)
         with self._lock:
             self._require_ready()
@@ -1413,6 +1737,7 @@ class MutationJournalWriter:
             digest = submission_prepared_digest(payload)
             self._append_payload_locked(payload, record.seq)
             self._publish_submission_prepared_locked(record, digest)
+            self._commit_locked(record.seq)  # R-W1
 
     def append_transition(self, record: TransitionRecord) -> None:
         """
@@ -1423,6 +1748,8 @@ class MutationJournalWriter:
         `prev_state`, a changed broker order id -- is refused here first,
         with nothing written and the writer still READY.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, TransitionRecord)
         payload = serialize_transition(record)
         with self._lock:
             self._require_ready()
@@ -1430,6 +1757,7 @@ class MutationJournalWriter:
                 record, payload)
             self._append_payload_locked(payload, record.seq)
             self._publish_submission_transition_locked(record, current)
+            self._commit_locked(record.seq)  # R-W1
 
     # -- atomic appends: this journal assigns the sequence ---------------
     #
@@ -1474,6 +1802,8 @@ class MutationJournalWriter:
             JournalDurabilityError: the write or the barrier failed; the
                 writer is POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, PreparedRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -1482,6 +1812,7 @@ class MutationJournalWriter:
             digest = submission_prepared_digest(payload)
             self._append_payload_locked(payload, record.seq)
             self._publish_submission_prepared_locked(record, digest)
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     def append_transition_at_next_seq(self, record: TransitionRecord
@@ -1493,6 +1824,8 @@ class MutationJournalWriter:
         check the exact-sequence form makes is made here too, inside the
         same critical section.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, TransitionRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -1501,6 +1834,7 @@ class MutationJournalWriter:
                 record, payload)
             self._append_payload_locked(payload, record.seq)
             self._publish_submission_transition_locked(record, current)
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     # -- submission preconditions ---------------------------------------
@@ -1664,6 +1998,8 @@ class MutationJournalWriter:
         # Structural validation first, deliberately OUTSIDE the lock: a
         # malformed record should not make a well-formed one wait, and this
         # raises before anything can be observed.
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, CancelPreparedRecord)
         payload = serialize_cancel_prepared(record)
 
         with self._lock:
@@ -1677,6 +2013,7 @@ class MutationJournalWriter:
             self._require_cancel_prepared_locked(record)
             self._append_payload_locked(payload, record.seq)
             self._publish_cancel_prepared_locked(record)
+            self._commit_locked(record.seq)  # R-W1
 
     def append_cancel_prepared_at_next_seq(self, record: CancelPreparedRecord
                                            ) -> CancelPreparedRecord:
@@ -1692,6 +2029,8 @@ class MutationJournalWriter:
         deliberate trade: the atomic path gives up "a malformed record fails
         before contention" to gain "no valid append fails on timing".
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, CancelPreparedRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -1699,6 +2038,7 @@ class MutationJournalWriter:
             self._require_cancel_prepared_locked(record)
             self._append_payload_locked(payload, record.seq)
             self._publish_cancel_prepared_locked(record)
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     def _require_cancel_prepared_locked(
@@ -1774,6 +2114,8 @@ class MutationJournalWriter:
                 moved sequence. Journal untouched, writer stays READY.
             JournalDurabilityError: write or barrier failed; writer POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, CancelTransitionRecord)
         payload = serialize_cancel_transition(record)
 
         with self._lock:
@@ -1781,6 +2123,7 @@ class MutationJournalWriter:
             current = self._require_cancel_transition_locked(record)
             self._append_payload_locked(payload, record.seq)
             self._publish_cancel_transition_locked(record, current)
+            self._commit_locked(record.seq)  # R-W1
 
     def append_cancel_transition_at_next_seq(
             self, record: CancelTransitionRecord) -> CancelTransitionRecord:
@@ -1790,6 +2133,8 @@ class MutationJournalWriter:
         Identical preconditions to the exact-sequence form, in the same
         order and the same critical section. Returns the durable record.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, CancelTransitionRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -1797,6 +2142,7 @@ class MutationJournalWriter:
             current = self._require_cancel_transition_locked(record)
             self._append_payload_locked(payload, record.seq)
             self._publish_cancel_transition_locked(record, current)
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     def _require_cancel_transition_locked(
@@ -1882,6 +2228,8 @@ class MutationJournalWriter:
                 stays READY.
             JournalDurabilityError: write or barrier failed; writer POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, RiskBaselineRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -1901,6 +2249,7 @@ class MutationJournalWriter:
             # Durable first, then remembered -- the cancel family's order.
             self._risk_baselines = apply_risk_baseline(self._risk_baselines,
                                                        record)
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     def append_risk_trip_accepted_at_next_seq(
@@ -1923,6 +2272,8 @@ class MutationJournalWriter:
                 stays READY.
             JournalDurabilityError: write or barrier failed; writer POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, RiskTripAcceptedRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -1941,6 +2292,7 @@ class MutationJournalWriter:
             self._append_payload_locked(payload, record.seq)
             # Durable first, then remembered.
             self._risk_trip = record
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     def append_liquidation_prepared_at_next_seq(
@@ -1981,6 +2333,8 @@ class MutationJournalWriter:
                 trip, or an attempt already durable. Journal untouched.
             JournalDurabilityError: write or barrier failed; writer POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, LiquidationPreparedRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -2001,6 +2355,7 @@ class MutationJournalWriter:
                 self._append_payload_locked(payload, record.seq)
                 # Durable first, then published.
                 self._liquidation_attempt = record
+                self._commit_locked(record.seq)  # R-W1
             except BaseException:
                 # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION. The helper
                 # advances `_next_seq` only after the barrier, so an advanced
@@ -2049,6 +2404,8 @@ class MutationJournalWriter:
                 no or mismatched PREPARED, or an outcome already durable.
             JournalDurabilityError: write or barrier failed; writer POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, LiquidationOutcomeRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -2068,6 +2425,7 @@ class MutationJournalWriter:
                 self._append_payload_locked(payload, record.seq)
                 # Durable first, then published.
                 self._liquidation_outcome = record
+                self._commit_locked(record.seq)  # R-W1
             except BaseException:
                 # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION, exactly as
                 # for the PREPARED: an advanced sequence means the outcome
@@ -2114,6 +2472,9 @@ class MutationJournalWriter:
                 outcome does not attribute. Journal untouched.
             JournalDurabilityError: write or barrier failed; writer POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(
+            record, LiquidationRecoveryObservationRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -2135,6 +2496,7 @@ class MutationJournalWriter:
                 self._append_payload_locked(payload, record.seq)
                 # Durable first, then published.
                 self._liquidation_recovery = published
+                self._commit_locked(record.seq)  # R-W1
             except BaseException:
                 # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION, as for the
                 # outcome: an advanced sequence means the observation may be
@@ -2177,6 +2539,9 @@ class MutationJournalWriter:
                 line over `MAX_RECORD_BYTES`. Journal untouched.
             JournalDurabilityError: write or barrier failed; POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(
+            record, SubmissionRecoveryObservationRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -2219,6 +2584,7 @@ class MutationJournalWriter:
                 self._append_payload_locked(payload, record.seq)
                 # Durable first, then published.
                 self._submission_observations = published
+                self._commit_locked(record.seq)  # R-W1
             except BaseException:
                 # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION. An advanced
                 # sequence means the record may be durable, and a READY
@@ -2259,6 +2625,8 @@ class MutationJournalWriter:
                 untouched.
             JournalDurabilityError: write or barrier failed; POISONED.
         """
+        # R-W1 CE-3: exact input snapshot, before the lock.
+        record = _rw1_canonical_record(record, SubmissionDeterminationRecord)
         with self._lock:
             self._require_ready()
             record = record._replace(seq=self._next_seq)
@@ -2301,6 +2669,7 @@ class MutationJournalWriter:
                 self._append_payload_locked(payload, record.seq)
                 # Durable first, then published.
                 self._submission_determinations = published
+                self._commit_locked(record.seq)  # R-W1
             except BaseException:
                 # FAIL CLOSED BETWEEN DURABILITY AND PUBLICATION, exactly as
                 # the observation append does.
@@ -2380,7 +2749,9 @@ class MutationJournalWriter:
                     os.close(fd)
                 except OSError:
                     pass
-            if self._state is not WriterState.POISONED:
+            # R-W1: close never erases unresolved durability.
+            if self._state is not WriterState.POISONED \
+                    and self._state is not WriterState.ARMED:
                 self._state = WriterState.CLOSED
 
     def __enter__(self) -> "MutationJournalWriter":

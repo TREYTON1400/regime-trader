@@ -311,6 +311,17 @@ def _report_result(result: Any, report: _Report) -> None:
                    "recorded %d determination(s)."
                    % (len(result.intents), result.lookups, report.recorded))
     elif status in (DeterminationPassStatus.NOT_RECORDED,
+                    DeterminationPassStatus.STOPPED) \
+            and getattr(result.pass_reason, "value", None) \
+            == "prior_append_uncertain":
+        # R-W1: an earlier append is unresolved. UNCERTAIN, never 0/3.
+        report.outcome, report.code = "prior_append_uncertain", \
+            EXIT_UNCERTAIN
+        report.add("This pass's next append did not start. An earlier append "
+                   "in this journal has unresolved durability; "
+                   "only a fresh verified replay decides it. "
+                   "Every obligation remains blocking.")
+    elif status in (DeterminationPassStatus.NOT_RECORDED,
                     DeterminationPassStatus.STOPPED):
         report.outcome, report.code = status.value, EXIT_INCOMPLETE
         report.add("Pass %s (%s); recorded %d determination(s)."

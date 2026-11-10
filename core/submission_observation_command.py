@@ -360,6 +360,17 @@ def _report_result(result: Any, report: _Report) -> None:
         report.add("Recorded %d observation(s) for %d obligation(s) after "
                    "%d order lookup(s)." % (report.recorded, total,
                                              result.lookups))
+    elif status in (RecordingStatus.NOT_RECORDED,
+                    RecordingStatus.STOPPED) \
+            and getattr(result.unrecorded_reason, "value", None) \
+            == "prior_append_uncertain":
+        # R-W1: an earlier append is unresolved. UNCERTAIN, never 0/3.
+        report.outcome, report.code = "prior_append_uncertain", \
+            EXIT_UNCERTAIN
+        report.add("This pass's next append did not start. An earlier append "
+                   "in this journal has unresolved durability; "
+                   "only a fresh verified replay decides it. "
+                   "Every obligation remains blocking.")
     elif status is RecordingStatus.NOT_RECORDED:
         report.outcome, report.code = "not_recorded", EXIT_INCOMPLETE
         report.add("Nothing recorded: %s%s."

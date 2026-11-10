@@ -119,6 +119,7 @@ from core.alpaca_client import (
     OrderLookupResult,
 )
 from core.mutation_journal import (
+    JournalPoisonedError,
     MutationJournalError,
     MutationJournalWriter,
     WriterState,
@@ -216,6 +217,10 @@ class UnrecordedReason(Enum):
     STALE_STATE = "stale_state"
     OWNERSHIP_CONFLICT = "ownership_conflict"
     APPEND_REFUSED = "append_refused"
+    #: R-W1. The writer holds an earlier append whose durability is
+    #: unresolved (ARMED or POISONED). The id named, if any, did NOT
+    #: start. Only a fresh verified replay decides the earlier append.
+    PRIOR_APPEND_UNCERTAIN = "prior_append_uncertain"
 
 
 class SubmissionObservationRecordingRefused(RuntimeError):
@@ -463,7 +468,10 @@ class _LookupProxy:
             raise SubmissionObservationRecorderDefect(self.lookups)
         self._requested.add(client_order_id)
         if self._writer.state is not WriterState.READY:
-            raise self._stop(UnrecordedReason.WRITER_NOT_READY, None)
+            raise self._stop(
+                UnrecordedReason.PRIOR_APPEND_UNCERTAIN
+                if self._writer.durability_unresolved
+                else UnrecordedReason.WRITER_NOT_READY, None)
         result = self._client.lookup_order_by_client_order_id(client_order_id)
         self.lookups += 1
         if not _lookup_shape_ok(result, client_order_id):
@@ -732,7 +740,10 @@ def _run_pass(session: Any, client: Any, clock: Optional[Callable[[], Any]]
                        client_order_id=refusal[1])
     if writer.state is not WriterState.READY:
         return _result(RecordingStatus.NOT_RECORDED, lookups=proxy.lookups,
-                       ids=ids, reason=UnrecordedReason.WRITER_NOT_READY)
+                       ids=ids,
+                       reason=UnrecordedReason.PRIOR_APPEND_UNCERTAIN
+                       if writer.durability_unresolved
+                       else UnrecordedReason.WRITER_NOT_READY)
 
     # P5: append, in sorted order. Each outcome is classified only after
     # the writer returned or raised. Interrupts are never caught.
@@ -741,8 +752,17 @@ def _run_pass(session: Any, client: Any, clock: Optional[Callable[[], Any]]
         cid = record.client_order_id
         try:
             writer.append_submission_observation_at_next_seq(record)
+        except JournalPoisonedError:
+            # R-W1: refused at entry. THIS record did not start; an
+            # EARLIER append is unresolved. Never reported as a clean
+            # pre-write refusal.
+            return _result(RecordingStatus.STOPPED,
+                           lookups=proxy.lookups, ids=ids,
+                           recorded=recorded,
+                           reason=UnrecordedReason.PRIOR_APPEND_UNCERTAIN,
+                           client_order_id=cid)
         except MutationJournalError as exc:
-            if writer.state is not WriterState.POISONED:
+            if not writer.durability_unresolved:
                 # Pre-write refusal: definitely not written.
                 return _result(RecordingStatus.STOPPED,
                                lookups=proxy.lookups, ids=ids,
@@ -760,7 +780,11 @@ def _run_pass(session: Any, client: Any, clock: Optional[Callable[[], Any]]
                 obligations_remaining_blocking=ids, cause=exc) from exc
         recorded += (cid,)
 
-    # P6.
+    # P6. R-W1: never success-shaped over an unresolved append.
+    if writer.durability_unresolved:
+        return _result(RecordingStatus.STOPPED, lookups=proxy.lookups,
+                       ids=ids, recorded=recorded,
+                       reason=UnrecordedReason.PRIOR_APPEND_UNCERTAIN)
     return _result(RecordingStatus.RECORDED, lookups=proxy.lookups, ids=ids,
                    recorded=recorded)
 

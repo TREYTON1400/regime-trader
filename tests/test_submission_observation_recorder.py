@@ -1761,11 +1761,16 @@ class TestFaults:
             return real(record)
 
         s.writer.append_submission_observation_at_next_seq = append
-        with pytest.raises(SubmissionObservationAppendUncertain) as info:
-            run(s, client_for(Trading()))
-        assert type(info.value.cause) is JournalPoisonedError
-        assert info.value.recorded == (ids[0],)
-        assert info.value.uncertain_client_order_id == ids[1]
+        # R-W1 OD-3: OUR append was refused at entry and did not start; the
+        # EARLIER append is what is unresolved. Not a clean refusal and not
+        # a claim that our record is uncertain.
+        result = run(s, client_for(Trading()))
+        assert result.status is RecordingStatus.STOPPED
+        assert result.unrecorded_reason is \
+            UnrecordedReason.PRIOR_APPEND_UNCERTAIN
+        assert result.recorded == (ids[0],)
+        assert result.unrecorded_client_order_id == ids[1]
+        assert result.not_attempted == (ids[2],)
 
     def test_f14_append_waits_for_another_lock_holder(self, tmp_path,
                                                       sessions):
@@ -2328,7 +2333,9 @@ class TestCensus:
             "lookup_order_by_client_order_id"}
         assert _attrs_on(tree, "writer", "_writer") == {
             "state", "mode", "fingerprint", "submission_observations",
-            "append_submission_observation_at_next_seq"}
+            "append_submission_observation_at_next_seq",
+            # R-W1 OD-3: read-only unresolved-durability predicate.
+            "durability_unresolved"}
 
     def test_a24_names_nothing_banned(self):
         names = set()

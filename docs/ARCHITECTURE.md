@@ -1725,3 +1725,90 @@ writing and never truncated.
 **Retry topology.** The additive read is the 22nd `_with_retry` site. It is read-only, and every
 retry-topology census names it explicitly. `lookup_order_by_client_order_id` and `_order_to_dict`
 are byte-unchanged.
+
+## Journal Writer Failure Containment (F17 R-W1)
+
+The mutation journal writer (`core/mutation_journal.py`) has 16 append entry points, all of which
+run one critical section under the writer lock.
+
+### Arm, publish, commit (OD-2)
+
+| Step | Where | If interrupted after this step |
+|---|---|---|
+| validate (sequence, framing, family preconditions) | before the arm | nothing written; writer stays **READY** |
+| **arm**: `WriterState.ARMED` | last statement before the first byte | writer stays **ARMED** |
+| write, durability barrier, sequence advance | `_append_payload_locked` | **ARMED** (or **POISONED** if the handler completes) |
+| publish the family state (maps, fields) | each append method | **ARMED** |
+| **commit**: `_commit_locked(seq)` → READY | last statement of the section | — |
+
+`_commit_locked` is the only store of READY after construction. It poisons instead if the writer is
+not ARMED or the sequence did not advance by exactly one. `_require_ready` refuses ARMED and
+POISONED with `JournalPoisonedError`, so a failed armed append refuses every later journal-backed
+mutation, including protective cancellation and liquidation, until a restart and fresh verified
+replay. No handler is load-bearing: the arm happens before the first byte, so an interrupt inside
+`_poison` cannot leave a usable writer. `close()` never turns ARMED or POISONED into CLOSED.
+
+### Locked reads (OD-1)
+
+`state` and `durability_unresolved` (ARMED or POISONED) read under the writer lock. A successful
+append is ARMED only while it holds the lock, so these reads never see a transient ARMED; an ARMED
+they do see is an abandoned append. The cost is a contract: they wait for any append in progress,
+including its durability barrier, without bound on hung storage, and no lease or authorisation
+timeout covers that wait. The writer lock is a plain, non-reentrant `threading.Lock`; no code in
+the module reads a locked property while holding it, and no supported caller holds it. `next_seq`
+stays a lock-free diagnostic.
+
+### Reporting (OD-3)
+
+The observation recorder and the determination pass report `PRIOR_APPEND_UNCERTAIN` when their next
+append is refused at entry (`JournalPoisonedError`: this record did not start) or the writer is
+unresolved, and never finish RECORDED/EVALUATED over an unresolved writer. Both commands map it to
+`prior_append_uncertain`, exit 4.
+
+### Input boundary B-SNAPSHOT with C-DT (OD-4)
+
+Before the writer lock is taken, every record is replaced by an exact-typed snapshot
+(`_rw1_canonical_record`; `_rw1_canonical_payload` for `_append_payload`). Only base-type C slot
+copies (`str.__str__`, `int.__int__`, `float.__float__`) and exact `NamedTuple._make` rebuilds are
+used, so no caller-defined method runs during the snapshot or under the lock (and none can re-enter
+the lock). Exact library values pass unchanged; an all-exact record keeps its identity.
+
+A subclass is converted only where the explicit allowlist says today's validators accept it.
+Everything else that is not an exact library type is refused before the lock with
+`JournalInputTypeError` (a subclass of both `MutationJournalError` and `JournalRecordError`;
+pre-write, non-poisoning). **C-DT:** `datetime`/`date` subclasses and any tzinfo that is not
+exactly `datetime.timezone` are always refused.
+
+### Allowlist maintenance
+
+The allowlist is explicit and versioned (`_RW1_ALLOWLIST_VERSION`, currently 1):
+
+- `_RW1_CANON_FIELDS`: 54 `(record type, field path)` pairs;
+- `_RW1_CANON_CONTAINERS`: 6 record types whose subclass is rebuilt;
+- `_RW1_RECORD_TYPES`: 20 exact record types;
+- `_RW1_ENUM_TYPES`: 22 exact enum types.
+
+Nothing is discovered at import time. Adding a record type, enum, field or accepted subclass path is
+a reviewed change. It must:
+
+1. bump `_RW1_ALLOWLIST_VERSION`;
+2. re-run the acceptance and producer census for the affected records;
+3. update the pinned expectations and accept table in `tests/test_journal_input_snapshot.py`, whose
+   drift test fails until a new record or enum type is listed.
+
+`tests/test_journal_producer_compatibility.py` checks that today's production producers emit exact
+types (no conversion needed). That is finite evidence: a new producer or an injected clock must be
+added there.
+
+### Tests
+
+| File | Covers |
+|---|---|
+| `tests/test_journal_failure_containment.py` | structure census; all 16 sites × 4 fault windows; restart; commit checks |
+| `tests/test_journal_failure_containment_callers.py` | submission, cancellation, liquidation and executor callers with broker counters |
+| `tests/test_journal_locked_state.py` | locked reads, waiting contract, lock order, re-entry |
+| `tests/test_journal_input_snapshot.py` | allowlist pin, drift, accept table, C-DT, purity |
+| `tests/test_journal_producer_compatibility.py` | production producers emit exact types |
+| `tests/test_journal_unresolved_reporting.py` | `PRIOR_APPEND_UNCERTAIN` and exit mapping |
+
+Shared fault helpers are in `tests/journal_fault_injection.py`.
