@@ -14,15 +14,24 @@ controlled workers and strict fakes. Synchronization is by events and
 bounded joins, never by sleeping. No attempt contacts a broker.
 """
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
 import core.mutation_journal as J
+import core.orchestrator as ORC
+from core.liquidation_boundary import (
+    LiquidationAdmissionClosedError,
+)
 from core.liquidation_boundary import LiquidationRuntimeBusyError
-from core.orchestrator import Orchestrator, WorkerNotQuiescentError
+from core.orchestrator import Orchestrator, ShutdownState
+from core.orchestrator import WorkerNotQuiescentError
 from core.risk_off_worker import WorkerStopResult
 from tests.test_d8a_shutdown_containment import (
     WARNING_HEAD,
+    _AdmissionOnlyExecutor,
+    _admission_calls_ok,
     _Tripwire,
     _trap_real_broker,  # noqa: F401 -- autouse fixture, re-armed here
 )
@@ -83,7 +92,7 @@ def _orc(*, runtime=None, worker=None, dry_run=False):
     orc.market_data = _Component("market_data.unsubscribe_all", events)
     orc.tracker = _Component("tracker.stop", events)
     orc.client = _Tripwire("client")
-    orc.order_executor = _Tripwire("executor")
+    orc.order_executor = _AdmissionOnlyExecutor("executor")
     orc._mutation_runtime = runtime
     if worker is not None:
         orc._risk_worker = worker
@@ -111,6 +120,7 @@ def _offline(caplog):
 def _no_broker(orc):
     assert orc.order_executor.touched == []
     assert orc.client.touched == []
+    assert _admission_calls_ok(orc.order_executor)
 
 
 COMPONENTS = ["dashboard.stop", "market_data.unsubscribe_all",
@@ -188,8 +198,19 @@ class TestWorkerRetry:
 
 class TestLiquidationRetry:
 
-    def test_b1_busy_then_retry_closes_the_same_runtime_once(
-            self, tmp_path, caplog):
+    # REPLACEMENT of HEAD test_b1 (owner-approved test contract). The HEAD test
+    # expected an immediate LiquidationRuntimeBusyError and a busy-retry.
+    # The OWNER-APPROVED drain supersedes that: an ADMITTED liquidation may
+    # finish inside the ONE original shutdown budget; still active at
+    # expiry -> terminal OPERATOR_HOLD, runtime/journal retained; a late
+    # completion never releases the hold. Every original assertion is kept
+    # or mapped to a stronger one (see REPORT mapping). A REAL admitted scope
+    # (real runtime, boundary, journal, authorizer, accepted trip); the
+    # adapter is HEAD's strict FakeClient parked on an Event that THIS test
+    # controls -- never the fake's own join timeout.
+
+    def _start(self, tmp_path, monkeypatch, budget):
+        monkeypatch.setattr(ORC, "SHUTDOWN_DRAIN_BUDGET_SECONDS", budget)
         entered, release = threading.Event(), threading.Event()
 
         def on_call():
@@ -199,6 +220,7 @@ class TestLiquidationRetry:
         client = FakeClient(on_call=on_call)
         rt, _ = build(tmp_path, client=client)
         writer = rt.session.writer
+        real_close = rt.close
         closes = _count_closes(rt)
         c = cap(rt)
         done = []
@@ -206,42 +228,190 @@ class TestLiquidationRetry:
             rt.liquidation_boundary.execute(capability=c)))
         t.start()
         assert entered.wait(JOIN)
+        assert rt.liquidation_scopes_active() == 1   # a REAL admitted scope
+        return SimpleNamespace(rt=rt, client=client, writer=writer,
+                               closes=closes, done=done, t=t,
+                               release=release, real_close=real_close)
 
-        orc, events = _orc(runtime=rt)
+    def _finish(self, s):
+        s.release.set()
+        s.t.join(JOIN)
+        if not s.rt._closed:
+            s.real_close()                 # test cleanup only, after asserts
+
+    def test_b1a_admitted_liquidation_completes_before_expiry_then_one_release(
+            self, tmp_path, caplog, monkeypatch):
+        s = self._start(tmp_path, monkeypatch, 5.0)
+        waits = []
+        real_wait = s.rt.wait_liquidation_drained
+
+        def observed_wait(timeout, *a, **k):
+            waits.append(timeout)
+            threading.Timer(0.2, s.release.set).start()  # finishes DURING drain
+            return real_wait(timeout, *a, **k)
+        s.rt.wait_liquidation_drained = observed_wait
+        orc, events = _orc(runtime=s.rt)
+        try:
+            t0 = time.monotonic()
+            with caplog.at_level("WARNING"):
+                state = orc.shutdown()
+            elapsed = time.monotonic() - t0
+            assert state is ShutdownState.COMPLETE
+            assert len(waits) == 1 and 0.0 < waits[0] <= 5.0   # ONE budget
+            assert 0.15 <= elapsed < 5.0
+            assert orc._shutdown_admission_closure["liquidation_active"] == 1
+            s.t.join(JOIN)
+            assert not s.t.is_alive() and len(s.done) == 1
+            assert s.client.calls == 1            # exactly one liquidation
+            assert orc._mutation_runtime is None
+            assert s.writer.state is J.WriterState.CLOSED
+            assert s.closes == [1]                # the same runtime, once
+            assert events == COMPONENTS + ["snapshot", "summary"]
+            assert len(_offline(caplog)) == 1
+            assert orc.shutdown() is ShutdownState.COMPLETE    # no-op
+            assert s.closes == [1]
+            assert events == COMPONENTS + ["snapshot", "summary"]
+            _no_broker(orc)
+        finally:
+            self._finish(s)
+
+    def test_b1b_still_active_at_expiry_holds_with_the_same_runtime(
+            self, tmp_path, caplog, monkeypatch):
+        s = self._start(tmp_path, monkeypatch, 0.3)
+        orc, events = _orc(runtime=s.rt)
+        try:
+            t0 = time.monotonic()
+            with caplog.at_level("WARNING"):
+                state = orc.shutdown()
+            elapsed = time.monotonic() - t0
+            assert state is ShutdownState.OPERATOR_HOLD        # DIRECT
+            assert orc.shutdown_state is ShutdownState.OPERATOR_HOLD
+            rep = orc.operator_hold_report()
+            assert rep["reason"] == "liquidation_drain_budget_expired"
+            assert rep["liquidation_active_at_entry"] == 1
+            assert rep["liquidation_active_at_expiry"] == 1
+            assert rep["budget_seconds"] == 0.3
+            assert rep["runtime_owned"] is True
+            assert 0.25 <= elapsed < 3.0          # bounded by the ONE budget
+            assert orc._mutation_runtime is s.rt
+            assert s.writer.state is J.WriterState.READY
+            assert s.closes == []                 # release never attempted
+            assert _offline(caplog) == []
+            assert events == COMPONENTS           # no snapshot/summary
+            assert orc.cleanup_confirmed() is False
+            assert s.client.calls == 1
+            _no_broker(orc)
+        finally:
+            self._finish(s)
+
+    def test_b1c_late_completion_neither_releases_nor_resets_the_deadline(
+            self, tmp_path, caplog, monkeypatch):
+        s = self._start(tmp_path, monkeypatch, 0.3)
+        orc, events = _orc(runtime=s.rt)
+        try:
+            with caplog.at_level("WARNING"):
+                assert orc.shutdown() is ShutdownState.OPERATOR_HOLD
+                deadline = orc._shutdown_deadline
+                s.release.set()
+                s.t.join(JOIN)
+                assert not s.t.is_alive() and len(s.done) == 1
+                assert s.client.calls == 1
+                assert s.rt.liquidation_scopes_active() == 0
+                for _ in range(3):
+                    t0 = time.monotonic()
+                    assert orc.shutdown() is ShutdownState.OPERATOR_HOLD
+                    assert time.monotonic() - t0 < 0.1     # no re-drain
+            assert orc._shutdown_deadline == deadline      # never reset
+            assert orc._mutation_runtime is s.rt
+            assert s.writer.state is J.WriterState.READY
+            assert s.closes == []                  # no automatic release
+            assert events == COMPONENTS
+            assert _offline(caplog) == []
+            assert orc.cleanup_confirmed() is False
+            assert orc.operator_hold_report()["runtime_owned"] is True
+            _no_broker(orc)
+        finally:
+            self._finish(s)
+
+    def test_b1d_no_new_liquidation_while_held_before_or_after_completion(
+            self, tmp_path, caplog, monkeypatch):
+        s = self._start(tmp_path, monkeypatch, 0.3)
+        orc, events = _orc(runtime=s.rt)
+        try:
+            assert orc.shutdown() is ShutdownState.OPERATOR_HOLD
+            with pytest.raises(LiquidationAdmissionClosedError):
+                s.rt.liquidation_boundary.execute(capability=cap(s.rt))
+            assert s.client.calls == 1
+            late_cap = cap(s.rt)       # issued while held, BEFORE completion
+            s.release.set()
+            s.t.join(JOIN)
+            assert len(s.done) == 1
+            # After completion the boundary has revoked authority, so a NEW
+            # capability is refused even earlier (MutationHaltError); a
+            # capability issued before completion is refused at execute.
+            from core.mutation_authority import MutationHaltError
+            with pytest.raises(MutationHaltError):
+                cap(s.rt)
+            with pytest.raises((LiquidationAdmissionClosedError,
+                                MutationHaltError)) as late:
+                s.rt.liquidation_boundary.execute(capability=late_cap)
+            print("b1d late refusal type:", type(late.value).__name__)
+            assert s.client.calls == 1            # only the admitted one
+            assert orc.shutdown() is ShutdownState.OPERATOR_HOLD
+            assert s.closes == []
+            _no_broker(orc)
+        finally:
+            self._finish(s)
+
+
+    def test_b1e_defensive_busy_at_close_with_a_real_scope(
+            self, tmp_path, caplog, monkeypatch):
+        """
+        DEFENSIVE BRANCH ONLY -- not drain coverage and NOT a production-path
+        claim. The approved shutdown cannot reach this branch with a real
+        scope: step 1 closes liquidation admission atomically under the
+        lifecycle-gate lock, the drain proceeds only at active == 0, and no
+        scope can begin afterwards. No production code executes a
+        liquidation concurrently with startup cleanup (the other callers of
+        the helper). The branch is therefore exercised by calling the SHARED
+        release helper `_release_mutation_runtime()` DIRECTLY while a REAL
+        admitted scope (real runtime, boundary, journal, authorizer,
+        accepted trip) is in flight -- a direct-helper composition, labelled
+        as such.
+        """
+        s = self._start(tmp_path, monkeypatch, 5.0)
+        orc, events = _orc(runtime=s.rt)
         try:
             with caplog.at_level("WARNING"):
                 with pytest.raises(LiquidationRuntimeBusyError):
-                    orc.shutdown()
-            assert orc._mutation_runtime is rt
-            assert writer.state is J.WriterState.READY
-            assert closes == [1]               # attempted, refused, nothing closed
-            assert _offline(caplog) == []
-            assert "snapshot" not in events
-
-            # The protected execution finishes on its own.
-            release.set()
-            t.join(JOIN)
-            assert not t.is_alive() and len(done) == 1
-
-            caplog.clear()
-            with caplog.at_level("WARNING"):
-                orc.shutdown()
+                    orc._release_mutation_runtime()
+            # Busy refusal: NOTHING was closed and NOTHING was forgotten.
+            assert s.closes == [1]                 # attempted once, refused
+            assert orc._mutation_runtime is s.rt   # the exact runtime kept
+            assert s.rt._closed is False
+            assert s.writer.state is J.WriterState.READY
+            assert s.rt.liquidation_scopes_active() == 1   # scope retained
+            assert ("refusing to release the mutation runtime: a protected "
+                    "liquidation is in progress") in caplog.text
+            # close() closed admission atomically even while refusing.
+            with pytest.raises(LiquidationAdmissionClosedError):
+                s.rt.liquidation_boundary.execute(capability=cap(s.rt))
+            assert s.client.calls == 1
+            # The admitted scope completes; ONE later close succeeds.
+            s.release.set()
+            s.t.join(JOIN)
+            assert not s.t.is_alive() and len(s.done) == 1
+            assert s.rt.liquidation_scopes_active() == 0
+            orc._release_mutation_runtime()
+            assert s.closes == [1, 1]
             assert orc._mutation_runtime is None
-            assert writer.state is J.WriterState.CLOSED
-            assert closes == [1, 1]            # the same runtime, closed once
-            assert events == COMPONENTS + ["snapshot", "summary"]
-            assert len(_offline(caplog)) == 1
-
-            orc.shutdown()                     # no-op
-            assert closes == [1, 1]
-            assert events == COMPONENTS + ["snapshot", "summary"]
-            # The ONE adapter call is the liquidation's own; shutdown added
-            # none, and reached neither executor nor client.
-            assert client.calls == 1
+            assert s.rt._closed is True
+            assert s.writer.state is J.WriterState.CLOSED
+            assert s.client.calls == 1            # exactly one liquidation
+            assert events == []                   # no finalization here
             _no_broker(orc)
         finally:
-            release.set()
-            t.join(JOIN)
+            self._finish(s)
 
 
 # ===========================================================================

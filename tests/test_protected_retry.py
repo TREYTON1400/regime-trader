@@ -2788,8 +2788,20 @@ class TestCancelArchitectureIsPinned:
         # `liquidation_boundary` property, and `close()` closing admission
         # first -- raising, with nothing closed, while a scope is active.
         # Submission and cancellation composition are byte-unchanged.
+        # OWNER-APPROVED RE-PIN (D8 lifecycle; digest verified mechanically
+        # from the file bytes, per this file's convention). Previous
+        # digest dc11ee2bdfde4bd7aaa51717750195cae3b9b0637e6d4f3660d194f1845e7ab2
+        # is the HEAD blob. The D8 lifecycle diff is additive only
+        # (+40/-0): `import time`, one imported name
+        # (LiquidationRuntimeBusyError) and three methods:
+        # close_liquidation_admission_for_shutdown() (closes the EXISTING
+        # liquidation lifecycle gate one-way, returns its active count),
+        # liquidation_scopes_active() (read-only count) and
+        # wait_liquidation_drained(timeout) (bounded sleep-poll; admits,
+        # closes and releases nothing). Submission and cancellation
+        # composition are byte-unchanged.
         ("core/mutation_runtime.py",
-         "dc11ee2bdfde4bd7aaa51717750195cae3b9b0637e6d4f3660d194f1845e7ab2"),
+         "295c8967df304103f79a1f20e8252a5f15e82c1eb9c67a90bc44fa86720b80ad"),
     ])
     def test_s16_s17_s18_the_closed_primitives_are_byte_identical(
             self, rel, digest):

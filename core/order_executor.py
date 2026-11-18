@@ -6,6 +6,7 @@ liquidation and raw cancellation routes are retired and refuse.
 All orders must be pre-approved by RiskManager before reaching this module.
 """
 
+import contextlib
 import logging
 import math
 import re
@@ -126,6 +127,91 @@ class RetryPreflightRefusal(Exception):
         self.reason = reason
         #: Operator-facing sentence, already logged by whatever raised this.
         self.detail = detail
+
+
+# --- D8 lifecycle: ordinary-admission signal (OD-PS1) and gate (L2). -------
+class OrdinaryMutationClosedError(RetryPreflightRefusal):
+    """Ordinary admission is closed for shutdown."""
+
+    def __init__(self, scope: str):
+        super().__init__(
+            "ordinary_mutation_closed",
+            "ordinary mutation admission is closed for shutdown (%s); "
+            "nothing was written and nothing was sent" % scope)
+        self.scope = scope
+
+
+class OrdinaryAdmissionSignal:
+    """Lock-free pre-close signal; one plain attribute."""
+    __slots__ = ("closing",)
+
+    def __init__(self) -> None:
+        self.closing = False
+
+
+class _FlowTicket:
+    """Identity object; constructed only by the gate."""
+    __slots__ = ("thread_ident",)
+
+
+class _OrdinaryAdmissionGate:
+    """`_cond` wraps L2, a non-reentrant leaf lock."""
+
+    def __init__(self, signal: OrdinaryAdmissionSignal) -> None:
+        self._cond = threading.Condition(threading.Lock())   # L2
+        self._open = True
+        self._signal = signal
+        self._active = set()
+
+    def _admitting_locked(self) -> bool:
+        return self._open and self._signal.closing is False
+
+    @contextlib.contextmanager
+    def enter_flow(self):
+        ticket = _FlowTicket()
+        ticket.thread_ident = threading.get_ident()
+        with self._cond:
+            if not self._admitting_locked():
+                raise OrdinaryMutationClosedError("flow")
+            self._active.add(ticket)
+        try:
+            yield ticket
+        finally:
+            with self._cond:
+                self._active.discard(ticket)
+                self._cond.notify_all()
+
+    def require_mutation_open(self, kind: str) -> None:
+        with self._cond:
+            if not self._admitting_locked():
+                raise OrdinaryMutationClosedError(kind)
+
+    def require_cancel_admissible(self, ticket) -> None:
+        """C-1. Admitted while admission is
+        open; after closure ONLY with a live ticket of the calling thread."""
+        with self._cond:
+            if self._admitting_locked():
+                return
+            if (ticket is not None and ticket in self._active
+                    and ticket.thread_ident == threading.get_ident()):
+                return
+        raise OrdinaryMutationClosedError("cancel_outside_admitted_flow")
+
+    def close(self) -> None:
+        self._signal.closing = True
+        with self._cond:
+            self._open = False
+
+    def flows_active(self) -> int:
+        with self._cond:
+            return len(self._active)
+
+    def wait_drained(self, timeout: float) -> bool:
+        """Wait under L2 (released while waiting) until
+        no admitted flow remains, at most `timeout` seconds."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._active,
+                                       timeout=max(0.0, float(timeout)))
 
 
 class LegacyLiquidationRefused(RuntimeError):
@@ -809,6 +895,7 @@ class OrderExecutor:
         submission_boundary: Optional[object] = None,
         mutation_lease_manager: Optional[object] = None,
         cancel_boundary: Optional[object] = None,
+        ordinary_admission_signal: Optional[OrdinaryAdmissionSignal] = None,
     ) -> None:
         """
         Initialise with live API client, risk gate, and optional config.
@@ -991,6 +1078,12 @@ class OrderExecutor:
         # before any lookup, any durable byte and any broker call. There is
         # no raw-cancel fallback anywhere on this path.
         self._cancel_boundary = cancel_boundary
+
+        # Shutdown-request admission (OD-PS1): shared pre-created signal,
+        # or a private one for a standalone executor.
+        sig = (ordinary_admission_signal if ordinary_admission_signal
+               is not None else OrdinaryAdmissionSignal())
+        self._ordinary_admission = _OrdinaryAdmissionGate(sig)
 
         # Internal order log keyed by trade_id
         self._order_log: dict[str, OrderRecord] = {}
@@ -1535,6 +1628,7 @@ class OrderExecutor:
         requested_qty: float,
         *,
         client_order_id: Optional[str] = None,
+        flow_ticket=None,
     ) -> "_RetryPlan":
         """
         Establish the broker's authoritative view before any retry (R2-B3a).
@@ -1649,7 +1743,8 @@ class OrderExecutor:
             # every one of which must be loud. Swallowing them would turn a
             # misconfiguration into an ordinary "cancellation unconfirmed".
             outcome = self._protected_cancel(broker_order_id=alpaca_id,
-                                             symbol=symbol)
+                                             symbol=symbol,
+                                             flow_ticket=flow_ticket)
             cancel_error = self._cancel_error_note(outcome)
 
             # AMBIGUITY FORBIDS A RETRY, NOT A READ. An earlier revision
@@ -1995,6 +2090,18 @@ class OrderExecutor:
     # Public — signal-driven order submission
     # ------------------------------------------------------------------
 
+    def close_ordinary_admission(self) -> None:
+        """Shutdown step-1 closure of ordinary admission."""
+        self._ordinary_admission.close()
+
+    def ordinary_flows_active(self) -> int:
+        """Live flow-ticket count."""
+        return self._ordinary_admission.flows_active()
+
+    def wait_ordinary_flows_drained(self, timeout: float) -> bool:
+        """Bounded drain of admitted flows."""
+        return self._ordinary_admission.wait_drained(timeout)
+
     def submit_order(self, signal, risk_decision, *,
                      intent: OrderIntent) -> FillResult:
         """
@@ -2021,118 +2128,151 @@ class OrderExecutor:
             FillResult with success flag and the updated OrderRecord.
         """
         self._refuse_if_dry_run("submit_order", signal.symbol)
+        # Flow admission (D8 lifecycle; OD-PS1);
+        # dry-run refusal above stays FIRST (PS-7).
+        with self._ordinary_admission.enter_flow() as flow_ticket:
 
-        # Freshness backstop (R2-A3), BUY side only. A "sell" TradeSignal
-        # reduces exposure -- the crypto path emits Direction.FLAT -> "sell"
-        # -- and stale data must never trap the bot in a position.
-        if str(getattr(signal, "side", "")).lower() == "buy":
-            self._refuse_if_stale_for_new_exposure(
-                "submit_order", signal.symbol,
-                getattr(signal, "market_data_asof", None),
-                getattr(signal, "regime_asof", None),
+            # Freshness backstop (R2-A3), BUY side only. A "sell" TradeSignal
+            # reduces exposure -- the crypto path emits Direction.FLAT -> "sell"
+            # -- and stale data must never trap the bot in a position.
+            if str(getattr(signal, "side", "")).lower() == "buy":
+                self._refuse_if_stale_for_new_exposure(
+                    "submit_order", signal.symbol,
+                    getattr(signal, "market_data_asof", None),
+                    getattr(signal, "regime_asof", None),
+                )
+
+            if not risk_decision.approved:
+                raise ValueError(
+                    f"Cannot submit order for {signal.symbol}: "
+                    f"risk_decision not approved ({risk_decision.reason.value})"
+                )
+
+            # IDENTITY IS THE CALLER'S (audit F17-5). The trade is NAMED by the
+            # decision layer, above this boundary, and this method ADOPTS that
+            # name rather than minting one. The difference is the whole point:
+            # a `trade_id` minted here is born on ENTRY to the executor, so a
+            # caller that re-entered -- today by exception-and-retry, tomorrow
+            # by any wrapper someone adds -- would submit a second order under
+            # a second, unrelated identity, and nothing could afterwards tell
+            # the two apart. An identity minted ABOVE re-entry survives it.
+            #
+            # NO FALLBACK, DELIBERATELY. `intent` is keyword-only and required,
+            # so omitting it is a TypeError at the call site. A default of None
+            # handled here by minting one would be indistinguishable from the
+            # defect this unit removes -- it would restore executor-owned
+            # identity under a name that merely looks safer.
+            #
+            # VALIDATED, NOT TRUSTED. `OrderIntent` is a NamedTuple, so a
+            # caller can build one directly with any values; and `kind` is
+            # checked because this is the ENTRY path specifically -- a CLOSE or
+            # a retry identity arriving here would mean the caller confused two
+            # different broker orders. Symbol, side and quantity are NOT
+            # cross-checked: they are deliberately not part of identity (see
+            # core/order_intent.py), and validating them here would re-create
+            # the coupling that module exists to avoid.
+            if not isinstance(intent, OrderIntent):
+                raise OrderIntentError(
+                    f"submit_order requires an OrderIntent, got {intent!r} of "
+                    f"type {type(intent).__name__}. The caller owns the trade "
+                    f"identity; the executor does not mint one."
+                )
+            if intent.kind is not IntentKind.ENTRY:
+                raise OrderIntentError(
+                    f"submit_order requires an ENTRY intent, got "
+                    f"{intent.kind!r}. Retry and close identities name "
+                    f"different broker orders and must not enter here."
+                )
+            # ONE ENTRY PER TRADE (audit F17-5). `new_intent` bounds the ordinal
+            # to 1..MAX_ORDINAL, which is a SCHEMA rule; that a trade has exactly
+            # one ENTRY is a SUBMISSION rule, and only this boundary owns it.
+            #
+            # WHY IT IS WORTH A CHECK WHILE THE ORDINAL IS STILL INVISIBLE. The
+            # ordinal reaches no broker request today, so `ENTRY/2` currently
+            # submits an order indistinguishable from `ENTRY/1`. The moment the
+            # identity is encoded onto a request, that stops being true: the two
+            # would encode to DIFFERENT venue identities and become two
+            # independently reconcilable orders under one trade the risk layer
+            # approved ONCE. Nothing downstream would refuse the second -- both
+            # are well-formed, both correlate, neither looks wrong. The guard is
+            # cheap now and unavailable to add quietly later.
+            #
+            # The identifier of the encoder is deliberately not spelled here:
+            # `tests/test_order_intent.py` and three journal test modules pin
+            # its ABSENCE from this file by substring, and prose naming it would
+            # fire those scope tripwires for no behavioural reason.
+            #
+            # DELIBERATELY NOT IN `new_intent`. Other kinds legitimately carry
+            # higher ordinals -- REBALANCE_LEG distinguishes legs by ordinal --
+            # so a global rule would forbid a shape the identity module exists
+            # to express.
+            if intent.ordinal != 1:
+                raise OrderIntentError(
+                    f"submit_order requires ENTRY ordinal 1, got "
+                    f"{intent.ordinal!r}. One logical decision opens one entry; "
+                    f"a second ENTRY under the same trade would be a broker "
+                    f"order the risk decision never authorised."
+                )
+
+            trade_id = intent.trade_id
+            shares = self._resolve_shares(signal, risk_decision)
+
+            alpaca_side = (
+                alpaca_OrderSide.BUY if signal.side.lower() == "buy" else alpaca_OrderSide.SELL
             )
 
-        if not risk_decision.approved:
-            raise ValueError(
-                f"Cannot submit order for {signal.symbol}: "
-                f"risk_decision not approved ({risk_decision.reason.value})"
-            )
+            # Initial limit price (R2-B4). The two sides are priced from
+            # DIFFERENT evidence, and that asymmetry is the safety property:
+            #
+            #   BUY  -- new exposure. Priced from the B1/B2-validated
+            #           decision-time ask, VERBATIM, or REFUSED. New exposure
+            #           must never be priced from evidence weaker than the
+            #           evidence that authorised it.
+            #   SELL -- risk reducing. Priced from the bar close minus the
+            #           configured offset, unchanged by B4. SELL bypasses B2 by
+            #           design (long-only: `sell` can only reduce), so it carries
+            #           NO validated decision-time quote -- bid/ask are still
+            #           0.0/0.0. Requiring quote evidence here would let a dead
+            #           feed or a wide book impede an exit, which inverts the
+            #           safety property. A dead feed must never trap the bot in
+            #           a position.
+            if alpaca_side == alpaca_OrderSide.BUY:
+                limit_price, evidence_refusal = \
+                    self._initial_buy_limit_from_evidence(signal)
+                if evidence_refusal is not None:
+                    record = OrderRecord(
+                        trade_id=trade_id, symbol=signal.symbol, side=signal.side,
+                        order_type="limit", qty=shares, limit_price=None,
+                        stop_loss=signal.stop_loss, take_profit=None,
+                        submitted_at=datetime.utcnow(), filled_at=None,
+                        filled_qty=0.0, filled_avg_price=0.0,
+                        status=OrderStatus.FAILED, alpaca_order_id=None,
+                        regime_at_entry=signal.regime_name,
+                        confidence_at_entry=signal.confidence,
+                        risk_decision_id=str(id(risk_decision)),
+                        error=f"quote evidence unusable: {evidence_refusal}",
+                    )
+                    self._order_log[trade_id] = record
+                    return FillResult(
+                        trade_id=trade_id, order_record=record, success=False,
+                        message=f"order not submitted ({evidence_refusal})")
+            else:
+                limit_price = self._compute_limit_price(
+                    signal.entry_price, signal.side)
 
-        # IDENTITY IS THE CALLER'S (audit F17-5). The trade is NAMED by the
-        # decision layer, above this boundary, and this method ADOPTS that
-        # name rather than minting one. The difference is the whole point:
-        # a `trade_id` minted here is born on ENTRY to the executor, so a
-        # caller that re-entered -- today by exception-and-retry, tomorrow
-        # by any wrapper someone adds -- would submit a second order under
-        # a second, unrelated identity, and nothing could afterwards tell
-        # the two apart. An identity minted ABOVE re-entry survives it.
-        #
-        # NO FALLBACK, DELIBERATELY. `intent` is keyword-only and required,
-        # so omitting it is a TypeError at the call site. A default of None
-        # handled here by minting one would be indistinguishable from the
-        # defect this unit removes -- it would restore executor-owned
-        # identity under a name that merely looks safer.
-        #
-        # VALIDATED, NOT TRUSTED. `OrderIntent` is a NamedTuple, so a
-        # caller can build one directly with any values; and `kind` is
-        # checked because this is the ENTRY path specifically -- a CLOSE or
-        # a retry identity arriving here would mean the caller confused two
-        # different broker orders. Symbol, side and quantity are NOT
-        # cross-checked: they are deliberately not part of identity (see
-        # core/order_intent.py), and validating them here would re-create
-        # the coupling that module exists to avoid.
-        if not isinstance(intent, OrderIntent):
-            raise OrderIntentError(
-                f"submit_order requires an OrderIntent, got {intent!r} of "
-                f"type {type(intent).__name__}. The caller owns the trade "
-                f"identity; the executor does not mint one."
-            )
-        if intent.kind is not IntentKind.ENTRY:
-            raise OrderIntentError(
-                f"submit_order requires an ENTRY intent, got "
-                f"{intent.kind!r}. Retry and close identities name "
-                f"different broker orders and must not enter here."
-            )
-        # ONE ENTRY PER TRADE (audit F17-5). `new_intent` bounds the ordinal
-        # to 1..MAX_ORDINAL, which is a SCHEMA rule; that a trade has exactly
-        # one ENTRY is a SUBMISSION rule, and only this boundary owns it.
-        #
-        # WHY IT IS WORTH A CHECK WHILE THE ORDINAL IS STILL INVISIBLE. The
-        # ordinal reaches no broker request today, so `ENTRY/2` currently
-        # submits an order indistinguishable from `ENTRY/1`. The moment the
-        # identity is encoded onto a request, that stops being true: the two
-        # would encode to DIFFERENT venue identities and become two
-        # independently reconcilable orders under one trade the risk layer
-        # approved ONCE. Nothing downstream would refuse the second -- both
-        # are well-formed, both correlate, neither looks wrong. The guard is
-        # cheap now and unavailable to add quietly later.
-        #
-        # The identifier of the encoder is deliberately not spelled here:
-        # `tests/test_order_intent.py` and three journal test modules pin
-        # its ABSENCE from this file by substring, and prose naming it would
-        # fire those scope tripwires for no behavioural reason.
-        #
-        # DELIBERATELY NOT IN `new_intent`. Other kinds legitimately carry
-        # higher ordinals -- REBALANCE_LEG distinguishes legs by ordinal --
-        # so a global rule would forbid a shape the identity module exists
-        # to express.
-        if intent.ordinal != 1:
-            raise OrderIntentError(
-                f"submit_order requires ENTRY ordinal 1, got "
-                f"{intent.ordinal!r}. One logical decision opens one entry; "
-                f"a second ENTRY under the same trade would be a broker "
-                f"order the risk decision never authorised."
-            )
-
-        trade_id = intent.trade_id
-        shares = self._resolve_shares(signal, risk_decision)
-
-        alpaca_side = (
-            alpaca_OrderSide.BUY if signal.side.lower() == "buy" else alpaca_OrderSide.SELL
-        )
-
-        # Initial limit price (R2-B4). The two sides are priced from
-        # DIFFERENT evidence, and that asymmetry is the safety property:
-        #
-        #   BUY  -- new exposure. Priced from the B1/B2-validated
-        #           decision-time ask, VERBATIM, or REFUSED. New exposure
-        #           must never be priced from evidence weaker than the
-        #           evidence that authorised it.
-        #   SELL -- risk reducing. Priced from the bar close minus the
-        #           configured offset, unchanged by B4. SELL bypasses B2 by
-        #           design (long-only: `sell` can only reduce), so it carries
-        #           NO validated decision-time quote -- bid/ask are still
-        #           0.0/0.0. Requiring quote evidence here would let a dead
-        #           feed or a wide book impede an exit, which inverts the
-        #           safety property. A dead feed must never trap the bot in
-        #           a position.
-        if alpaca_side == alpaca_OrderSide.BUY:
-            limit_price, evidence_refusal = \
-                self._initial_buy_limit_from_evidence(signal)
-            if evidence_refusal is not None:
+            # Venue quantity admissibility (R2-B3c), BEFORE the broker sees it.
+            # Crypto only -- equities report no authoritative minimum. A BUY
+            # below the venue minimum is refused here rather than left for the
+            # broker to reject, so an inadmissible order produces ZERO
+            # submissions. Sizing is untouched: this judges the quantity
+            # RiskManager already chose, it never proposes one.
+            refusal = self._crypto_quantity_refusal(
+                signal.symbol, shares,
+                is_buy=(alpaca_side == alpaca_OrderSide.BUY))
+            if refusal is not None:
                 record = OrderRecord(
                     trade_id=trade_id, symbol=signal.symbol, side=signal.side,
-                    order_type="limit", qty=shares, limit_price=None,
+                    order_type="limit", qty=shares, limit_price=limit_price,
                     stop_loss=signal.stop_loss, take_profit=None,
                     submitted_at=datetime.utcnow(), filled_at=None,
                     filled_qty=0.0, filled_avg_price=0.0,
@@ -2140,82 +2280,85 @@ class OrderExecutor:
                     regime_at_entry=signal.regime_name,
                     confidence_at_entry=signal.confidence,
                     risk_decision_id=str(id(risk_decision)),
-                    error=f"quote evidence unusable: {evidence_refusal}",
+                    error=f"quantity inadmissible: {refusal}",
                 )
                 self._order_log[trade_id] = record
                 return FillResult(
                     trade_id=trade_id, order_record=record, success=False,
-                    message=f"order not submitted ({evidence_refusal})")
-        else:
-            limit_price = self._compute_limit_price(
-                signal.entry_price, signal.side)
+                    message=f"order not submitted ({refusal})")
 
-        # Venue quantity admissibility (R2-B3c), BEFORE the broker sees it.
-        # Crypto only -- equities report no authoritative minimum. A BUY
-        # below the venue minimum is refused here rather than left for the
-        # broker to reject, so an inadmissible order produces ZERO
-        # submissions. Sizing is untouched: this judges the quantity
-        # RiskManager already chose, it never proposes one.
-        refusal = self._crypto_quantity_refusal(
-            signal.symbol, shares,
-            is_buy=(alpaca_side == alpaca_OrderSide.BUY))
-        if refusal is not None:
-            record = OrderRecord(
-                trade_id=trade_id, symbol=signal.symbol, side=signal.side,
-                order_type="limit", qty=shares, limit_price=limit_price,
-                stop_loss=signal.stop_loss, take_profit=None,
-                submitted_at=datetime.utcnow(), filled_at=None,
-                filled_qty=0.0, filled_avg_price=0.0,
-                status=OrderStatus.FAILED, alpaca_order_id=None,
-                regime_at_entry=signal.regime_name,
-                confidence_at_entry=signal.confidence,
-                risk_decision_id=str(id(risk_decision)),
-                error=f"quantity inadmissible: {refusal}",
+            order_req = LimitOrderRequest(
+                symbol=signal.symbol,
+                qty=shares,
+                side=alpaca_side,
+                time_in_force=self._time_in_force_for(signal.symbol),
+                limit_price=limit_price,
             )
-            self._order_log[trade_id] = record
-            return FillResult(
-                trade_id=trade_id, order_record=record, success=False,
-                message=f"order not submitted ({refusal})")
 
-        order_req = LimitOrderRequest(
-            symbol=signal.symbol,
-            qty=shares,
-            side=alpaca_side,
-            time_in_force=self._time_in_force_for(signal.symbol),
-            limit_price=limit_price,
-        )
+            # THE PROTECTED SEND (audit F17-6). Write-before-submit, one attempt,
+            # and a durable outcome, for THIS send only -- the retry below is a
+            # separate broker mutation under a separate identity and is not routed
+            # through the boundary in this slice.
+            #
+            # A REFUSAL IS NOT A BROKER FAILURE, so it is deliberately NOT caught
+            # here. A missing capability, a non-PAPER client, a failed PREPARED
+            # append or a refused permit all mean nothing was sent, and reporting
+            # them as an ordinary unfilled order would hide a safety event inside
+            # the same FillResult a rejected order produces. They propagate to the
+            # callback, which logs them.
+            outcome = self._protected_initial_submit(
+                intent=intent, order_req=order_req)
 
-        # THE PROTECTED SEND (audit F17-6). Write-before-submit, one attempt,
-        # and a durable outcome, for THIS send only -- the retry below is a
-        # separate broker mutation under a separate identity and is not routed
-        # through the boundary in this slice.
-        #
-        # A REFUSAL IS NOT A BROKER FAILURE, so it is deliberately NOT caught
-        # here. A missing capability, a non-PAPER client, a failed PREPARED
-        # append or a refused permit all mean nothing was sent, and reporting
-        # them as an ordinary unfilled order would hide a safety event inside
-        # the same FillResult a rejected order produces. They propagate to the
-        # callback, which logs them.
-        outcome = self._protected_initial_submit(
-            intent=intent, order_req=order_req)
-
-        if outcome.state is not JournalState.ACKNOWLEDGED:
-            # REJECTED or AMBIGUOUS: the broker was called exactly once and
-            # the result is durably recorded. The original broker exception is
-            # carried through unchanged so this path produces the same record
-            # and the same message it produced before the boundary existed.
-            # An AMBIGUOUS outcome reached by a SUCCESSFUL call -- a returned
-            # identity that did not match, or a missing broker order id --
-            # carries no exception, so the boundary's own bounded note is the
-            # honest description of what happened.
-            exc = outcome.exception
-            if exc is None:
-                exc = ProtectedSubmissionError(
-                    "broker submission outcome %s for %s: %s"
-                    % (outcome.state.value, outcome.client_order_id,
-                       getattr(outcome.observation, "note", None)
-                       or "no further detail recorded")
+            if outcome.state is not JournalState.ACKNOWLEDGED:
+                # REJECTED or AMBIGUOUS: the broker was called exactly once and
+                # the result is durably recorded. The original broker exception is
+                # carried through unchanged so this path produces the same record
+                # and the same message it produced before the boundary existed.
+                # An AMBIGUOUS outcome reached by a SUCCESSFUL call -- a returned
+                # identity that did not match, or a missing broker order id --
+                # carries no exception, so the boundary's own bounded note is the
+                # honest description of what happened.
+                exc = outcome.exception
+                if exc is None:
+                    exc = ProtectedSubmissionError(
+                        "broker submission outcome %s for %s: %s"
+                        % (outcome.state.value, outcome.client_order_id,
+                           getattr(outcome.observation, "note", None)
+                           or "no further detail recorded")
+                    )
+                record = OrderRecord(
+                    trade_id=trade_id,
+                    symbol=signal.symbol,
+                    side=signal.side,
+                    order_type="limit",
+                    qty=shares,
+                    limit_price=limit_price,
+                    stop_loss=signal.stop_loss,
+                    take_profit=None,
+                    submitted_at=datetime.utcnow(),
+                    filled_at=None,
+                    filled_qty=0.0,
+                    filled_avg_price=0.0,
+                    status=OrderStatus.FAILED,
+                    alpaca_order_id=None,
+                    regime_at_entry=signal.regime_name,
+                    confidence_at_entry=signal.confidence,
+                    risk_decision_id=str(id(risk_decision)),
+                    error=str(exc),
                 )
+                self._order_log[trade_id] = record
+                if self._logger:
+                    self._logger.log_error(f"submit_order failed for {signal.symbol}: {exc}")
+                return FillResult(
+                    trade_id=trade_id,
+                    order_record=record,
+                    success=False,
+                    message=str(exc),
+                )
+
+            order = outcome.broker_order
+
+            alpaca_id = str(order.id)
             record = OrderRecord(
                 trade_id=trade_id,
                 symbol=signal.symbol,
@@ -2229,180 +2372,148 @@ class OrderExecutor:
                 filled_at=None,
                 filled_qty=0.0,
                 filled_avg_price=0.0,
-                status=OrderStatus.FAILED,
-                alpaca_order_id=None,
+                status=OrderStatus.SUBMITTED,
+                alpaca_order_id=alpaca_id,
                 regime_at_entry=signal.regime_name,
                 confidence_at_entry=signal.confidence,
                 risk_decision_id=str(id(risk_decision)),
-                error=str(exc),
             )
             self._order_log[trade_id] = record
-            if self._logger:
-                self._logger.log_error(f"submit_order failed for {signal.symbol}: {exc}")
-            return FillResult(
-                trade_id=trade_id,
-                order_record=record,
-                success=False,
-                message=str(exc),
-            )
 
-        order = outcome.broker_order
+            # F17 RC-1 (T-6/T-7, RD-8 a). THE INITIAL POST-ACKNOWLEDGEMENT
+            # REGION: the poll, reconciliation (its pre-read, the protected
+            # cancel and the post-read) and the FILLED finalizations. The order
+            # is acknowledged at the venue from here on, so ANY exception that
+            # escapes this assessment -- an interrupt during the poll's sleep,
+            # a `SystemExit`, an unforeseen error -- leaves its disposition
+            # unproven. Authority is revoked through the single-call helper and
+            # the original exception is re-raised unchanged with a bare
+            # `raise`. If the helper itself fails, that failure propagates with
+            # the original as `__context__`; nothing here is ever reported as
+            # success. It ends BEFORE retry dispatch, because a dispatched
+            # retry means an identity-checked read proved the original dead.
+            try:
+                final_status = self._poll_for_fill(alpaca_id, self._timeout)
 
-        alpaca_id = str(order.id)
-        record = OrderRecord(
-            trade_id=trade_id,
-            symbol=signal.symbol,
-            side=signal.side,
-            order_type="limit",
-            qty=shares,
-            limit_price=limit_price,
-            stop_loss=signal.stop_loss,
-            take_profit=None,
-            submitted_at=datetime.utcnow(),
-            filled_at=None,
-            filled_qty=0.0,
-            filled_avg_price=0.0,
-            status=OrderStatus.SUBMITTED,
-            alpaca_order_id=alpaca_id,
-            regime_at_entry=signal.regime_name,
-            confidence_at_entry=signal.confidence,
-            risk_decision_id=str(id(risk_decision)),
-        )
-        self._order_log[trade_id] = record
+                if final_status == OrderStatus.FILLED:
+                    return self._finalize_fill(record, alpaca_id, success=True,
+                                               message="limit order filled",
+                                               client_order_id=outcome.client_order_id,
+                                               submitted_qty=order_req.qty)
 
-        # F17 RC-1 (T-6/T-7, RD-8 a). THE INITIAL POST-ACKNOWLEDGEMENT
-        # REGION: the poll, reconciliation (its pre-read, the protected
-        # cancel and the post-read) and the FILLED finalizations. The order
-        # is acknowledged at the venue from here on, so ANY exception that
-        # escapes this assessment -- an interrupt during the poll's sleep,
-        # a `SystemExit`, an unforeseen error -- leaves its disposition
-        # unproven. Authority is revoked through the single-call helper and
-        # the original exception is re-raised unchanged with a bare
-        # `raise`. If the helper itself fails, that failure propagates with
-        # the original as `__context__`; nothing here is ever reported as
-        # success. It ends BEFORE retry dispatch, because a dispatched
-        # retry means an identity-checked read proved the original dead.
-        try:
-            final_status = self._poll_for_fill(alpaca_id, self._timeout)
-
-            if final_status == OrderStatus.FILLED:
-                return self._finalize_fill(record, alpaca_id, success=True,
-                                           message="limit order filled",
-                                           client_order_id=outcome.client_order_id,
-                                           submitted_qty=order_req.qty)
-
-            # Not filled within the timeout. Reconcile against the broker
-            # before considering a retry (R2-B3a).
-            #
-            # The pre-B3a code cancelled, swallowed any exception, asserted
-            # CANCELLED locally, and retried the ORIGINAL quantity -- which
-            # double-filled on a partial fill, on a late fill, and whenever
-            # the cancel raised. Reconciliation is now the only source of
-            # truth for both "can this order still fill?" and "how much is
-            # still owed?".
-            plan = self._reconcile_for_retry(
-                alpaca_id, record, shares,
-                client_order_id=outcome.client_order_id)
-            self._order_log[trade_id] = record
-
-            if plan.already_filled:
-                # Includes the late-fill race: the order filled after the
-                # last poll, so no retry is owed and the real fill is
-                # recorded.
-                return self._finalize_fill(
-                    record, alpaca_id, success=True,
-                    message=f"limit order filled ({plan.reason})",
+                # Not filled within the timeout. Reconcile against the broker
+                # before considering a retry (R2-B3a).
+                #
+                # The pre-B3a code cancelled, swallowed any exception, asserted
+                # CANCELLED locally, and retried the ORIGINAL quantity -- which
+                # double-filled on a partial fill, on a late fill, and whenever
+                # the cancel raised. Reconciliation is now the only source of
+                # truth for both "can this order still fill?" and "how much is
+                # still owed?".
+                plan = self._reconcile_for_retry(
+                    alpaca_id, record, shares,
                     client_order_id=outcome.client_order_id,
-                    submitted_qty=order_req.qty)
-        except BaseException:
-            self._revoke_for_unproven_submission(
-                REVOKE_REASON_SUBMISSION_UNPROVEN, outcome.client_order_id)
-            raise
+                    flow_ticket=flow_ticket)
+                self._order_log[trade_id] = record
 
-        if not plan.allowed:
-            # Reconciliation refused. It has already logged CRITICAL and, for
-            # the states where exposure may differ from intent, alerted.
-            if plan.filled_qty > 0.0:
-                self._log_execution_incident(
-                    signal.symbol,
-                    f"partial fill of {plan.filled_qty} of {plan.order_qty} "
-                    f"left unfinished: no safe retry was possible "
-                    f"({plan.reason})",
-                    alert=True)
-            # F17 RC-1: the established reason token stays first, and an
-            # R-1 exit appends its fixed unproven report after it.
-            message = (f"limit order not filled within timeout; no retry "
-                       f"submitted ({plan.reason})")
-            if plan.unproven:
-                message = f"{message}; {record.error}"
-            return FillResult(
-                trade_id=trade_id,
-                order_record=record,
-                success=False,
-                message=message,
-            )
+                if plan.already_filled:
+                    # Includes the late-fill race: the order filled after the
+                    # last poll, so no retry is owed and the real fill is
+                    # recorded.
+                    return self._finalize_fill(
+                        record, alpaca_id, success=True,
+                        message=f"limit order filled ({plan.reason})",
+                        client_order_id=outcome.client_order_id,
+                        submitted_qty=order_req.qty)
+            except BaseException:
+                self._revoke_for_unproven_submission(
+                    REVOKE_REASON_SUBMISSION_UNPROVEN, outcome.client_order_id)
+                raise
 
-        retry_qty = plan.qty
-
-        # SELL retries are bounded by the current long position so a
-        # reduction can never cross through zero into a short.
-        if alpaca_side == alpaca_OrderSide.SELL:
-            clamped = self._clamp_sell_retry_qty(signal.symbol, retry_qty)
-            if clamped is None or clamped <= 0.0:
+            if not plan.allowed:
+                # Reconciliation refused. It has already logged CRITICAL and, for
+                # the states where exposure may differ from intent, alerted.
+                if plan.filled_qty > 0.0:
+                    self._log_execution_incident(
+                        signal.symbol,
+                        f"partial fill of {plan.filled_qty} of {plan.order_qty} "
+                        f"left unfinished: no safe retry was possible "
+                        f"({plan.reason})",
+                        alert=True)
+                # F17 RC-1: the established reason token stays first, and an
+                # R-1 exit appends its fixed unproven report after it.
+                message = (f"limit order not filled within timeout; no retry "
+                           f"submitted ({plan.reason})")
+                if plan.unproven:
+                    message = f"{message}; {record.error}"
                 return FillResult(
                     trade_id=trade_id,
                     order_record=record,
                     success=False,
-                    message=("limit order not filled within timeout; SELL "
-                             "retry refused (position not safely "
-                             "established)"),
+                    message=message,
                 )
-            retry_qty = clamped
 
-        if self._retry_as_market:
-            # RETRY DISPATCH (R2-B3b). Explicit, and asymmetric on purpose.
-            #
-            # BUY / new exposure is NEVER submitted unpriced: it goes to
-            # _submit_bounded_retry, which fetches one fresh quote, validates
-            # it through R2-B1 and R2-B2, and prices a LimitOrderRequest at
-            # the validated ask. SELL keeps the unpriced market retry because
-            # it reduces exposure and failing to exit is worse than slippage.
-            #
-            # RETRY IDENTITY IS DERIVED, NEVER MINTED (audit F17-5). Both
-            # retries are GENUINELY NEW broker orders -- a bounded retry
-            # re-prices from a freshly fetched and revalidated quote -- so
-            # each needs its own name. But they belong to the SAME trade,
-            # so the name is derived from the caller's `trade_id` with a
-            # different kind, never from a fresh uuid. That is exactly the
-            # case core/order_intent.py cites as proving `trade_id` alone
-            # cannot name a broker order.
-            #
-            # Ordinal is 1 on both paths because a retry is never retried
-            # (the one-retry cap below), so no allocator is needed here.
-            if alpaca_side == alpaca_OrderSide.BUY:
-                return self._submit_bounded_retry(
-                    signal, record, retry_qty, trade_id,
+            retry_qty = plan.qty
+
+            # SELL retries are bounded by the current long position so a
+            # reduction can never cross through zero into a short.
+            if alpaca_side == alpaca_OrderSide.SELL:
+                clamped = self._clamp_sell_retry_qty(signal.symbol, retry_qty)
+                if clamped is None or clamped <= 0.0:
+                    return FillResult(
+                        trade_id=trade_id,
+                        order_record=record,
+                        success=False,
+                        message=("limit order not filled within timeout; SELL "
+                                 "retry refused (position not safely "
+                                 "established)"),
+                    )
+                retry_qty = clamped
+
+            if self._retry_as_market:
+                # RETRY DISPATCH (R2-B3b). Explicit, and asymmetric on purpose.
+                #
+                # BUY / new exposure is NEVER submitted unpriced: it goes to
+                # _submit_bounded_retry, which fetches one fresh quote, validates
+                # it through R2-B1 and R2-B2, and prices a LimitOrderRequest at
+                # the validated ask. SELL keeps the unpriced market retry because
+                # it reduces exposure and failing to exit is worse than slippage.
+                #
+                # RETRY IDENTITY IS DERIVED, NEVER MINTED (audit F17-5). Both
+                # retries are GENUINELY NEW broker orders -- a bounded retry
+                # re-prices from a freshly fetched and revalidated quote -- so
+                # each needs its own name. But they belong to the SAME trade,
+                # so the name is derived from the caller's `trade_id` with a
+                # different kind, never from a fresh uuid. That is exactly the
+                # case core/order_intent.py cites as proving `trade_id` alone
+                # cannot name a broker order.
+                #
+                # Ordinal is 1 on both paths because a retry is never retried
+                # (the one-retry cap below), so no allocator is needed here.
+                if alpaca_side == alpaca_OrderSide.BUY:
+                    return self._submit_bounded_retry(
+                        signal, record, retry_qty, trade_id,
+                        intent=new_intent(
+                            intent.trade_id, IntentKind.BOUNDED_BUY_RETRY, 1),
+                    )
+                return self._submit_market_retry(
+                    signal, record, retry_qty, alpaca_side, trade_id,
                     intent=new_intent(
-                        intent.trade_id, IntentKind.BOUNDED_BUY_RETRY, 1),
+                        intent.trade_id, IntentKind.MARKET_RETRY, 1),
                 )
-            return self._submit_market_retry(
-                signal, record, retry_qty, alpaca_side, trade_id,
-                intent=new_intent(
-                    intent.trade_id, IntentKind.MARKET_RETRY, 1),
-            )
 
-        if plan.filled_qty > 0.0:
-            logger.warning(
-                "%s: limit order partially filled %s of %s and market retry "
-                "is disabled by config; remainder %s abandoned.",
-                signal.symbol, plan.filled_qty, plan.order_qty, retry_qty,
+            if plan.filled_qty > 0.0:
+                logger.warning(
+                    "%s: limit order partially filled %s of %s and market retry "
+                    "is disabled by config; remainder %s abandoned.",
+                    signal.symbol, plan.filled_qty, plan.order_qty, retry_qty,
+                )
+            return FillResult(
+                trade_id=trade_id,
+                order_record=record,
+                success=False,
+                message="limit order not filled within timeout; market retry disabled",
             )
-        return FillResult(
-            trade_id=trade_id,
-            order_record=record,
-            success=False,
-            message="limit order not filled within timeout; market retry disabled",
-        )
 
     def submit_bracket_order(self, signal, risk_decision) -> FillResult:
         """
@@ -3159,7 +3270,8 @@ class OrderExecutor:
             note=detail,
         )
 
-    def _protected_cancel(self, *, broker_order_id: str, symbol: str):
+    def _protected_cancel(self, *, broker_order_id: str, symbol: str,
+                          flow_ticket=None):
         """
         Cancel ONE broker order under full F17 protection (F17 Slice B).
 
@@ -3243,6 +3355,10 @@ class OrderExecutor:
             self._client.cancel_order(target)
 
         with lease_manager.acquire():
+            # C-1: FIRST statement of the lease body.
+            # Refused before the boundary: no lookup, no PREPARED, no permit,
+            # no DELETE; `cancel_attempted` stays False, so no revoke.
+            self._ordinary_admission.require_cancel_admissible(flow_ticket)
             try:
                 outcome = boundary.cancel(
                     target_broker_order_id=broker_order_id,
@@ -3574,6 +3690,8 @@ class OrderExecutor:
             )
 
         with lease_manager.acquire():
+            # Ordinary admission: first statement in the lease body.
+            self._ordinary_admission.require_mutation_open(where)
             # BEFORE THE FIRST DURABLE BYTE, AND AFTER ADMISSION. See the
             # docstring: this is the window the SELL revalidation needs.
             order_req = request_factory()

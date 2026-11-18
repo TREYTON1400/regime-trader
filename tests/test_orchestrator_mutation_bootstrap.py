@@ -963,12 +963,30 @@ class TestShutdownOwnership:
         orc._save_snapshot = lambda: order.append("snapshot")
         orc._print_session_summary = lambda: order.append("summary")
 
+        # G2-L C1 (owner-authorized): faithful doubles of the D8 lifecycle
+        # surface. Ordinary admission closes and reports no admitted flow;
+        # liquidation admission closes with no active scope -- so the
+        # NORMAL complete-flow branch runs and every original assertion
+        # below is exercised. `cancel_all_orders` stays a no-touch sentinel.
         class _Exec:
             def cancel_all_orders(self_inner):
                 order.append("cancel_all_orders")
                 return 0
 
+            def close_ordinary_admission(self_inner):
+                order.append("ordinary_admission.close")
+
+            def ordinary_flows_active(self_inner):
+                return 0
+
         class _Runtime:
+            def close_liquidation_admission_for_shutdown(self_inner):
+                order.append("liquidation_admission.close")
+                return 0
+
+            def liquidation_scopes_active(self_inner):
+                return 0
+
             def close(self_inner):
                 order.append("runtime.close")
 
@@ -1015,20 +1033,36 @@ class TestShutdownOwnership:
     def test_29_a_failing_cancel_cannot_skip_the_close(self, monkeypatch):
         """
         REWRITTEN FOR D8-A. There is no cancel to fail any more: shutdown
-        must not touch the executor at all -- an executor that raises on
-        ANY attribute access is never reached -- and the close still runs.
+        must not touch the executor's broker surface at all -- an executor
+        that raises on ANY other attribute access is never reached -- and
+        the close still runs.
+
+        G2-L C1 (owner-authorized; the approved `_AdmissionOnlyExecutor`
+        pattern): the D8 lifecycle's step-1 admission close and quiescence
+        read are the ONLY executor calls shutdown may make. They are
+        recorded separately and pinned exactly; every other attribute still
+        raises and is recorded as a forbidden touch.
         """
         order = []
+        admission = []
         orc = self._live_orc(monkeypatch, order)
 
         class _Exec:
             def __getattribute__(self_inner, name):
+                if name in ("close_ordinary_admission",
+                            "ordinary_flows_active"):
+                    def call(*a):
+                        admission.append(name)
+                        return 0 if name == "ordinary_flows_active" else None
+                    return call
                 order.append("executor." + name)
                 raise RuntimeError("executor touched: %s" % name)
 
         orc.order_executor = _Exec()
         orc.shutdown()
         assert not any(e.startswith("executor.") for e in order), order
+        assert admission == ["close_ordinary_admission",
+                             "ordinary_flows_active"]
         assert "runtime.close" in order
         assert orc._mutation_runtime is None
 

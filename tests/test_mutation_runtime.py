@@ -596,17 +596,23 @@ class TestSurface:
     def test_31_the_public_surface_is_exactly_the_composed_objects(self):
         public = sorted(n for n in dir(MutationRuntime)
                         if not n.startswith("_"))
+        # Owner-approved test contract: the D8 lifecycle runtime adds
+        # exactly three shutdown-only methods. The list stays EXACT, so any
+        # further public name still fails this pin.
         assert public == [
             "cancel_boundary",
             "close",
+            "close_liquidation_admission_for_shutdown",
             "liquidation_authorizer",
             "liquidation_boundary",
+            "liquidation_scopes_active",
             "mutation_authority",
             "mutation_lease_manager",
             "permit_registry",
             "replay_verdict",
             "session",
             "submission_boundary",
+            "wait_liquidation_drained",
         ], public
 
     @pytest.mark.parametrize("name", [
@@ -1058,3 +1064,85 @@ class TestCancellationComposition:
                 assert "Optional" not in ast.unparse(node.annotation), \
                     ast.unparse(node)
         assert "Optional[CancelBoundary]" not in _source()
+
+
+# ===========================================================================
+# Owner-approved test contract: the three additive shutdown methods.
+# ===========================================================================
+
+class TestShutdownSurfaceProposed:
+
+    def test_31b_the_public_surface_is_source_derived(self):
+        import inspect
+        import core.mutation_runtime as MR
+        tree = ast.parse(inspect.getsource(MR))
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "MutationRuntime")
+        source_public = sorted(
+            f.name for f in klass.body
+            if isinstance(f, ast.FunctionDef) and not f.name.startswith("_"))
+        runtime_public = sorted(n for n in dir(MutationRuntime)
+                                if not n.startswith("_"))
+        assert source_public == runtime_public
+        assert {"close_liquidation_admission_for_shutdown",
+                "liquidation_scopes_active",
+                "wait_liquidation_drained"} <= set(source_public)
+
+    def test_35_liquidation_admission_close_is_one_way_and_releases_nothing(
+            self, tmp_path):
+        import core.mutation_journal as J
+        from core.liquidation_boundary import LiquidationAdmissionClosedError
+        from tests.test_liquidation_boundary import build, cap
+        rt, client = build(tmp_path)
+        try:
+            writer = rt.session.writer
+            authority = rt.mutation_authority.state
+            assert rt.liquidation_scopes_active() == 0
+            assert rt.close_liquidation_admission_for_shutdown() == 0
+            assert rt.close_liquidation_admission_for_shutdown() == 0
+            with pytest.raises(LiquidationAdmissionClosedError):
+                rt.liquidation_boundary.execute(capability=cap(rt))
+            assert client.calls == 0
+            assert writer.state is J.WriterState.READY
+            assert rt.mutation_authority.state is authority
+            assert rt._closed is False
+            assert rt.wait_liquidation_drained(0.0) is True
+        finally:
+            rt.close()
+
+    def test_36_the_drain_wait_is_bounded_and_admits_or_closes_nothing(
+            self, tmp_path):
+        import threading
+        import time
+        import core.mutation_journal as J
+        from tests.test_liquidation_boundary import FakeClient, build, cap
+        entered, release = threading.Event(), threading.Event()
+
+        def on_call():
+            entered.set()
+            assert release.wait(10.0)
+        rt, client = build(tmp_path, client=FakeClient(on_call=on_call))
+        c = cap(rt)
+        t = threading.Thread(
+            target=lambda: rt.liquidation_boundary.execute(capability=c))
+        t.start()
+        try:
+            assert entered.wait(10.0)
+            writer = rt.session.writer
+            assert rt.liquidation_scopes_active() == 1
+            t0 = time.monotonic()
+            assert rt.wait_liquidation_drained(0.2) is False
+            assert 0.18 <= time.monotonic() - t0 < 2.0
+            assert rt.wait_liquidation_drained(0.0) is False
+            assert rt.liquidation_scopes_active() == 1
+            assert writer.state is J.WriterState.READY and not rt._closed
+            release.set()
+            t.join(10.0)
+            assert rt.wait_liquidation_drained(1.0) is True
+            assert rt.liquidation_scopes_active() == 0
+            assert client.calls == 1
+            assert writer.state is J.WriterState.READY and not rt._closed
+        finally:
+            release.set()
+            t.join(10.0)
+            rt.close()

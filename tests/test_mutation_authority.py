@@ -109,6 +109,52 @@ def _code_only(relpath=MODULE):
     return ast.unparse(ast.fix_missing_locations(tree))
 
 
+def _orchestrator_code_outside_backup_revoke(src):
+    """
+    G2-L C3 (OWNER-AUTHORIZED, ONE PINNED SITE). The D8 lifecycle keeps its
+    approved backup revocation on an unproven shutdown closure in EXACTLY
+    one method, `Orchestrator._ensure_revoked`, which may reach the runtime's
+    authority ONLY as `getattr(runtime, 'mutation_authority', None)` and may
+    revoke it exactly once. It imports no authority type, names no
+    `MutationHaltError`, and stores no authority on the orchestrator.
+    The site is validated here and removed; the REST of the module is
+    returned for the unchanged general census in `test_57`. Any second
+    site anywhere -- or a second reference inside the pinned method --
+    therefore fails.
+    """
+    tree = ast.parse(src)
+    klass = [n for n in tree.body if isinstance(n, ast.ClassDef)
+             and n.name == "Orchestrator"]
+    assert len(klass) == 1, "Orchestrator class missing or duplicated"
+    sites = [f for f in klass[0].body if isinstance(f, ast.FunctionDef)
+             and f.name == "_ensure_revoked"]
+    assert len(sites) == 1, "the pinned revoke site is missing or duplicated"
+    fn = sites[0]
+    body = list(fn.body)
+    if (body and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        body = body[1:]
+    fn_code = "\n".join(ast.unparse(s) for s in body)
+    assert fn_code.count("mutation_authority") == 1, fn_code
+    assert "getattr(runtime, 'mutation_authority', None)" in fn_code
+    assert fn_code.count(".revoke(") == 1, fn_code
+    for forbidden in ("MutationAuthority", "MutationHaltError", "import",
+                      "self._authority", "self.authority",
+                      "self.mutation_authority", "lease_manager"):
+        assert forbidden not in fn_code, forbidden
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target])
+            for t in targets:
+                assert not (isinstance(t, ast.Attribute)
+                            and isinstance(t.value, ast.Name)
+                            and t.value.id == "self"), ast.unparse(t)
+    klass[0].body.remove(fn)
+    return tw.code_only(ast.unparse(tree))
+
+
 def _strip_docstring(fn):
     """
     One function's source with its docstring removed.
@@ -1431,6 +1477,11 @@ class TestSurfaceAndUnwired:
                     "core/submission_boundary.py",
                     "core/mutation_replay_gate.py"):
             code = tw.code_only(_source(rel))
+            if rel == "core/orchestrator.py":
+                # G2-L C3: the one owner-authorized backup-revoke site is
+                # validated and excluded; the general census below then
+                # applies, unchanged, to every other line of the module.
+                code = _orchestrator_code_outside_backup_revoke(_source(rel))
             if rel == tw.PROTECTED_SUBMIT_OWNER_REL:
                 # F17-6. THE ONE MODULE THAT MAY REACH AN AUTHORITY, AND ONLY
                 # THROUGH THE LEASE MANAGER THAT SERIALISES AGAINST IT.
@@ -1449,6 +1500,50 @@ class TestSurfaceAndUnwired:
             for forbidden in ("mutation_authority", "MutationAuthority",
                               "MutationHaltError"):
                 assert forbidden not in code, (rel, forbidden)
+
+    def test_57b_the_backup_revoke_exception_is_exactly_one_site(self):
+        """
+        G2-L C3 NEGATIVE CONTROLS. The pinned exception must not widen: an
+        authority reference anywhere else in the orchestrator, a second one
+        inside the pinned method, a stored authority, or an authority type
+        import is each REJECTED.
+        """
+        src = _source("core/orchestrator.py")
+        forbidden = ("mutation_authority", "MutationAuthority",
+                     "MutationHaltError")
+        real = _orchestrator_code_outside_backup_revoke(src)
+        assert not any(t in real for t in forbidden)
+
+        anchor_def = "    def _ensure_revoked(self, record: dict) -> None:\n"
+        anchor_get = 'getattr(runtime, "mutation_authority", None))'
+        anchor_rt = '        runtime = self.__dict__.get("_mutation_runtime")\n'
+        assert src.count(anchor_def) == 1 and src.count(anchor_get) == 1
+
+        # (a) an extra authority-access site in ANOTHER method
+        extra = src.replace(anchor_def,
+                            "    def _extra_site(self):\n"
+                            "        rt = self.__dict__.get('_mutation_runtime')\n"
+                            "        return getattr(rt, 'mutation_authority')\n\n"
+                            + anchor_def)
+        code = _orchestrator_code_outside_backup_revoke(extra)
+        assert "mutation_authority" in code      # => test_57 rejects it
+
+        # (b) a second reference inside the pinned method
+        second = src.replace(anchor_get, anchor_get[:-1]
+                             + ' or getattr(runtime, "mutation_authority",'
+                             ' None))')
+        with pytest.raises(AssertionError):
+            _orchestrator_code_outside_backup_revoke(second)
+
+        # (c)/(d) a stored authority, or an authority type import, inside it
+        start = src.index(anchor_def)
+        at = src.index(anchor_rt, start) + len(anchor_rt)
+        for injected in ("        self._authority = None\n",
+                         "        from core.mutation_authority import "
+                         "MutationAuthority\n"):
+            bad = src[:at] + injected + src[at:]
+            with pytest.raises(AssertionError):
+                _orchestrator_code_outside_backup_revoke(bad)
 
     def test_57a_the_runtime_census_cannot_be_emptied(self):
         """

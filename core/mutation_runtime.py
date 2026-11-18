@@ -50,6 +50,7 @@ before startup depends on it.
 """
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 from core.cancel_boundary import CancelBoundary
@@ -57,6 +58,7 @@ from core.cancel_permit import CancelPermitRegistry
 from core.liquidation_boundary import (
     LiquidationBoundary,
     LiquidationLifecycleGate,
+    LiquidationRuntimeBusyError,
 )
 from core.liquidation_permit import LiquidationAuthorizer
 from core.mutation_authority import MutationAuthority
@@ -314,6 +316,44 @@ class MutationRuntime:
         return self._liquidation_boundary
 
     # -- lifetime ---------------------------------------------------------
+
+    def close_liquidation_admission_for_shutdown(self) -> int:
+        """
+        Shutdown step 1. Close liquidation
+        admission ONE-WAY and return the number of scopes still active.
+        An active scope (already admitted) is left to finish; no NEW
+        liquidation may begin. Never raises the busy refusal; releases
+        nothing (that stays `close()`'s job).
+        """
+        gate = self._liquidation_lifecycle
+        try:
+            gate.close_admission()
+        except LiquidationRuntimeBusyError:
+            pass
+        return gate.active
+
+    def liquidation_scopes_active(self) -> int:
+        """Diagnostic count of admitted liquidation
+        scopes still running. Read-only; never an admission test."""
+        return self._liquidation_lifecycle.active
+
+    def wait_liquidation_drained(self, timeout: float,
+                                 poll_seconds: float = 0.05) -> bool:
+        """
+        Wait at most `timeout` seconds for every
+        already-admitted liquidation scope to finish. True when none is
+        active. Bounded and sleeping (the existing lifecycle gate offers no
+        condition variable and its module is not edited). Admits nothing,
+        closes nothing, releases nothing.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self._liquidation_lifecycle.active == 0:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(float(poll_seconds), remaining))
 
     def close(self) -> None:
         """

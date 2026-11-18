@@ -179,6 +179,24 @@ class ShutdownIncompleteError(RuntimeError):
     """
 
 
+# --- D8 lifecycle: shutdown admission closure, shared drain, hold ----------
+#: The ORIGINAL shutdown budget (30 s cooperative budget,
+#: deadline set ONCE at step 1). Admitted flows may drain within it; expiry
+#: with flows still active enters the operator hold. Module constant so a
+#: test may shorten it.
+SHUTDOWN_DRAIN_BUDGET_SECONDS: float = 30.0
+#: How often a process in OPERATOR HOLD re-logs its status (blocking wait;
+#: never a busy loop).
+SHUTDOWN_HOLD_STATUS_LOG_INTERVAL_SECONDS: float = 60.0
+
+
+#: Revoke reason for an unproven step-1 closure (defence in depth; the
+#: admission closure itself does not depend on revocation).
+REVOKE_REASON_SHUTDOWN_CLOSURE_UNPROVEN = (
+    "shutdown could not prove that ordinary mutation admission is closed; "
+    "no further protected mutation may be made by this process")
+
+
 class ShutdownState(Enum):
     """
     Where shutdown stands. OBSERVABLE, and never a statement about the
@@ -197,6 +215,12 @@ class ShutdownState(Enum):
     INCOMPLETE = "incomplete"
     #: Every step finished, including finalization. Idempotent from here.
     COMPLETE = "complete"
+    #: TERMINAL NON-TRADING OPERATOR HOLD:
+    #: closure unproven, or the drain budget expired with admitted flows
+    #: still active. The runtime and journal stay owned by this process; no
+    #: automatic restart, retry or repeated close; only process termination
+    #: ends it. Never a statement about broker state.
+    OPERATOR_HOLD = "operator_hold"
 
 
 #: Pause between shutdown attempts while cleanup is refused or incomplete.
@@ -362,6 +386,10 @@ class Orchestrator:
         # Shutdown: ADMISSION (`_shutdown_requested`, never reset) is kept
         # separate from COMPLETION, so a refused release can be retried.
         self._shutdown_requested: bool = False
+        # Shutdown-request admission closure (OD-PS1): pre-created before any
+        # thread exists; shared with the executor built in _startup_components.
+        from core.order_executor import OrdinaryAdmissionSignal
+        self._ordinary_admission_signal = OrdinaryAdmissionSignal()
         # Names of components whose stop SUCCEEDED -- per component, so a
         # failed stop is retried and a successful one is never repeated.
         self._shutdown_stopped_components: set = set()
@@ -809,6 +837,8 @@ class Orchestrator:
             # production consumer of it; every other cancellation surface in
             # this codebase remains unprotected and is deferred.
             cancel_boundary=cancel_boundary,
+            # The shared shutdown-request admission signal (OD-PS1).
+            ordinary_admission_signal=self._ordinary_admission_signal,
         )
 
         self.dashboard = TerminalDashboard(self.config)
@@ -2675,12 +2705,19 @@ class Orchestrator:
         while cleanup runs, changes nothing and interrupts nothing.
         """
         self._shutdown_requested = True
+        # Shutdown-request admission closure (OD-PS1): one more lock-free
+        # store; half-built-object safe; no exception path.
+        sig = self.__dict__.get("_ordinary_admission_signal")
+        if sig is not None:
+            sig.closing = True
 
     @property
     def shutdown_state(self) -> "ShutdownState":
         """Where shutdown stands. Local cleanup only -- never broker state."""
         if getattr(self, "_shutdown_complete", False):
             return ShutdownState.COMPLETE
+        if self.__dict__.get("_shutdown_hold") is not None:
+            return ShutdownState.OPERATOR_HOLD
         lock = self.__dict__.get("_shutdown_lock")
         if lock is not None and lock.locked():
             return ShutdownState.IN_PROGRESS
@@ -2741,9 +2778,24 @@ class Orchestrator:
                 state = self.shutdown()
                 if state is ShutdownState.COMPLETE:
                     return state
+                if state is ShutdownState.OPERATOR_HOLD:
+                    # Terminal hold: never returns; never retries.
+                    self._operator_hold_wait()
                 reason = "another shutdown attempt is in progress"
             except Exception as exc:
                 reason = "%s: %s" % (type(exc).__name__, exc)
+            except BaseException as interrupt:
+                # On the TERMINAL-HOLD path the hold takes priority over
+                # re-raising (H-5). Record, do not propagate, hold (ownership
+                # retained). Off that path a step-1 interruption is
+                # re-raised after the one-time teardown.
+                hold = self.__dict__.get("_shutdown_hold")
+                if hold is None:
+                    raise
+                hold.setdefault("absorbed_by_cleanup_owner", []).append(
+                    type(interrupt).__name__)
+                self._log_hold(hold)
+                self._operator_hold_wait()
             now = clock()
             if reason != last_reason or \
                     now - last_logged >= SHUTDOWN_STATUS_LOG_INTERVAL_SECONDS:
@@ -2831,6 +2883,9 @@ class Orchestrator:
         try:
             if getattr(self, "_shutdown_complete", False):
                 return ShutdownState.COMPLETE  # idempotent
+            # A HELD process never re-attempts anything.
+            if self.__dict__.get("_shutdown_hold") is not None:
+                return ShutdownState.OPERATOR_HOLD
 
             # 1. ADMISSION CLOSES FIRST AND STAYS CLOSED.
             if not self._shutdown_requested or getattr(
@@ -2842,41 +2897,34 @@ class Orchestrator:
                     "Retrying shutdown cleanup for session %s; admission "
                     "stays closed.", self.session_id)
             self._shutdown_requested = True
+            # The ORIGINAL budget's deadline is set ONCE, at the first
+            # step 1, and shared by every drain (never reset).
+            if self.__dict__.get("_shutdown_deadline") is None:
+                self._shutdown_deadline = (time.monotonic()
+                                           + float(SHUTDOWN_DRAIN_BUDGET_SECONDS))
+            # Step-1 closure never raises an Exception. An INTERRUPTION
+            # (BaseException) latches the hold, attempts safe local teardown
+            # ONCE, and is then re-raised; on the terminal-hold path the
+            # cleanup owner keeps the hold (see complete_shutdown).
+            try:
+                closure = self._close_ordinary_admission_step1()
+            except BaseException as interrupt:
+                self._on_step1_interrupt(interrupt)
+                raise
 
             try:
-                # 2-4. COMPONENT TEARDOWN, tracked per component. All three
-                # are attempted even if one fails; none is skipped.
-                stopped = [
-                    # 2. Dashboard
-                    self.dashboard is None or self._stop_component(
-                        "dashboard", lambda: self.dashboard.stop()),
-                    # 3. Unsubscribe bars
-                    self.market_data is None or self._stop_component(
-                        "market_data",
-                        lambda: self.market_data.unsubscribe_all()),
-                    # 4. Stop position tracker
-                    self.tracker is None or self._stop_component(
-                        "tracker", lambda: self.tracker.stop()),
-                ]
+                # 2-5. LOCAL TEARDOWN (unchanged statements; extracted so the
+                # interruption path can attempt it ONCE).
+                stopped = self._local_teardown()
 
-                # 4b. Stop the risk-off worker (L1). After the tracker, so no
-                # new fill nudges arrive; before the runtime closes below.
-                # Safe to repeat. Not raising here keeps the rest of the
-                # attempt running; `_release_mutation_runtime` re-checks and
-                # refuses to close under a worker that is still alive.
-                self._stop_risk_worker()
-
-                # 5. NO BROKER CANCELLATION (D8-A containment, owner-approved).
-                #
-                # Shutdown used to issue an unjournalled bulk `DELETE /orders`
-                # here and log the broker's count as if it were a completed
-                # cancellation. There is no protected bulk cancellation yet,
-                # so shutdown performs NO broker mutation at all -- no bulk
-                # or individual cancel, no SDK fallback, no liquidation and
-                # no broker query. The operator is told plainly what that
-                # means instead, on every attempt. TEMPORARY: D8 remains
-                # OPEN pending a protected design and its certification.
-                self._warn_no_shutdown_cancellation()
+                # 5a. NOTHING BELOW (runtime release,
+                # finalization, any future D8 step) RUNS UNLESS step-1 closure
+                # is PROVEN and admitted flows DRAINED within the original
+                # budget. Otherwise: terminal non-trading OPERATOR HOLD.
+                hold = self._operator_hold_reason(closure)
+                if hold is not None:
+                    self._enter_operator_hold(hold)
+                    return ShutdownState.OPERATOR_HOLD
 
                 # 5c. A COMPONENT THAT DID NOT STOP BLOCKS EVERYTHING BELOW.
                 # Releasing the journal or finalizing while a stream or the
@@ -2923,6 +2971,356 @@ class Orchestrator:
             return ShutdownState.COMPLETE
         finally:
             lock.release()
+
+    # --- Step-1 closure, shared drain, OPERATOR HOLD -----------------------
+    def _local_teardown(self) -> list:
+        """Steps 2-5, statements unchanged from HEAD. Safe to call on the
+        interruption path: it never releases the runtime or finalizes."""
+        # 2-4. COMPONENT TEARDOWN, tracked per component. All three
+        # are attempted even if one fails; none is skipped.
+        stopped = [
+            # 2. Dashboard
+            self.dashboard is None or self._stop_component(
+                "dashboard", lambda: self.dashboard.stop()),
+            # 3. Unsubscribe bars
+            self.market_data is None or self._stop_component(
+                "market_data",
+                lambda: self.market_data.unsubscribe_all()),
+            # 4. Stop position tracker
+            self.tracker is None or self._stop_component(
+                "tracker", lambda: self.tracker.stop()),
+        ]
+
+        # 4b. Stop the risk-off worker (L1). After the tracker, so no
+        # new fill nudges arrive; before the runtime closes below.
+        # Safe to repeat. Not raising here keeps the rest of the
+        # attempt running; `_release_mutation_runtime` re-checks and
+        # refuses to close under a worker that is still alive.
+        self._stop_risk_worker()
+
+        # 5. NO BROKER CANCELLATION (D8-A containment, owner-approved).
+        #
+        # Shutdown used to issue an unjournalled bulk `DELETE /orders`
+        # here and log the broker's count as if it were a completed
+        # cancellation. There is no protected bulk cancellation yet,
+        # so shutdown performs NO broker mutation at all -- no bulk
+        # or individual cancel, no SDK fallback, no liquidation and
+        # no broker query. The operator is told plainly what that
+        # means instead, on every attempt. TEMPORARY: D8 remains
+        # OPEN pending a protected design and its certification.
+        self._warn_no_shutdown_cancellation()
+        return stopped
+
+    def _close_ordinary_admission_step1(self) -> dict:
+        """
+        Close ordinary admission ONCE; return the LATCHED record.
+
+        "closed" only after `close_ordinary_admission()` RETURNED; the
+        record is latched "unproven" BEFORE any executor access. An ordinary
+        Exception is caught here (unproven, revoke). A BaseException
+        propagates to `shutdown`, which calls `_on_step1_interrupt`.
+        """
+        prior = self.__dict__.get("_shutdown_admission_closure")
+        if prior is not None:
+            return prior
+        record = {"result": "unproven", "phase": "start", "exception": None,
+                  "authority": None}
+        self._shutdown_admission_closure = record
+        try:
+            # (a) the orchestrator-owned pre-created signal. One plain
+            # store, no executor access, no lock, no revoke: every admission
+            # (flow, mutation, cancel) of the executor built by
+            # _startup_components refuses from here on.
+            record["phase"] = "signal"
+            sig = self.__dict__.get("_ordinary_admission_signal")
+            if sig is not None:
+                sig.closing = True
+                record["signal_closed"] = True
+            # (b) liquidation admission, one-way.
+            record["phase"] = "liquidation"
+            runtime = self.__dict__.get("_mutation_runtime")
+            if runtime is not None:
+                record["liquidation_active"] = int(
+                    runtime.close_liquidation_admission_for_shutdown())
+                record["liquidation_closed"] = True
+            # (c) the executor gate itself (repeats the store; _open=False).
+            executor = self.__dict__.get("order_executor")
+            if executor is None:
+                record.update(result=("closed" if runtime is not None
+                                      else "not_applicable"), phase=None)
+                return record
+            record["phase"] = "access"
+            close = executor.close_ordinary_admission
+            record["phase"] = "call"
+            close()
+            record.update(result="closed", phase=None)
+            return record
+        except Exception as exc:
+            record["exception"] = type(exc).__name__
+            self._fail_closed_unproven(record)
+            return record
+
+    def _ensure_revoked(self, record: dict) -> None:
+        """Revoke on an unproven closure (defence in depth: the admission
+        closure is revoke-independent). Revoke unless already revoked.
+        Ordinary failures recorded; an interrupt propagates."""
+        runtime = self.__dict__.get("_mutation_runtime")
+        authority = (None if runtime is None
+                     else getattr(runtime, "mutation_authority", None))
+        if authority is None:
+            record["authority"] = "no_runtime_authority"
+            return
+        try:
+            if getattr(getattr(authority, "state", None), "value",
+                       None) != "revoked":
+                authority.revoke(
+                    reason=REVOKE_REASON_SHUTDOWN_CLOSURE_UNPROVEN,
+                    exception_type=record.get("exception"))
+            state = getattr(getattr(authority, "state", None), "value", None)
+            record["authority"] = ("revoked" if state == "revoked"
+                                   else "not_revoked:%s" % state)
+        except Exception as exc:
+            record["authority"] = "revoke_failed:%s" % type(exc).__name__
+
+    def _ensure_admission_closed(self, record: dict) -> None:
+        """Revoke-INDEPENDENT closures, repeated on the interrupt path
+        (idempotent plain store; one-way liquidation close)."""
+        sig = self.__dict__.get("_ordinary_admission_signal")
+        if sig is not None:
+            sig.closing = True
+            record["signal_closed"] = True
+        runtime = self.__dict__.get("_mutation_runtime")
+        if runtime is not None and not record.get("liquidation_closed"):
+            try:
+                record["liquidation_active"] = int(
+                    runtime.close_liquidation_admission_for_shutdown())
+                record["liquidation_closed"] = True
+            except Exception as exc:
+                record["liquidation_closed"] = "failed:%s" % type(
+                    exc).__name__
+
+    def _fail_closed_unproven(self, record: dict) -> None:
+        record["result"] = "unproven"
+        self._ensure_revoked(record)
+
+    def _on_step1_interrupt(self, interrupt: BaseException) -> None:
+        """
+        An interruption during step 1: latch unproven + HOLD,
+        ensure revocation, attempt safe local teardown ONCE,
+        record any secondary interruption, then return so `shutdown`
+        RE-RAISES the original interruption. Never releases the runtime.
+        """
+        record = self.__dict__.get("_shutdown_admission_closure")
+        if record is None:
+            record = {"result": "unproven", "phase": "before_record",
+                      "exception": None, "authority": None}
+            self._shutdown_admission_closure = record
+        record["result"] = "unproven"
+        if record.get("exception") is None:
+            record["exception"] = type(interrupt).__name__
+        teardown = {"attempted": False, "completed": False,
+                    "interrupted_by": None, "stopped": None}
+        hold = {"reason": "step1_interrupted", "closure": record,
+                "interrupt": type(interrupt).__name__, "teardown": teardown,
+                "secondary_interrupts": []}
+        self._shutdown_hold = hold
+        self._shutdown_last_refusal = "OperatorHold"
+        try:
+            self._ensure_admission_closed(record)
+        except BaseException as second:
+            hold["secondary_interrupts"].append(type(second).__name__)
+        try:
+            self._ensure_revoked(record)
+        except BaseException as second:
+            record["authority"] = "revoke_interrupted:%s" % type(
+                second).__name__
+            hold["secondary_interrupts"].append(type(second).__name__)
+        teardown["attempted"] = True
+        try:
+            teardown["stopped"] = self._local_teardown()
+            teardown["completed"] = True
+        except BaseException as third:
+            teardown["interrupted_by"] = type(third).__name__
+            hold["secondary_interrupts"].append(type(third).__name__)
+        hold["runtime_retained"] = (
+            self.__dict__.get("_mutation_runtime") is not None)
+        self._log_hold(hold)
+
+    def _operator_hold_reason(self, closure: dict):
+        """None => proceed to release. Else a HOLD record."""
+        result = closure.get("result")
+        if result == "not_applicable":
+            return None
+        if result == "unproven":
+            return {"reason": "closure_unproven", "closure": closure}
+        executor = self.__dict__.get("order_executor")
+        if executor is None:
+            return self._liquidation_drain_or_hold(closure)
+        try:
+            flows = int(executor.ordinary_flows_active())
+            if flows == 0:
+                return self._liquidation_drain_or_hold(closure)
+            remaining = max(0.0, self._shutdown_deadline - time.monotonic())
+            try:
+                drained = bool(executor.wait_ordinary_flows_drained(remaining))
+            except Exception:
+                raise
+            except BaseException as interrupt:
+                self._enter_operator_hold({
+                    "reason": "drain_interrupted", "closure": closure,
+                    "interrupt": type(interrupt).__name__,
+                    "flows_at_entry": flows})
+                raise
+            if drained:
+                return self._liquidation_drain_or_hold(closure)
+            return {"reason": "drain_budget_expired", "closure": closure,
+                    "flows_at_entry": flows,
+                    "flows_at_expiry": int(executor.ordinary_flows_active()),
+                    "budget_seconds": float(SHUTDOWN_DRAIN_BUDGET_SECONDS)}
+        except Exception as exc:
+            closure.update(phase="flows", exception=type(exc).__name__)
+            self._fail_closed_unproven(closure)
+            return {"reason": "closure_unproven", "closure": closure}
+
+    def _liquidation_drain_or_hold(self, closure: dict):
+        """
+        Liquidation admission was
+        closed one-way at step 1; an already-admitted scope may finish, but
+        only within the ORIGINAL shutdown budget (same deadline as the flow
+        drain; never reset). Still active at expiry -> OPERATOR_HOLD with
+        the runtime retained. None => safe to proceed to release.
+        """
+        runtime = self.__dict__.get("_mutation_runtime")
+        if runtime is None:
+            return None
+        try:
+            active = int(runtime.liquidation_scopes_active())
+            if active == 0:
+                return None
+            remaining = max(0.0, self._shutdown_deadline - time.monotonic())
+            try:
+                drained = bool(runtime.wait_liquidation_drained(remaining))
+            except Exception:
+                raise
+            except BaseException as interrupt:
+                self._enter_operator_hold({
+                    "reason": "liquidation_drain_interrupted",
+                    "closure": closure,
+                    "interrupt": type(interrupt).__name__,
+                    "liquidation_active_at_entry": active})
+                raise
+            if drained:
+                return None
+            return {"reason": "liquidation_drain_budget_expired",
+                    "closure": closure,
+                    "liquidation_active_at_entry": active,
+                    "liquidation_active_at_expiry":
+                        int(runtime.liquidation_scopes_active()),
+                    "budget_seconds": float(SHUTDOWN_DRAIN_BUDGET_SECONDS)}
+        except Exception as exc:
+            closure.update(phase="liquidation_drain",
+                           exception=type(exc).__name__)
+            self._fail_closed_unproven(closure)
+            return {"reason": "closure_unproven", "closure": closure}
+
+    def _enter_operator_hold(self, hold: dict) -> None:
+        """Latch the HOLD (runtime and journal stay owned; nothing closed)."""
+        hold["runtime_retained"] = (
+            self.__dict__.get("_mutation_runtime") is not None)
+        self._shutdown_hold = hold
+        self._shutdown_last_refusal = "OperatorHold"
+        self._log_hold(hold)
+
+    # The ownership sentence states the ACTUAL local fact at hold entry
+    # (structured twin: operator_hold_report()["runtime_owned"]).
+    HOLD_OWNERSHIP_RETAINED = (
+        "The mutation runtime and its journal remain OWNED by this process "
+        "and were NOT released")
+    HOLD_OWNERSHIP_ABSENT = (
+        "This process holds NO mutation runtime and therefore NO mutation "
+        "journal (none was present at hold entry); the hold released "
+        "nothing")
+
+    def _log_hold(self, hold: dict) -> None:
+        try:
+            closure = hold.get("closure") or {}
+            ownership = (self.HOLD_OWNERSHIP_RETAINED
+                         if self.__dict__.get("_mutation_runtime") is not None
+                         else self.HOLD_OWNERSHIP_ABSENT)
+            logger.critical(
+                "SHUTDOWN OPERATOR HOLD for session %s: reason=%s; closure=%s "
+                "(phase=%s, exception=%s); mutation authority=%s; teardown=%s. "
+                "Trading is stopped: no new ordinary flow or mutation is "
+                "admitted. %s; no automatic restart, "
+                "retry or repeated close will occur, and signals do not resume "
+                "cleanup. Already-admitted flows may still finish. End the "
+                "hold only by terminating this process; fresh replay at the "
+                "next start decides.",
+                getattr(self, "session_id", "?"), hold.get("reason"),
+                closure.get("result"), closure.get("phase"),
+                closure.get("exception"), closure.get("authority"),
+                hold.get("teardown"), ownership)
+        except Exception:
+            pass
+
+    def operator_hold_report(self) -> Optional[dict]:
+        """Local facts only; never a broker claim."""
+        hold = self.__dict__.get("_shutdown_hold")
+        if hold is None:
+            return None
+        out = {k: v for k, v in hold.items() if k != "closure"}
+        out["closure"] = dict(hold.get("closure") or {})
+        out["runtime_owned"] = (
+            self.__dict__.get("_mutation_runtime") is not None)
+        try:
+            out["flows_active_now"] = int(
+                self.__dict__.get("order_executor").ordinary_flows_active())
+        except Exception as exc:
+            out["flows_active_now"] = "unreadable:%s" % type(exc).__name__
+        return out
+
+    def _operator_hold_wait(self) -> None:
+        """
+        Terminal hold. Block for the life of the process. Blocking wait (never a
+        busy loop); periodic status log; never retries, closes, releases or
+        returns. Signal handlers still run (they only store flags). A
+        KeyboardInterrupt (no handler installed), SystemExit or ANY other
+        BaseException reaching this wait is recorded and the hold
+        continues (D-2): none deliberately escapes. Not a universal
+        survival guarantee (e.g. interpreter or OS termination); only
+        external process termination ends the hold (D-1).
+        """
+        event = self.__dict__.setdefault("_shutdown_hold_event",
+                                         threading.Event())
+        while True:
+            try:
+                event.wait(SHUTDOWN_HOLD_STATUS_LOG_INTERVAL_SECONDS)
+                try:
+                    logger.critical("OPERATOR HOLD continues: %s",
+                                    self.operator_hold_report())
+                except Exception:
+                    pass
+            except BaseException as interrupt:
+                # D-2: EVERY BaseException reaching the hold -- including an
+                # unexpected one, and one raised during the status log -- is
+                # recorded and the hold continues (H-5 priority).
+                self._record_hold_interrupt(interrupt)
+
+    def _record_hold_interrupt(self, interrupt: BaseException) -> None:
+        """Record an interruption absorbed by the terminal hold. Never
+        raises deliberately: a further interruption arriving while this
+        records is itself absorbed (the hold continues unrecorded)."""
+        try:
+            hold = self.__dict__.get("_shutdown_hold") or {}
+            hold.setdefault("absorbed_in_hold", []).append(
+                type(interrupt).__name__)
+            logger.critical(
+                "interrupt received in OPERATOR HOLD for session %s (%s); "
+                "recorded and ignored. Terminate the process to end the "
+                "hold.", getattr(self, "session_id", "?"),
+                type(interrupt).__name__)
+        except BaseException:
+            pass
 
     def _warn_no_shutdown_cancellation(self) -> None:
         """

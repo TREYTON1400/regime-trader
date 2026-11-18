@@ -35,6 +35,7 @@ import core.mutation_journal as J
 from core.mutation_journal_session import open_journal_session
 from core.orchestrator import (
     Orchestrator,
+    ShutdownState,
     WorkerNotQuiescentError,
     _AccountEquity,
     _exact_equity_reader,
@@ -297,15 +298,60 @@ class TestLifecycleOrdering:
         assert order == ["stop", "close"]
 
     def test_shutdown_stops_worker_after_tracker_before_runtime(self):
-        fn = _method(_orchestrator_tree(), "shutdown")
-        lines = ast.unparse(fn).splitlines()
-        i_tracker = next(i for i, l in enumerate(lines)
-                         if "self.tracker.stop()" in l)
-        i_stop = next(i for i, l in enumerate(lines)
-                      if "self._stop_risk_worker()" in l)
-        i_release = next(i for i, l in enumerate(lines)
-                         if "self._release_mutation_runtime()" in l)
-        assert i_tracker < i_stop < i_release
+        """
+        G2-L C2 (owner-authorized). BEHAVIOURAL, through the REAL
+        `Orchestrator.shutdown()` and its helpers (`_local_teardown`,
+        `_stop_risk_worker`, `_release_mutation_runtime`), not a source-text
+        pin: the tracker stops, then the risk-off worker, then the runtime
+        closes -- exactly once -- and shutdown completes. Live-worker and
+        busy-liquidation release refusals stay covered by their own nodes.
+        """
+        order = []
+        orc = object.__new__(Orchestrator)
+        orc._shutdown_requested = False
+        orc._dry_run = False
+        orc.session_id = "ordering"
+        orc.dashboard = None
+        orc.market_data = None
+        orc.client = None
+        orc.tracker = types.SimpleNamespace(
+            stop=lambda: order.append("tracker.stop"))
+
+        class _Worker:
+            def stop(self_inner, timeout):
+                order.append("worker.stop")
+                return WorkerStopResult.QUIESCENT
+
+        class _Exec:
+            def close_ordinary_admission(self_inner):
+                order.append("ordinary_admission.close")
+
+            def ordinary_flows_active(self_inner):
+                return 0
+
+        class _Runtime:
+            def close_liquidation_admission_for_shutdown(self_inner):
+                order.append("liquidation_admission.close")
+                return 0
+
+            def liquidation_scopes_active(self_inner):
+                return 0
+
+            def close(self_inner):
+                order.append("runtime.close")
+
+        orc._risk_worker = _Worker()
+        orc.order_executor = _Exec()
+        orc._mutation_runtime = _Runtime()
+        orc._save_snapshot = lambda: order.append("snapshot")
+        orc._print_session_summary = lambda: order.append("summary")
+        assert orc.shutdown() is ShutdownState.COMPLETE
+        assert order.index("tracker.stop") < order.index("worker.stop") \
+            < order.index("runtime.close")
+        assert order.count("tracker.stop") == 1
+        assert order.count("runtime.close") == 1
+        assert order.index("runtime.close") < order.index("snapshot")
+        assert orc._mutation_runtime is None
 
     def test_stop_is_safe_before_build_and_repeatable(self, tmp_path,
                                                       session):

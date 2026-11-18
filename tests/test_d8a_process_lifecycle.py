@@ -45,6 +45,8 @@ from core.orchestrator import (
 from core.risk_off_worker import WorkerStopResult
 from tests.test_d8a_shutdown_containment import (
     WARNING_HEAD,
+    _AdmissionOnlyExecutor,
+    _admission_calls_ok,
     _Tripwire,
     _trap_real_broker,  # noqa: F401 -- autouse fixture, re-armed here
 )
@@ -99,7 +101,7 @@ def _orc(*, runtime=None, worker=None, dry_run=True, fail=None):
                                  fail.get("market_data", 0))
     orc.tracker = _Component("tracker", events, fail.get("tracker", 0))
     orc.client = _Tripwire("client")
-    orc.order_executor = _Tripwire("executor")
+    orc.order_executor = _AdmissionOnlyExecutor("executor")
     orc._mutation_runtime = runtime
     if worker is not None:
         orc._risk_worker = worker
@@ -111,6 +113,7 @@ def _orc(*, runtime=None, worker=None, dry_run=True, fail=None):
 def _no_broker(orc):
     assert orc.order_executor.touched == []
     assert orc.client.touched == []
+    assert _admission_calls_ok(orc.order_executor)
 
 
 # ===========================================================================
@@ -277,19 +280,46 @@ class TestStateAndComponents:
 
 class TestOwner:
 
-    def test_20_paced_retry_through_worker_and_liquidation_refusals(
-            self, runtime, caplog):
+    def test_20_paced_retry_through_worker_refusals_with_a_real_drain(
+            self, tmp_path, caplog, monkeypatch):
+        # REPLACEMENT (owner-approved test contract). HEAD simulated busy
+        # ONLY at close() with no active gate scope -- it never exercised an
+        # admitted liquidation. Here a REAL admitted scope is in flight at
+        # step 1, is drained INSIDE the first attempt within the ONE budget,
+        # and the worker refusals are retried with paced waits. Under the
+        # approved drain the release is never met with a busy runtime.
+        from tests.test_liquidation_boundary import FakeClient as LiqClient
+        from tests.test_liquidation_boundary import build, cap
+        monkeypatch.setattr(ORC, "SHUTDOWN_DRAIN_BUDGET_SECONDS", 5.0)
+        entered, release = threading.Event(), threading.Event()
+
+        def on_call():
+            entered.set()
+            assert release.wait(JOIN)
+        client = LiqClient(on_call=on_call)
+        rt, _ = build(tmp_path, client=client)
+        c = cap(rt)
+        t = threading.Thread(
+            target=lambda: rt.liquidation_boundary.execute(capability=c))
+        t.start()
+        assert entered.wait(JOIN)
         worker = _Worker(NOT_Q)
-        orc, events = _orc(runtime=runtime, worker=worker)
-        real_close = runtime.close
-        busy = [2]
+        orc, events = _orc(runtime=rt, worker=worker)
+        real_close = rt.close
+        closes = []
 
         def close():
-            if busy[0]:
-                busy[0] -= 1
-                raise LiquidationRuntimeBusyError("in flight")
+            closes.append(rt.liquidation_scopes_active())
             return real_close()
-        runtime.close = close
+        rt.close = close
+        waits = []
+        real_wait = rt.wait_liquidation_drained
+
+        def observed_wait(timeout, *a, **k):
+            waits.append(timeout)
+            threading.Timer(0.2, release.set).start()
+            return real_wait(timeout, *a, **k)
+        rt.wait_liquidation_drained = observed_wait
         sleeps = []
 
         def sleep(seconds):
@@ -297,21 +327,31 @@ class TestOwner:
             if len(sleeps) == 2:
                 worker.answer = QUIESCENT   # the worker drains
 
-        orc.request_shutdown()
-        with caplog.at_level("WARNING"):
-            assert orc.complete_shutdown(sleep=sleep, retry_interval=1.5) is (
-                ShutdownState.COMPLETE)
-        # Two worker refusals, then two busy refusals, then complete: one
-        # paced wait per refusal and none after completion.
-        assert sleeps == [1.5, 1.5, 1.5, 1.5]
-        assert orc._mutation_runtime is None
-        assert events.count("snapshot") == 1
-        assert caplog.text.count("System offline") == 1
-        assert "WorkerNotQuiescentError" in caplog.text
-        assert "LiquidationRuntimeBusyError" in caplog.text
-        assert "may wait indefinitely" not in caplog.text  # wording check
-        assert "can wait indefinitely" in caplog.text
-        _no_broker(orc)
+        try:
+            orc.request_shutdown()
+            with caplog.at_level("WARNING"):
+                assert orc.complete_shutdown(sleep=sleep,
+                                             retry_interval=1.5) is (
+                    ShutdownState.COMPLETE)
+            # Two worker refusals, one paced wait each, none after completion.
+            assert sleeps == [1.5, 1.5]
+            # The admitted liquidation was ACTIVE at step 1 and drained once.
+            assert orc._shutdown_admission_closure["liquidation_active"] == 1
+            assert len(waits) == 1 and 0.0 < waits[0] <= 5.0
+            t.join(JOIN)
+            assert not t.is_alive() and client.calls == 1
+            assert closes == [0]          # released once, no scope active
+            assert orc._mutation_runtime is None
+            assert events.count("snapshot") == 1
+            assert caplog.text.count("System offline") == 1
+            assert "WorkerNotQuiescentError" in caplog.text
+            assert "LiquidationRuntimeBusyError" not in caplog.text
+            assert "may wait indefinitely" not in caplog.text  # wording check
+            assert "can wait indefinitely" in caplog.text
+            _no_broker(orc)
+        finally:
+            release.set()
+            t.join(JOIN)
 
     def test_21_status_logging_is_throttled_not_silenced(self, caplog):
         orc, _ = _orc(worker=_Worker(NOT_Q))
@@ -579,8 +619,16 @@ CHILD = textwrap.dedent('''
     orc.dashboard = None
     orc.tracker = None
     orc.market_data = MarketData()
+    class AdmissionOnly(Blocked):          # only the 3 calls
+        def close_ordinary_admission(self):
+            mark("close")
+        def ordinary_flows_active(self):
+            return 0
+        def wait_ordinary_flows_drained(self, timeout):
+            return True
+
     orc.client = Blocked()
-    orc.order_executor = Blocked()
+    orc.order_executor = AdmissionOnly()
     orc._symbols, orc._bar_timeframe, orc._crypto_symbols = ["SPY"], "1Day", []
     orc._mutation_runtime = None
     orc._risk_worker = Worker()
@@ -683,3 +731,114 @@ class TestRealSignals:
         assert marker.read_text() == str(proc.pid)
         assert not (work / "snapshot").exists()
         assert main.check_running_instance(str(marker)) == (False, 0)
+
+
+# ===========================================================================
+# D-2 (owner-approved): repeated unexpected exceptions never deliberately
+# escape the terminal hold; KeyboardInterrupt/SystemExit likewise.
+# ===========================================================================
+
+class _Unexpected(BaseException):
+    """An unexpected, non-Exception interruption."""
+
+
+class _ScriptedHoldEvent:
+    """Stands in for the hold's Event: raises the scripted exceptions on
+    successive wait() calls, then blocks for real (never returns), so the
+    hold is observably parked in its wait and not spinning."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = 0
+        self.parked = threading.Event()
+        self._never = threading.Event()
+
+    def wait(self, timeout=None):
+        self.calls += 1
+        if self.script:
+            raise self.script.pop(0)
+        self.parked.set()
+        self._never.wait()
+
+
+class TestHoldKeepsPriority:
+
+    def _held(self, runtime, script):
+        orc, events = _orc(runtime=runtime)
+        orc.order_executor = _Tripwire("executor")   # unproven -> HOLD
+        ev = _ScriptedHoldEvent(script)
+        orc._shutdown_hold_event = ev
+        box = {}
+
+        def owner():
+            try:
+                box["returned"] = orc.complete_shutdown(
+                    sleep=lambda s: None, retry_interval=0.01)
+            except BaseException as exc:      # an ESCAPE is the failure
+                box["escaped"] = type(exc).__name__
+        orc.request_shutdown()
+        t = threading.Thread(target=owner, daemon=True)
+        t.start()
+        return orc, events, ev, t, box
+
+    def test_50_repeated_unexpected_exceptions_never_escape_the_hold(
+            self, runtime, caplog):
+        script = [_Unexpected("1"), _Unexpected("2"), _Unexpected("3")]
+        with caplog.at_level("WARNING"):
+            orc, events, ev, t, box = self._held(runtime, script)
+            assert ev.parked.wait(JOIN)        # all 3 raised; parked again
+        assert t.is_alive() and box == {}
+        touched = list(orc.order_executor.touched)
+        hold = orc.operator_hold_report()
+        assert hold["absorbed_in_hold"] == ["_Unexpected"] * 3
+        assert "absorbed_by_cleanup_owner" not in hold
+        assert ev.calls == 4
+        assert hold["reason"] == "closure_unproven"
+        assert hold["closure"]["authority"] == "revoked"
+        assert orc.shutdown_state is ShutdownState.OPERATOR_HOLD
+        assert orc._mutation_runtime is runtime and runtime._closed is False
+        assert touched == ["close_ordinary_admission"]   # no new mutation
+        assert orc.client.touched == []
+        assert events == ["dashboard", "market_data", "tracker"]  # once
+        assert "snapshot" not in events
+        assert caplog.text.count("interrupt received in OPERATOR HOLD") == 3
+
+    def test_51_keyboardinterrupt_and_systemexit_are_absorbed_too(
+            self, runtime):
+        script = [KeyboardInterrupt(), SystemExit(3), _Unexpected("x"),
+                  KeyboardInterrupt()]
+        orc, events, ev, t, box = self._held(runtime, script)
+        assert ev.parked.wait(JOIN)
+        assert t.is_alive() and box == {}
+        hold = orc.operator_hold_report()
+        assert hold["absorbed_in_hold"] == [
+            "KeyboardInterrupt", "SystemExit", "_Unexpected",
+            "KeyboardInterrupt"]
+        assert orc._mutation_runtime is runtime and runtime._closed is False
+        assert events == ["dashboard", "market_data", "tracker"]
+
+    def test_52_repeated_shutdown_while_held_retries_nothing(self, runtime):
+        orc, events, ev, t, box = self._held(runtime, [_Unexpected("1")])
+        assert ev.parked.wait(JOIN)
+        before = list(orc.order_executor.touched)
+        for _ in range(3):
+            assert orc.shutdown() is ShutdownState.OPERATOR_HOLD
+        assert orc.order_executor.touched == before   # nothing re-attempted
+        assert events == ["dashboard", "market_data", "tracker"]
+        assert orc._mutation_runtime is runtime and runtime._closed is False
+        assert t.is_alive() and box == {}
+
+    def test_53_the_real_hold_wait_is_paced_not_spinning(
+            self, runtime, caplog, monkeypatch):
+        monkeypatch.setattr(ORC, "SHUTDOWN_HOLD_STATUS_LOG_INTERVAL_SECONDS",
+                            0.05)
+        orc, events = _orc(runtime=runtime)
+        orc.order_executor = _Tripwire("executor")
+        assert orc.shutdown() is ShutdownState.OPERATOR_HOLD
+        with caplog.at_level("CRITICAL"):
+            t = threading.Thread(target=orc._operator_hold_wait, daemon=True)
+            t.start()
+            time.sleep(0.5)
+            n = caplog.text.count("OPERATOR HOLD continues")
+        assert t.is_alive()
+        assert 3 <= n <= 15, n          # paced by the real Event.wait
