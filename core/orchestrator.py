@@ -2211,14 +2211,29 @@ class Orchestrator:
                                 1,
                             )
                             try:
-                                self.order_executor.submit_order(
+                                from core.order_executor import \
+                                    is_shutdown_not_submitted
+                                result = self.order_executor.submit_order(
                                     trade_signal, risk_decision, intent=intent)
-                                self.risk_manager.increment_trade_count()
-                                self._trades_this_session += 1
-                                logger.info(
-                                    "Order submitted: %s %s weight=%.3f",
-                                    sym, side, target_w,
-                                )
+                                # OBS-C1: the D-7 zero-send refusal (shutdown
+                                # closed admission before the send) is not a
+                                # submission -- it is neither counted nor
+                                # logged as one. Every other return, including
+                                # any success=False that may carry exposure,
+                                # keeps the existing accounting.
+                                if is_shutdown_not_submitted(result):
+                                    logger.warning(
+                                        "Order not submitted (shutdown closed "
+                                        "mutation admission): %s %s "
+                                        "weight=%.3f", sym, side, target_w,
+                                    )
+                                else:
+                                    self.risk_manager.increment_trade_count()
+                                    self._trades_this_session += 1
+                                    logger.info(
+                                        "Order submitted: %s %s weight=%.3f",
+                                        sym, side, target_w,
+                                    )
                             except Exception as exc:
                                 logger.error("submit_order failed for %s: %s", sym, exc)
                         else:
@@ -2468,11 +2483,20 @@ class Orchestrator:
                         1,
                     )
                     try:
-                        self.order_executor.submit_order(
+                        from core.order_executor import \
+                            is_shutdown_not_submitted
+                        result = self.order_executor.submit_order(
                             trade_signal, risk_decision, intent=intent)
-                        self.risk_manager.increment_trade_count()
-                        self._trades_this_session += 1
-                        logger.info("Crypto order submitted: %s %s weight=%.3f", symbol, side, target_w)
+                        # OBS-C1: identical rule to the equity site above.
+                        if is_shutdown_not_submitted(result):
+                            logger.warning(
+                                "Crypto order not submitted (shutdown closed "
+                                "mutation admission): %s %s weight=%.3f",
+                                symbol, side, target_w)
+                        else:
+                            self.risk_manager.increment_trade_count()
+                            self._trades_this_session += 1
+                            logger.info("Crypto order submitted: %s %s weight=%.3f", symbol, side, target_w)
                     except Exception as exc:
                         logger.error("Crypto submit_order failed for %s: %s", symbol, exc)
                 else:

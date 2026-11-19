@@ -826,6 +826,40 @@ def _poll_value_text(final_status: object) -> str:
 # OrderExecutor
 # ---------------------------------------------------------------------------
 
+#: D-7 (approved; operator package S3): the exact public report of an initial
+#: submission refused because shutdown closed ordinary mutation admission AFTER
+#: the flow was admitted and BEFORE its send was admitted. Nothing was recorded
+#: or sent. One definition, used by the producer and by the callback check.
+D7_NOT_SUBMITTED_ERROR = (
+    "not submitted: shutdown closed mutation admission before admission")
+D7_NOT_SUBMITTED_MESSAGE = (
+    "order not submitted (shutdown closed mutation admission)")
+
+
+def is_shutdown_not_submitted(result) -> bool:
+    """
+    OBS-C1: True ONLY for the exact D-7 zero-send result.
+
+    `success=False` is NOT proof of zero exposure: an unfilled or partially
+    filled order, a refused or failed retry and a broker failure all return
+    `success=False` while an order may exist or have filled. So this checks
+    every zero-exposure field of the record the D-7 path writes, not the
+    success flag, and anything else -- including any other pre-send refusal
+    -- answers False and keeps its existing caller handling.
+    """
+    if type(result) is not FillResult:
+        return False
+    record = result.order_record
+    return (result.success is False
+            and result.message == D7_NOT_SUBMITTED_MESSAGE
+            and type(record) is OrderRecord
+            and record.status is OrderStatus.FAILED
+            and record.alpaca_order_id is None
+            and record.filled_qty == 0.0
+            and record.filled_avg_price == 0.0
+            and record.error == D7_NOT_SUBMITTED_ERROR)
+
+
 class OrderExecutor:
     """
     Submits, tracks, and cancels orders via AlpacaClient.
@@ -2306,8 +2340,34 @@ class OrderExecutor:
             # them as an ordinary unfilled order would hide a safety event inside
             # the same FillResult a rejected order produces. They propagate to the
             # callback, which logs them.
-            outcome = self._protected_initial_submit(
-                intent=intent, order_req=order_req)
+            #
+            # D-7: THE ONE EXCEPTION. Shutdown closed ordinary mutation
+            # admission after this flow was admitted but before its initial
+            # send was admitted. `require_mutation_open` refuses as the first
+            # statement of the lease body -- before `request_factory()`, any
+            # PREPARED record, permit or send -- so nothing was written or
+            # sent, and the approved not-submitted result is returned. Only
+            # this subclass is caught; every other refusal still propagates.
+            try:
+                outcome = self._protected_initial_submit(
+                    intent=intent, order_req=order_req)
+            except OrdinaryMutationClosedError:
+                record = OrderRecord(
+                    trade_id=trade_id, symbol=signal.symbol,
+                    side=signal.side, order_type="limit", qty=shares,
+                    limit_price=limit_price, stop_loss=signal.stop_loss,
+                    take_profit=None, submitted_at=datetime.utcnow(),
+                    filled_at=None, filled_qty=0.0, filled_avg_price=0.0,
+                    status=OrderStatus.FAILED, alpaca_order_id=None,
+                    regime_at_entry=signal.regime_name,
+                    confidence_at_entry=signal.confidence,
+                    risk_decision_id=str(id(risk_decision)),
+                    error=D7_NOT_SUBMITTED_ERROR,
+                )
+                self._order_log[trade_id] = record
+                return FillResult(
+                    trade_id=trade_id, order_record=record, success=False,
+                    message=D7_NOT_SUBMITTED_MESSAGE)
 
             if outcome.state is not JournalState.ACKNOWLEDGED:
                 # REJECTED or AMBIGUOUS: the broker was called exactly once and
@@ -3555,6 +3615,30 @@ class OrderExecutor:
         )
 
 
+    def _retry_refused_closed(self, *, original_record: OrderRecord,
+                              trade_id: str, label: str,
+                              retry_qty: float) -> FillResult:
+        """
+        C-4: a retry refused because shutdown closed ordinary mutation
+        admission. Nothing was recorded or sent for the retry.
+
+        Touches ONLY `.error` and the order log. `filled_qty`,
+        `filled_avg_price`, `alpaca_order_id`, `status`, `qty` and
+        `limit_price` stay exactly as `_reconcile_for_retry` left them: the
+        exact exposure evidence. "remainder X not sent" is the retry quantity
+        the dispatch passed; no claim about current position or order
+        terminality is made.
+        """
+        original_record.error = (
+            f"{label} refused (ordinary_mutation_closed): filled "
+            f"{original_record.filled_qty} of {original_record.qty}; "
+            f"remainder {retry_qty} not sent")
+        self._order_log[trade_id] = original_record
+        return FillResult(
+            trade_id=trade_id, order_record=original_record, success=False,
+            message=(f"{label} refused (ordinary_mutation_closed); "
+                     f"remainder {retry_qty} not sent"))
+
     def _refuse_retry_after_outcome(self, outcome, *, original_record,
                                     trade_id: str, symbol: str, label: str):
         """
@@ -4347,12 +4431,22 @@ class OrderExecutor:
         # already revoked. Reporting any of them as an ordinary unfilled retry
         # would hide a safety event inside the same FillResult a rejected
         # order produces.
-        outcome = self._protected_submit(
-            intent=intent,
-            request_factory=lambda: order_req,
-            where="_submit_bounded_retry",
-            symbol=signal.symbol,
-        )
+        #
+        # C-4: THE ONE EXCEPTION is the shutdown-admission closure, which is
+        # refused before anything is recorded or sent; it returns the
+        # approved refusal result with the exact exposure evidence. Only this
+        # subclass is caught; every other refusal still propagates.
+        try:
+            outcome = self._protected_submit(
+                intent=intent,
+                request_factory=lambda: order_req,
+                where="_submit_bounded_retry",
+                symbol=signal.symbol,
+            )
+        except OrdinaryMutationClosedError:
+            return self._retry_refused_closed(
+                original_record=original_record, trade_id=trade_id,
+                label="bounded BUY retry", retry_qty=shares)
 
         if outcome.state is not JournalState.ACKNOWLEDGED:
             return self._refuse_retry_after_outcome(
@@ -4558,6 +4652,14 @@ class OrderExecutor:
                 where="_submit_market_retry",
                 symbol=signal.symbol,
             )
+        except OrdinaryMutationClosedError:
+            # C-4: shutdown closed ordinary mutation admission before this
+            # retry was admitted. A NEW clause BEFORE the existing one, so the
+            # approved remainder/exposure report applies to the closure
+            # subclass only; every other preflight refusal keeps its message.
+            return self._retry_refused_closed(
+                original_record=original_record, trade_id=trade_id,
+                label="market retry", retry_qty=shares)
         except RetryPreflightRefusal as refusal:
             # NOT a broker failure: nothing was recorded and nothing was sent,
             # so this reports as the same refusal the pre-lease clamp
