@@ -1629,7 +1629,12 @@ class TestNotWired:
                           # pass builds ONLY `SubmissionDeterminationRecord`
                           # and uses the pure determination rules; it holds
                           # no mutator and appends only its one record type.
-                          "submission_determination"}, (
+                          "submission_determination",
+                          # FULL D8: the shutdown coordinator builds ONLY the
+                          # eight D8 record types it appends through the
+                          # writer, and holds no client (lookup/mutate are
+                          # injected callables).
+                          "d8_shutdown"}, (
             "only the journal layer, the two mutation boundaries, the "
             "protected-submit owner and the startup reconciler may consume "
             "the record model; got %s" % sorted(direct))

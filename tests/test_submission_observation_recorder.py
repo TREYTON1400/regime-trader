@@ -377,10 +377,26 @@ class TestCommittedBehaviour:
             self, tmp_path, sessions):
         _, s = journal(tmp_path, sessions, n=1)
         assert type(s.writer._lock) is type(threading.Lock())
+        # FULL D8: exactly three RECORD-named appends contain "pass_" (the
+        # D8 pass record family). They are exempt from "pass_" ONLY; they
+        # remain subject to lease/exclusive/hold/batch.
+        d8_record_appends = {"append_d8_pass_opened_at_next_seq",
+                             "append_d8_pass_not_run_at_next_seq",
+                             "append_d8_pass_closed_at_next_seq"}
+        assert d8_record_appends <= set(dir(s.writer))
+
+        def primitive(name):
+            if re.search(r"lease|exclusive|hold|batch", name):
+                return True
+            return bool(re.search(r"pass_", name)) and \
+                name not in d8_record_appends
+        # inline negative controls
+        assert primitive("pass_lock") and primitive("append_pass_batch")
+        assert primitive("hold_append_d8_pass_opened_at_next_seq")
+        assert not primitive("append_d8_pass_opened_at_next_seq")
         for obj in (s.writer, s):
             for name in (n for n in dir(obj) if not n.startswith("_")):
-                assert not re.search(r"lease|exclusive|hold|batch|pass_",
-                                     name), name
+                assert not primitive(name), name
 
     def test_k2_close_runs_in_another_thread_without_blocking(
             self, tmp_path, sessions):

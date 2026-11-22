@@ -219,6 +219,11 @@ class MutationLeaseManager:
         self._owner_lock = threading.Lock()
         self._owner_ident: Optional[int] = None
         self._acquired_at: Optional[float] = None
+        #: The EXACT lease object yielded to the current body, or None.
+        #: Guarded by `_owner_lock`. Compared by identity in
+        #: `lease_matches`, so a stale lease from an earlier body -- or a
+        #: fabricated one with equal fields -- never matches.
+        self._current_lease: Optional[MutationLease] = None
         self._authority = authority
 
     # -- observation -----------------------------------------------------
@@ -248,6 +253,43 @@ class MutationLeaseManager:
         """
         with self._owner_lock:
             return self._owner_ident is not None
+
+    def lease_matches(self, *, lease: object) -> bool:
+        """
+        Is *lease* the lease of the body the CALLING thread is inside now?
+
+        VALIDATION ONLY. It admits nothing, waits for nothing and changes
+        nothing: no admission, no authority check, no revocation. It
+        answers one question for a caller that must refuse to act on a
+        lease it does not currently own -- a foreign thread's lease, a
+        stale lease from a body that has already ended, or a fabricated
+        `MutationLease` with plausible fields.
+
+        EXACT TYPE, THEN IDENTITY, UNDER THE LEAF LOCK. `type(...) is`
+        refuses subclasses and stand-ins; identity against the object this
+        manager yielded refuses equal-valued forgeries and stale leases;
+        the thread check refuses a lease handed to another thread. The
+        three bookkeeping fields are read together under `_owner_lock`, so
+        no torn read is possible.
+
+        STABLE FOR THE CALLER. Only the owning thread's own `finally`
+        clears ownership, so a True answer stays true until the caller
+        leaves its `with` block, and a False answer cannot become True
+        while the caller is executing here. Callers may therefore evaluate
+        it BEFORE taking their own locks; it never needs to nest inside
+        one.
+
+        LEAF-LOCK DISCIPLINE. `_owner_lock` is held only for the reads
+        below; nothing that can block runs under it.
+        """
+        if type(lease) is not MutationLease:
+            return False
+        me = threading.get_ident()
+        with self._owner_lock:
+            return (self._current_lease is lease
+                    and self._owner_ident == me
+                    and lease.owner_ident == me
+                    and self._acquired_at == lease.acquired_at)
 
     # -- the one operation -----------------------------------------------
 
@@ -339,9 +381,11 @@ class MutationLeaseManager:
             #    while this thread was waiting at step 2.
             self._authority.require_allowed()
             acquired_at = time.monotonic()
+            lease = MutationLease(owner_ident=me, acquired_at=acquired_at)
             with self._owner_lock:
                 self._owner_ident = me
                 self._acquired_at = acquired_at
+                self._current_lease = lease
         except BaseException:
             # A refusal must not keep the manager. Released here because
             # ownership was never recorded, so the `finally` below -- which
@@ -351,9 +395,10 @@ class MutationLeaseManager:
 
         try:
             # 4. The mutation runs here, alone.
-            yield MutationLease(owner_ident=me, acquired_at=acquired_at)
+            yield lease
         finally:
             with self._owner_lock:
                 self._owner_ident = None
                 self._acquired_at = None
+                self._current_lease = None
             self._execution_lock.release()

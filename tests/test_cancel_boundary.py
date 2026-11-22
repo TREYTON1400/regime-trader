@@ -1365,6 +1365,13 @@ class TestUnwired:
     CONSUMER_MAY_NAME = {"CancelTargetLookup", "CancelTargetDisposition",
                          "CancelDisposition"}
 
+    #: PROPOSAL PR-3: the D8 shutdown module, a THIRD role. Lookup result
+    #: types only (capability-neutral); never CancelBoundary,
+    #: CancelBoundaryError, CancelDisposition or CancelOutcome. The
+    #: helper-function allowlist is pinned in test_d8_cancel_boundary.
+    D8_CONSUMER = "d8_shutdown.py"
+    D8_MAY_NAME = {"CancelTargetLookup", "CancelTargetDisposition"}
+
     def test_68_only_the_composition_root_references_the_boundary(self):
         """
         WAS "zero production references", NOW "exactly one module, named,
@@ -1404,13 +1411,27 @@ class TestUnwired:
                 allowed = self.CONSUMER_MAY_NAME
             elif f.name in self.SANCTIONED_REFERRERS:
                 allowed = self.ROOT_MAY_NAME
+            elif f.name == self.D8_CONSUMER:
+                allowed = self.D8_MAY_NAME
             else:
                 allowed = set()
             offenders += [(f.name, s) for s in sorted(named - allowed)]
             if ("core.cancel_boundary" in mods
-                    and f.name not in self.SANCTIONED_REFERRERS):
+                    and f.name not in self.SANCTIONED_REFERRERS
+                    and f.name != self.D8_CONSUMER):
                 offenders.append((f.name, "import"))
         assert offenders == [], offenders
+        # PROPOSAL PR-3: D8 reads lookup RESULT types only; it may never
+        # name the boundary, its error, or a disposition it would interpret
+        # the legacy way.
+        assert self.D8_MAY_NAME == {"CancelTargetLookup",
+                                    "CancelTargetDisposition"}
+        # ...and by IMPORT ALIAS too (an unused import is still exposure):
+        d8 = ast.parse(pathlib.Path("core/d8_shutdown.py").read_text())
+        imported = {a.name for n in ast.walk(d8)
+                    if isinstance(n, ast.ImportFrom)
+                    and n.module == "core.cancel_boundary" for a in n.names}
+        assert imported & set(self.SYMBOLS) <= self.D8_MAY_NAME, imported
 
     def test_68b_no_production_module_calls_the_boundary(self):
         """

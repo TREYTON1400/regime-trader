@@ -1313,7 +1313,20 @@ class TestApiAndWiring:
                           "next_seq",
                           # R-W1 OD-1/OD-3: one locked, read-only predicate
                           # (ARMED or POISONED). Grants and clears nothing.
-                          "durability_unresolved"}
+                          "durability_unresolved",
+                          # FULL D8 (SC-8): eight atomic-only appends, one
+                          # bounded diagnostic state read (never permission)
+                          # and the journal-only selection snapshot (raises
+                          # the private D8SnapshotRefused). Nothing else.
+                          "append_process_epoch_opened_at_next_seq",
+                          "append_d8_pass_opened_at_next_seq",
+                          "append_d8_pass_not_run_at_next_seq",
+                          "append_d8_target_admitted_at_next_seq",
+                          "append_d8_target_skip_at_next_seq",
+                          "append_d8_cancel_prepared_at_next_seq",
+                          "append_d8_cancel_transition_at_next_seq",
+                          "append_d8_pass_closed_at_next_seq",
+                          "try_read_state", "d8_inventory_snapshot"}
 
     def test_73_no_raw_append_or_caller_supplied_framing(self):
         import inspect
@@ -1361,6 +1374,7 @@ class TestApiAndWiring:
         `test_75c` asserts, so the writer is still unreachable from anything
         that trades.
         """
+        import ast as ast_mod
         importers = {name for name, deps in _core_import_graph().items()
                      if "mutation_journal" in deps}
         # A THIRD PERMITTED IMPORTER, ADDED THE SAME WAY: ONE AT A TIME AND
@@ -1427,7 +1441,21 @@ class TestApiAndWiring:
         # nothing itself.
         expected.add("submission_determination")
         expected.add("submission_determination_command")
+        # FULL D8: the shutdown coordinator imports the writer's error and
+        # state VOCABULARY, the pure target-set digest and the private
+        # snapshot refusal -- never the writer class, never `create`, never
+        # `next_seq`. Pinned by name just below.
+        expected.add("d8_shutdown")
         assert importers == expected, sorted(importers)
+        d8_tree = ast_mod.parse((pathlib.Path(__file__).resolve().parent.parent
+                                 / "core" / "d8_shutdown.py").read_text())
+        d8_names = {a.name for n in ast_mod.walk(d8_tree)
+                    if isinstance(n, ast_mod.ImportFrom)
+                    and n.module == "core.mutation_journal" for a in n.names}
+        assert d8_names == {"D8SnapshotRefused", "JournalDurabilityError",
+                            "JournalInputTypeError", "JournalPoisonedError",
+                            "MutationJournalError", "WriterState",
+                            "d8_target_set_digest"}, d8_names
         import ast
         tree = ast.parse((pathlib.Path(__file__).resolve().parent.parent
                           / "core" / "risk_trip_coordinator.py").read_text())

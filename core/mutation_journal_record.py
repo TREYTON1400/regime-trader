@@ -265,6 +265,73 @@ __all__ = [
     "determination_suitability",
     "serialize_submission_determination",
     "deserialize_submission_determination",
+    "PROCESS_EPOCH_OPENED_RECORD_TYPE",
+    "D8_PASS_OPENED_RECORD_TYPE",
+    "D8_PASS_NOT_RUN_RECORD_TYPE",
+    "D8_TARGET_ADMITTED_RECORD_TYPE",
+    "D8_TARGET_SKIP_RECORD_TYPE",
+    "D8_CANCEL_PREPARED_RECORD_TYPE",
+    "D8_CANCEL_TRANSITION_RECORD_TYPE",
+    "D8_PASS_CLOSED_RECORD_TYPE",
+    "D8_RECORD_TYPES",
+    "D8_MAX_TARGETS",
+    "PROCESS_EPOCH_OPENED_KEYS",
+    "D8_PASS_OPENED_KEYS",
+    "D8_PASS_NOT_RUN_KEYS",
+    "D8_TARGET_ADMITTED_KEYS",
+    "D8_TARGET_SKIP_KEYS",
+    "D8_CANCEL_PREPARED_KEYS",
+    "D8_CANCEL_TRANSITION_KEYS",
+    "D8_PASS_CLOSED_KEYS",
+    "D8NotRunReason",
+    "D8SkipDisposition",
+    "D8CancelState",
+    "D8CloseResult",
+    "D8CloseReason",
+    "D8_LEGAL_TRANSITIONS",
+    "D8_ADMITTED_SKIPS",
+    "D8_NOT_ADMITTED_SKIPS",
+    "D8_COMPLETE_SKIPS",
+    "D8_COMPLETE_STATES",
+    "ProcessEpochOpenedRecord",
+    "D8PassOpenedRecord",
+    "D8PassNotRunRecord",
+    "D8TargetAdmittedRecord",
+    "D8TargetSkipRecord",
+    "D8CancelPreparedRecord",
+    "D8CancelTransitionRecord",
+    "D8PassClosedRecord",
+    "serialize_process_epoch_opened",
+    "deserialize_process_epoch_opened",
+    "serialize_d8_pass_opened",
+    "deserialize_d8_pass_opened",
+    "serialize_d8_pass_not_run",
+    "deserialize_d8_pass_not_run",
+    "serialize_d8_target_admitted",
+    "deserialize_d8_target_admitted",
+    "serialize_d8_target_skip",
+    "deserialize_d8_target_skip",
+    "serialize_d8_cancel_prepared",
+    "deserialize_d8_cancel_prepared",
+    "serialize_d8_cancel_transition",
+    "deserialize_d8_cancel_transition",
+    "serialize_d8_pass_closed",
+    "deserialize_d8_pass_closed",
+    "D8_SERIALIZERS",
+    "D8_DESERIALIZERS",
+    "D8Target",
+    "D8Inventory",
+    "D8TargetState",
+    "D8OperationState",
+    "D8JournalState",
+    "EMPTY_D8_STATE",
+    "D8OwnershipContext",
+    "d8_conflict_targets",
+    "d8_inventory",
+    "d8_record_error",
+    "apply_d8_record",
+    "d8_blocking_attempt_ids",
+    "d8_epochs_without_activity",
 ]
 
 
@@ -5065,3 +5132,1083 @@ def deserialize_submission_determination(
     )
     _validate_submission_determination(record)
     return record
+
+
+# ===========================================================================
+# FULL D8: PROCESS EPOCH AND SHUTDOWN-CANCELLATION RECORDS (REV4)
+# ===========================================================================
+#
+# EIGHT RECORD TYPES, EACH WITH ONE DEFINITION. Every record carries the base
+# fields `journal_schema`, `seq` and `process_epoch`; `record_type` exists only
+# on the wire. The writer calls only the serializers and replay only the
+# parsers, so the two directions share one exact key set per record.
+#
+# THE OWNERSHIP AND SEQUENCE RULES ARE PURE FUNCTIONS HERE, shared verbatim by
+# the writer (which refuses before any byte) and by replay (which refuses to
+# read), so the two can never disagree about a D8 record. Nothing here reads a
+# clock, a file or a broker.
+#
+# EVERY `d8_cancel_prepared_v1` IS RESTART-BLOCKING FOREVER, whatever outcome
+# follows it. ACKNOWLEDGED and REJECTED describe the DELETE request, never the
+# target order. There is no discharge state and no edge out of an outcome.
+
+
+PROCESS_EPOCH_OPENED_RECORD_TYPE: str = "process_epoch_opened_v1"
+D8_PASS_OPENED_RECORD_TYPE: str = "d8_pass_opened_v1"
+D8_PASS_NOT_RUN_RECORD_TYPE: str = "d8_pass_not_run_v1"
+D8_TARGET_ADMITTED_RECORD_TYPE: str = "d8_target_admitted_v1"
+D8_TARGET_SKIP_RECORD_TYPE: str = "d8_target_skip_v1"
+D8_CANCEL_PREPARED_RECORD_TYPE: str = "d8_cancel_prepared_v1"
+D8_CANCEL_TRANSITION_RECORD_TYPE: str = "d8_cancel_transition_v1"
+D8_PASS_CLOSED_RECORD_TYPE: str = "d8_pass_closed_v1"
+
+D8_RECORD_TYPES: Tuple[str, ...] = (
+    PROCESS_EPOCH_OPENED_RECORD_TYPE,
+    D8_PASS_OPENED_RECORD_TYPE,
+    D8_PASS_NOT_RUN_RECORD_TYPE,
+    D8_TARGET_ADMITTED_RECORD_TYPE,
+    D8_TARGET_SKIP_RECORD_TYPE,
+    D8_CANCEL_PREPARED_RECORD_TYPE,
+    D8_CANCEL_TRANSITION_RECORD_TYPE,
+    D8_PASS_CLOSED_RECORD_TYPE,
+)
+
+#: Hard ceiling on one pass's frozen target set (OD-B2c: more refuses the
+#: whole pass; nothing is capped or partially selected).
+D8_MAX_TARGETS: int = 64
+
+_D8_BASE_KEYS = frozenset({"journal_schema", "record_type", "seq",
+                           "process_epoch"})
+PROCESS_EPOCH_OPENED_KEYS: frozenset = frozenset(
+    _D8_BASE_KEYS | {"account_fingerprint", "mode", "opened_at"})
+D8_PASS_OPENED_KEYS: frozenset = frozenset(_D8_BASE_KEYS | {
+    "operation_id", "account_fingerprint", "mode", "epoch_seq",
+    "target_set", "target_set_digest", "excluded_count", "budget_seconds",
+    "opened_at"})
+D8_PASS_NOT_RUN_KEYS: frozenset = frozenset(
+    _D8_BASE_KEYS | {"operation_id", "reason", "recorded_at"})
+D8_TARGET_ADMITTED_KEYS: frozenset = frozenset(_D8_BASE_KEYS | {
+    "operation_id", "attempt_id", "target_broker_order_id",
+    "target_set_digest", "admitted_at"})
+D8_TARGET_SKIP_KEYS: frozenset = frozenset(_D8_BASE_KEYS | {
+    "operation_id", "target_broker_order_id", "disposition", "observed_at",
+    "last_observation"})
+D8_CANCEL_PREPARED_KEYS: frozenset = frozenset(_D8_BASE_KEYS | {
+    "operation_id", "attempt_id", "account_fingerprint", "mode",
+    "target_set_digest", "target_broker_order_id", "client_order_id",
+    "owning_prepared_seq", "owning_ack_seq", "created_at"})
+D8_CANCEL_TRANSITION_KEYS: frozenset = frozenset(_D8_BASE_KEYS | {
+    "operation_id", "attempt_id", "target_broker_order_id", "prev_state",
+    "state", "transition_at", "last_observation"})
+D8_PASS_CLOSED_KEYS: frozenset = frozenset(_D8_BASE_KEYS | {
+    "operation_id", "result", "reason", "closed_at"})
+
+
+class D8NotRunReason(Enum):
+    """Why a shutdown pass ran no selection (C-5 R-17/R-18/R-19). WIRE."""
+
+    DRAIN_INCOMPLETE = "drain_incomplete"
+    AUTHORITY_REVOKED_BEFORE_PASS = "authority_revoked_before_pass"
+    NO_ELIGIBLE_TARGETS = "no_eligible_targets"
+    CONFLICTING_LIQUIDATION_DEBT = "conflicting_liquidation_debt"
+    BUDGET_EXPIRED_BEFORE_SELECTION = "budget_expired_before_selection"
+    LEASE_UNAVAILABLE_BEFORE_SELECTION = "lease_unavailable_before_selection"
+    TARGET_SET_OVER_LIMIT = "target_set_over_limit"
+    LIQUIDATION_ACTIVE = "liquidation_active"
+
+
+class D8SkipDisposition(Enum):
+    """Per-target skip (C-5 R-21/R-22). ABSENT is never terminality. WIRE."""
+
+    TERMINAL = "terminal"
+    ABSENT = "absent"
+    INCONCLUSIVE = "inconclusive"
+    PERMANENT_FAILURE = "permanent_failure"
+    LOOKUP_ERROR = "lookup_error"
+    LOOKUP_CONTRADICTION = "lookup_contradiction"
+    PREPARED_REFUSED_BEFORE_WRITE = "prepared_refused_before_write"
+    NOT_ADMITTED_AUTHORITY_REVOKED = "not_admitted_authority_revoked"
+    NOT_ADMITTED_BUDGET_EXPIRED = "not_admitted_budget_expired"
+    NOT_ADMITTED_LEASE_UNAVAILABLE = "not_admitted_lease_unavailable"
+    NOT_ADMITTED_PASS_TERMINATED = "not_admitted_pass_terminated"
+
+
+class D8CancelState(Enum):
+    """
+    The state of ONE D8 cancellation attempt (C-5 R-24). EVERY member blocks
+    restart forever once a PREPARED exists. ACKNOWLEDGED and REJECTED describe
+    the DELETE request, never the target order. WIRE.
+    """
+
+    PREPARED = "prepared"
+    ACKNOWLEDGED = "acknowledged"
+    REJECTED = "rejected"
+    AMBIGUOUS = "ambiguous"
+    NOT_SENT = "not_sent"
+
+
+class D8CloseResult(Enum):
+    """`d8_pass_closed_v1.result` (R-25). Never a broker-safety claim."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+
+
+class D8CloseReason(Enum):
+    """`d8_pass_closed_v1.reason` (R-26). WIRE."""
+
+    ALL_TARGETS_DISPOSITIONED = "all_targets_dispositioned"
+    BUDGET_EXPIRED = "budget_expired"
+    AUTHORITY_REVOKED = "authority_revoked"
+    AMBIGUOUS_REVOKED = "ambiguous_revoked"
+    ADMISSION_REFUSED = "admission_refused"
+    ATTEMPT_ERROR = "attempt_error"
+    LEASE_UNAVAILABLE = "lease_unavailable"
+
+
+#: The only D8 outcome edges. No discharge, no edge out of an outcome.
+D8_LEGAL_TRANSITIONS: "Mapping[D8CancelState, frozenset]" = MappingProxyType({
+    D8CancelState.PREPARED: frozenset({
+        D8CancelState.ACKNOWLEDGED, D8CancelState.REJECTED,
+        D8CancelState.AMBIGUOUS, D8CancelState.NOT_SENT}),
+    D8CancelState.ACKNOWLEDGED: frozenset(),
+    D8CancelState.REJECTED: frozenset(),
+    D8CancelState.AMBIGUOUS: frozenset(),
+    D8CancelState.NOT_SENT: frozenset(),
+})
+
+#: Skip dispositions that REQUIRE a durable ADMITTED for (operation, target).
+D8_ADMITTED_SKIPS: frozenset = frozenset({
+    D8SkipDisposition.TERMINAL, D8SkipDisposition.ABSENT,
+    D8SkipDisposition.INCONCLUSIVE, D8SkipDisposition.PERMANENT_FAILURE,
+    D8SkipDisposition.LOOKUP_ERROR, D8SkipDisposition.LOOKUP_CONTRADICTION,
+    D8SkipDisposition.PREPARED_REFUSED_BEFORE_WRITE})
+#: Skip dispositions that REQUIRE that NO D8 record exists for the target.
+D8_NOT_ADMITTED_SKIPS: frozenset = frozenset({
+    D8SkipDisposition.NOT_ADMITTED_AUTHORITY_REVOKED,
+    D8SkipDisposition.NOT_ADMITTED_BUDGET_EXPIRED,
+    D8SkipDisposition.NOT_ADMITTED_LEASE_UNAVAILABLE,
+    D8SkipDisposition.NOT_ADMITTED_PASS_TERMINATED})
+#: Dispositions that let a target count toward `complete`.
+D8_COMPLETE_SKIPS: frozenset = frozenset({
+    D8SkipDisposition.TERMINAL, D8SkipDisposition.ABSENT,
+    D8SkipDisposition.INCONCLUSIVE, D8SkipDisposition.PERMANENT_FAILURE})
+D8_COMPLETE_STATES: frozenset = frozenset({
+    D8CancelState.ACKNOWLEDGED, D8CancelState.REJECTED})
+
+
+class ProcessEpochOpenedRecord(NamedTuple):
+    """One process's durable epoch watermark (Gate A §3.1). Never blocks."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    account_fingerprint: str
+    mode: "JournalMode"
+    opened_at: _datetime.datetime
+
+
+class D8PassOpenedRecord(NamedTuple):
+    """Freezes one pass's target set and digest. Never blocks."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    account_fingerprint: str
+    mode: "JournalMode"
+    epoch_seq: int
+    target_set: Tuple[str, ...]
+    target_set_digest: str
+    excluded_count: int
+    budget_seconds: float
+    opened_at: _datetime.datetime
+
+
+class D8PassNotRunRecord(NamedTuple):
+    """One span's terminal "no selection" record. Never blocks."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    reason: D8NotRunReason
+    recorded_at: _datetime.datetime
+
+
+class D8TargetAdmittedRecord(NamedTuple):
+    """Durable trace of one in-memory admission (L_A). Never blocks."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    attempt_id: str
+    target_broker_order_id: str
+    target_set_digest: str
+    admitted_at: _datetime.datetime
+
+
+class D8TargetSkipRecord(NamedTuple):
+    """A target that was not sent a DELETE. Never blocks. Never absence."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    target_broker_order_id: str
+    disposition: D8SkipDisposition
+    observed_at: _datetime.datetime
+    last_observation: Optional[Observation] = None
+
+
+class D8CancelPreparedRecord(NamedTuple):
+    """
+    Durable commitment to AT MOST ONE D8 DELETE. RESTART-BLOCKING FOREVER
+    (C-3). Whether the broker was contacted is not knowable from it.
+    """
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    attempt_id: str
+    account_fingerprint: str
+    mode: "JournalMode"
+    target_set_digest: str
+    target_broker_order_id: str
+    client_order_id: str
+    owning_prepared_seq: int
+    owning_ack_seq: int
+    created_at: _datetime.datetime
+
+
+class D8CancelTransitionRecord(NamedTuple):
+    """The one outcome of a D8 attempt. The attempt stays blocking forever."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    attempt_id: str
+    target_broker_order_id: str
+    prev_state: D8CancelState
+    state: D8CancelState
+    transition_at: _datetime.datetime
+    last_observation: Optional[Observation] = None
+
+
+class D8PassClosedRecord(NamedTuple):
+    """Pass processing result. `complete` is never a broker-safety claim."""
+
+    journal_schema: int
+    seq: int
+    process_epoch: str
+    operation_id: str
+    result: D8CloseResult
+    reason: D8CloseReason
+    closed_at: _datetime.datetime
+
+
+# -- field validators -------------------------------------------------------
+
+def _d8_require_exact_int(value: object, field: str, minimum: int) -> int:
+    if type(value) is not int:
+        raise JournalRecordError(
+            f"{field} must be an exact int, got {type(value).__name__}.")
+    if value < minimum:
+        raise JournalRecordError(f"{field} must be >= {minimum}, got {value}.")
+    return value
+
+
+def _d8_require_digest(value: object, field: str) -> str:
+    if type(value) is not str or len(value) != 64 or any(
+            c not in "0123456789abcdef" for c in value):
+        raise JournalRecordError(
+            f"{field} must be 64 lower-case hex characters.")
+    return value
+
+
+def _d8_require_client_order_id(value: object) -> str:
+    if type(value) is not str or not value or len(value) > 128 \
+            or value != value.strip():
+        raise JournalRecordError(
+            "client_order_id must be a non-empty exact str of at most 128 "
+            "characters with no surrounding whitespace.")
+    return value
+
+
+def _d8_require_member(value: object, enum_cls: type, field: str):
+    if type(value) is not enum_cls:
+        raise JournalRecordError(
+            f"{field} must be a {enum_cls.__name__} member, got "
+            f"{type(value).__name__}.")
+    return value
+
+
+def _d8_require_target_set(value: object) -> Tuple[str, ...]:
+    if type(value) is not tuple:
+        raise JournalRecordError("target_set must be an exact tuple.")
+    if not 1 <= len(value) <= D8_MAX_TARGETS:
+        raise JournalRecordError(
+            f"target_set must hold 1..{D8_MAX_TARGETS} targets, got "
+            f"{len(value)}.")
+    for item in value:
+        _require_canonical_uuid(item, "target_set[*]")
+    if list(value) != sorted(set(value)):
+        raise JournalRecordError(
+            "target_set must be sorted and unique: the frozen set is "
+            "deterministic and a duplicate would name one order twice.")
+    return value
+
+
+def _d8_require_budget(value: object) -> float:
+    if type(value) is not float or math.isnan(value) or math.isinf(value) \
+            or value <= 0.0:
+        raise JournalRecordError(
+            "budget_seconds must be a finite positive exact float.")
+    return value
+
+
+def _d8_validate_base(record, record_cls) -> None:
+    if type(record) is not record_cls:
+        raise JournalRecordError(
+            f"record must be exactly a {record_cls.__name__}, got "
+            f"{type(record).__name__}.")
+    _require_schema(record.journal_schema, "journal_schema", JOURNAL_SCHEMA)
+    _d8_require_exact_int(record.seq, "seq", 1)
+    _require_canonical_uuid(record.process_epoch, "process_epoch")
+
+
+def _validate_process_epoch_opened(record) -> None:
+    _d8_validate_base(record, ProcessEpochOpenedRecord)
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _require_utc(record.opened_at, "opened_at")
+
+
+def _validate_d8_pass_opened(record) -> None:
+    _d8_validate_base(record, D8PassOpenedRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _d8_require_exact_int(record.epoch_seq, "epoch_seq", 1)
+    _d8_require_target_set(record.target_set)
+    _d8_require_digest(record.target_set_digest, "target_set_digest")
+    _d8_require_exact_int(record.excluded_count, "excluded_count", 0)
+    _d8_require_budget(record.budget_seconds)
+    _require_utc(record.opened_at, "opened_at")
+    # The operation digest is RECOMPUTED by the writer and by replay (the
+    # storage layer owns digests); this layer validates its shape only.
+    if record.epoch_seq >= record.seq:
+        raise JournalRecordError("epoch_seq must precede the pass record.")
+
+
+def _validate_d8_pass_not_run(record) -> None:
+    _d8_validate_base(record, D8PassNotRunRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _d8_require_member(record.reason, D8NotRunReason, "reason")
+    _require_utc(record.recorded_at, "recorded_at")
+
+
+def _validate_d8_target_admitted(record) -> None:
+    _d8_validate_base(record, D8TargetAdmittedRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _require_canonical_uuid(record.attempt_id, "attempt_id")
+    _require_canonical_uuid(record.target_broker_order_id,
+                            "target_broker_order_id")
+    _d8_require_digest(record.target_set_digest, "target_set_digest")
+    _require_utc(record.admitted_at, "admitted_at")
+
+
+def _validate_d8_target_skip(record) -> None:
+    _d8_validate_base(record, D8TargetSkipRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _require_canonical_uuid(record.target_broker_order_id,
+                            "target_broker_order_id")
+    _d8_require_member(record.disposition, D8SkipDisposition, "disposition")
+    _require_utc(record.observed_at, "observed_at")
+    _validate_observation(record.last_observation)
+
+
+def _validate_d8_cancel_prepared(record) -> None:
+    _d8_validate_base(record, D8CancelPreparedRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _require_canonical_uuid(record.attempt_id, "attempt_id")
+    _require_account_fingerprint(record.account_fingerprint)
+    _require_paper_mode(record.mode)
+    _d8_require_digest(record.target_set_digest, "target_set_digest")
+    _require_canonical_uuid(record.target_broker_order_id,
+                            "target_broker_order_id")
+    _d8_require_client_order_id(record.client_order_id)
+    _d8_require_exact_int(record.owning_prepared_seq, "owning_prepared_seq", 1)
+    _d8_require_exact_int(record.owning_ack_seq, "owning_ack_seq", 1)
+    _require_utc(record.created_at, "created_at")
+    if not (record.owning_prepared_seq < record.owning_ack_seq < record.seq):
+        raise JournalRecordError(
+            "owning_prepared_seq < owning_ack_seq < seq is required.")
+
+
+def _validate_d8_cancel_transition(record) -> None:
+    _d8_validate_base(record, D8CancelTransitionRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _require_canonical_uuid(record.attempt_id, "attempt_id")
+    _require_canonical_uuid(record.target_broker_order_id,
+                            "target_broker_order_id")
+    _d8_require_member(record.prev_state, D8CancelState, "prev_state")
+    _d8_require_member(record.state, D8CancelState, "state")
+    _require_utc(record.transition_at, "transition_at")
+    _validate_observation(record.last_observation)
+    if record.state not in D8_LEGAL_TRANSITIONS[record.prev_state]:
+        raise JournalRecordError(
+            f"{record.prev_state.value} -> {record.state.value} is not a "
+            f"legal D8 transition; no discharge edge exists.")
+
+
+def _validate_d8_pass_closed(record) -> None:
+    _d8_validate_base(record, D8PassClosedRecord)
+    _require_canonical_uuid(record.operation_id, "operation_id")
+    _d8_require_member(record.result, D8CloseResult, "result")
+    _d8_require_member(record.reason, D8CloseReason, "reason")
+    _require_utc(record.closed_at, "closed_at")
+    complete = record.result is D8CloseResult.COMPLETE
+    dispositioned = record.reason is D8CloseReason.ALL_TARGETS_DISPOSITIONED
+    if complete != dispositioned:
+        raise JournalRecordError(
+            "result 'complete' requires reason 'all_targets_dispositioned' "
+            "and that reason requires 'complete'.")
+
+
+def _d8_observation_wire(observation: Optional[Observation]):
+    if observation is None:
+        return None
+    return {"http_status": observation.http_status,
+            "broker_code": observation.broker_code,
+            "exception_type": observation.exception_type,
+            "note": observation.note}
+
+
+def _d8_check_type(mapping: Mapping[str, Any], expected: str,
+                   keys: frozenset) -> None:
+    if not isinstance(mapping, Mapping):
+        raise JournalRecordError(
+            f"stored {expected} record must be a mapping.")
+    if mapping.get("record_type") != expected:
+        raise JournalRecordError(
+            f"record_type must be {expected!r}, got "
+            f"{mapping.get('record_type')!r}.")
+    _require_exact_keys(mapping, keys, expected)
+
+
+def _d8_parse_utc(value: object, field: str) -> _datetime.datetime:
+    parsed = _parse_utc(value, field)
+    if parsed.isoformat() != value:
+        raise JournalRecordError(f"{field} is not the canonical spelling.")
+    return parsed
+
+
+def serialize_process_epoch_opened(record) -> dict:
+    _validate_process_epoch_opened(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": PROCESS_EPOCH_OPENED_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "account_fingerprint": record.account_fingerprint,
+            "mode": record.mode.value,
+            "opened_at": record.opened_at.isoformat()}
+
+
+def deserialize_process_epoch_opened(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, PROCESS_EPOCH_OPENED_RECORD_TYPE,
+                   PROCESS_EPOCH_OPENED_KEYS)
+    record = ProcessEpochOpenedRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        account_fingerprint=mapping["account_fingerprint"],
+        mode=_enum_from_value(mapping["mode"], JournalMode, "mode"),
+        opened_at=_d8_parse_utc(mapping["opened_at"], "opened_at"))
+    _validate_process_epoch_opened(record)
+    return record
+
+
+def serialize_d8_pass_opened(record) -> dict:
+    _validate_d8_pass_opened(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_PASS_OPENED_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "account_fingerprint": record.account_fingerprint,
+            "mode": record.mode.value, "epoch_seq": record.epoch_seq,
+            "target_set": list(record.target_set),
+            "target_set_digest": record.target_set_digest,
+            "excluded_count": record.excluded_count,
+            "budget_seconds": record.budget_seconds,
+            "opened_at": record.opened_at.isoformat()}
+
+
+def deserialize_d8_pass_opened(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_PASS_OPENED_RECORD_TYPE, D8_PASS_OPENED_KEYS)
+    raw = mapping["target_set"]
+    if type(raw) is not list:
+        raise JournalRecordError("stored target_set must be a JSON list.")
+    record = D8PassOpenedRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        account_fingerprint=mapping["account_fingerprint"],
+        mode=_enum_from_value(mapping["mode"], JournalMode, "mode"),
+        epoch_seq=mapping["epoch_seq"], target_set=tuple(raw),
+        target_set_digest=mapping["target_set_digest"],
+        excluded_count=mapping["excluded_count"],
+        budget_seconds=mapping["budget_seconds"],
+        opened_at=_d8_parse_utc(mapping["opened_at"], "opened_at"))
+    _validate_d8_pass_opened(record)
+    return record
+
+
+def serialize_d8_pass_not_run(record) -> dict:
+    _validate_d8_pass_not_run(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_PASS_NOT_RUN_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "reason": record.reason.value,
+            "recorded_at": record.recorded_at.isoformat()}
+
+
+def deserialize_d8_pass_not_run(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_PASS_NOT_RUN_RECORD_TYPE, D8_PASS_NOT_RUN_KEYS)
+    record = D8PassNotRunRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        reason=_enum_from_value(mapping["reason"], D8NotRunReason, "reason"),
+        recorded_at=_d8_parse_utc(mapping["recorded_at"], "recorded_at"))
+    _validate_d8_pass_not_run(record)
+    return record
+
+
+def serialize_d8_target_admitted(record) -> dict:
+    _validate_d8_target_admitted(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_TARGET_ADMITTED_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "attempt_id": record.attempt_id,
+            "target_broker_order_id": record.target_broker_order_id,
+            "target_set_digest": record.target_set_digest,
+            "admitted_at": record.admitted_at.isoformat()}
+
+
+def deserialize_d8_target_admitted(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_TARGET_ADMITTED_RECORD_TYPE,
+                   D8_TARGET_ADMITTED_KEYS)
+    record = D8TargetAdmittedRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        attempt_id=mapping["attempt_id"],
+        target_broker_order_id=mapping["target_broker_order_id"],
+        target_set_digest=mapping["target_set_digest"],
+        admitted_at=_d8_parse_utc(mapping["admitted_at"], "admitted_at"))
+    _validate_d8_target_admitted(record)
+    return record
+
+
+def serialize_d8_target_skip(record) -> dict:
+    _validate_d8_target_skip(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_TARGET_SKIP_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "target_broker_order_id": record.target_broker_order_id,
+            "disposition": record.disposition.value,
+            "observed_at": record.observed_at.isoformat(),
+            "last_observation": _d8_observation_wire(record.last_observation)}
+
+
+def deserialize_d8_target_skip(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_TARGET_SKIP_RECORD_TYPE, D8_TARGET_SKIP_KEYS)
+    record = D8TargetSkipRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        target_broker_order_id=mapping["target_broker_order_id"],
+        disposition=_enum_from_value(mapping["disposition"],
+                                     D8SkipDisposition, "disposition"),
+        observed_at=_d8_parse_utc(mapping["observed_at"], "observed_at"),
+        last_observation=_observation_from_raw(mapping["last_observation"]))
+    _validate_d8_target_skip(record)
+    return record
+
+
+def serialize_d8_cancel_prepared(record) -> dict:
+    _validate_d8_cancel_prepared(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_CANCEL_PREPARED_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "attempt_id": record.attempt_id,
+            "account_fingerprint": record.account_fingerprint,
+            "mode": record.mode.value,
+            "target_set_digest": record.target_set_digest,
+            "target_broker_order_id": record.target_broker_order_id,
+            "client_order_id": record.client_order_id,
+            "owning_prepared_seq": record.owning_prepared_seq,
+            "owning_ack_seq": record.owning_ack_seq,
+            "created_at": record.created_at.isoformat()}
+
+
+def deserialize_d8_cancel_prepared(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_CANCEL_PREPARED_RECORD_TYPE,
+                   D8_CANCEL_PREPARED_KEYS)
+    record = D8CancelPreparedRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        attempt_id=mapping["attempt_id"],
+        account_fingerprint=mapping["account_fingerprint"],
+        mode=_enum_from_value(mapping["mode"], JournalMode, "mode"),
+        target_set_digest=mapping["target_set_digest"],
+        target_broker_order_id=mapping["target_broker_order_id"],
+        client_order_id=mapping["client_order_id"],
+        owning_prepared_seq=mapping["owning_prepared_seq"],
+        owning_ack_seq=mapping["owning_ack_seq"],
+        created_at=_d8_parse_utc(mapping["created_at"], "created_at"))
+    _validate_d8_cancel_prepared(record)
+    return record
+
+
+def serialize_d8_cancel_transition(record) -> dict:
+    _validate_d8_cancel_transition(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_CANCEL_TRANSITION_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "attempt_id": record.attempt_id,
+            "target_broker_order_id": record.target_broker_order_id,
+            "prev_state": record.prev_state.value,
+            "state": record.state.value,
+            "transition_at": record.transition_at.isoformat(),
+            "last_observation": _d8_observation_wire(record.last_observation)}
+
+
+def deserialize_d8_cancel_transition(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_CANCEL_TRANSITION_RECORD_TYPE,
+                   D8_CANCEL_TRANSITION_KEYS)
+    record = D8CancelTransitionRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        attempt_id=mapping["attempt_id"],
+        target_broker_order_id=mapping["target_broker_order_id"],
+        prev_state=_enum_from_value(mapping["prev_state"], D8CancelState,
+                                    "prev_state"),
+        state=_enum_from_value(mapping["state"], D8CancelState, "state"),
+        transition_at=_d8_parse_utc(mapping["transition_at"],
+                                    "transition_at"),
+        last_observation=_observation_from_raw(mapping["last_observation"]))
+    _validate_d8_cancel_transition(record)
+    return record
+
+
+def serialize_d8_pass_closed(record) -> dict:
+    _validate_d8_pass_closed(record)
+    return {"journal_schema": record.journal_schema,
+            "record_type": D8_PASS_CLOSED_RECORD_TYPE,
+            "seq": record.seq, "process_epoch": record.process_epoch,
+            "operation_id": record.operation_id,
+            "result": record.result.value, "reason": record.reason.value,
+            "closed_at": record.closed_at.isoformat()}
+
+
+def deserialize_d8_pass_closed(mapping: Mapping[str, Any]):
+    _d8_check_type(mapping, D8_PASS_CLOSED_RECORD_TYPE, D8_PASS_CLOSED_KEYS)
+    record = D8PassClosedRecord(
+        journal_schema=mapping["journal_schema"], seq=mapping["seq"],
+        process_epoch=mapping["process_epoch"],
+        operation_id=mapping["operation_id"],
+        result=_enum_from_value(mapping["result"], D8CloseResult, "result"),
+        reason=_enum_from_value(mapping["reason"], D8CloseReason, "reason"),
+        closed_at=_d8_parse_utc(mapping["closed_at"], "closed_at"))
+    _validate_d8_pass_closed(record)
+    return record
+
+
+D8_SERIALIZERS: "Mapping[type, Any]" = MappingProxyType({
+    ProcessEpochOpenedRecord: serialize_process_epoch_opened,
+    D8PassOpenedRecord: serialize_d8_pass_opened,
+    D8PassNotRunRecord: serialize_d8_pass_not_run,
+    D8TargetAdmittedRecord: serialize_d8_target_admitted,
+    D8TargetSkipRecord: serialize_d8_target_skip,
+    D8CancelPreparedRecord: serialize_d8_cancel_prepared,
+    D8CancelTransitionRecord: serialize_d8_cancel_transition,
+    D8PassClosedRecord: serialize_d8_pass_closed,
+})
+D8_DESERIALIZERS: "Mapping[str, Any]" = MappingProxyType({
+    PROCESS_EPOCH_OPENED_RECORD_TYPE: deserialize_process_epoch_opened,
+    D8_PASS_OPENED_RECORD_TYPE: deserialize_d8_pass_opened,
+    D8_PASS_NOT_RUN_RECORD_TYPE: deserialize_d8_pass_not_run,
+    D8_TARGET_ADMITTED_RECORD_TYPE: deserialize_d8_target_admitted,
+    D8_TARGET_SKIP_RECORD_TYPE: deserialize_d8_target_skip,
+    D8_CANCEL_PREPARED_RECORD_TYPE: deserialize_d8_cancel_prepared,
+    D8_CANCEL_TRANSITION_RECORD_TYPE: deserialize_d8_cancel_transition,
+    D8_PASS_CLOSED_RECORD_TYPE: deserialize_d8_pass_closed,
+})
+
+
+# ---------------------------------------------------------------------------
+# Shared D8 state and rules (writer and replay use exactly these)
+# ---------------------------------------------------------------------------
+
+class D8Target(NamedTuple):
+    """One journal-selected target. Primitives only."""
+
+    client_order_id: str
+    broker_order_id: str
+    owning_prepared_seq: int
+    owning_ack_seq: int
+
+
+class D8Inventory(NamedTuple):
+    """
+    The journal-only selection snapshot at `as_of_seq`. The broker is never
+    listed; an order unknown to this epoch's span is never examined and
+    never claimed absent.
+    """
+
+    epoch: ProcessEpochOpenedRecord
+    as_of_seq: int
+    targets: Tuple[D8Target, ...]
+    excluded: Tuple[Tuple[str, str], ...]
+    blocked_by_liquidation: bool
+
+
+class D8TargetState(NamedTuple):
+    """What the journal holds for ONE target, from any operation."""
+
+    operation_id: str
+    target_broker_order_id: str
+    attempt_id: Optional[str] = None
+    skip: Optional[D8SkipDisposition] = None
+    prepared: Optional[D8CancelPreparedRecord] = None
+    state: Optional[D8CancelState] = None
+
+
+class D8OperationState(NamedTuple):
+    """One opened pass."""
+
+    operation_id: str
+    process_epoch: str
+    opened: D8PassOpenedRecord
+    closed: Optional[D8PassClosedRecord] = None
+
+
+class D8JournalState(NamedTuple):
+    """
+    The D8 family as durably recorded. IMMUTABLE; replaced per append.
+    `epochs` is in sequence order; the current epoch at any new record is the
+    last one (positional `cur(s)`). `span_outcome` is the current span's
+    one opened-XOR-not_run record, if any. `epoch_activity` lists the epochs
+    that carry at least one D8 record (diagnostic only).
+    """
+
+    epochs: Tuple[ProcessEpochOpenedRecord, ...] = ()
+    span_outcome: Optional[object] = None
+    operations: Mapping[str, D8OperationState] = MappingProxyType({})
+    targets: Mapping[str, D8TargetState] = MappingProxyType({})
+    attempts: Mapping[str, str] = MappingProxyType({})
+    not_run: Tuple[D8PassNotRunRecord, ...] = ()
+    epoch_activity: frozenset = frozenset()
+
+
+EMPTY_D8_STATE = D8JournalState()
+
+
+class D8OwnershipContext(NamedTuple):
+    """
+    The non-D8 journal facts O(target) reads, built identically by the
+    writer (from its published state) and by replay (from its folds).
+    `intents` maps client_order_id -> (JournalState, broker_order_id or None,
+    PREPARED seq).
+    """
+
+    header_fingerprint: str
+    header_mode: "JournalMode"
+    intents: Mapping[str, Tuple[Any, Optional[str], int]]
+    ack_seqs: Mapping[str, int]
+    legacy_cancel_targets: frozenset
+    transition_holders: Mapping[str, Any]
+    observations: Any
+    liquidation_present: bool
+
+
+def d8_conflict_targets(state: D8JournalState) -> frozenset:
+    """Every target that holds ANY D8 record (legacy-cancel guard)."""
+    return frozenset(state.targets)
+
+
+def _d8_target_ownership_error(ctx: D8OwnershipContext, epoch_seq: int,
+                               client_order_id: str, broker_order_id: str,
+                               as_of_seq: int,
+                               d8_targets: Mapping[str, D8TargetState],
+                               own_operation: Optional[str]
+                               ) -> Optional[Tuple[str, str]]:
+    """O(target) at *as_of_seq*. Returns (reason, message) or None."""
+    held = ctx.intents.get(client_order_id)
+    if held is None:
+        return "binding_failure", "the intent is not in this journal"
+    state, broker_id, prepared_seq = held
+    if prepared_seq <= epoch_seq:
+        return ("prior_epoch",
+                "the intent was prepared before this process epoch")
+    if state is not JournalState.ACKNOWLEDGED or broker_id is None:
+        return "not_acknowledged", "the intent is not ACKNOWLEDGED"
+    if broker_id != broker_order_id:
+        return "binding_failure", "the intent's broker id differs"
+    ack_seq = ctx.ack_seqs.get(client_order_id)
+    if ack_seq is None or not (epoch_seq < prepared_seq < ack_seq < as_of_seq):
+        return ("binding_failure",
+                "W(E) < owning_prepared_seq < owning_ack_seq < seq fails")
+    if broker_order_id in ctx.legacy_cancel_targets:
+        return ("legacy_cancel_conflict",
+                "a legacy cancellation names this target")
+    existing = d8_targets.get(broker_order_id)
+    if existing is not None and existing.operation_id != own_operation:
+        return "d8_conflict", "another D8 operation already holds the target"
+    holders = set(ctx.transition_holders.get(broker_order_id, ()))
+    if holders != {client_order_id}:
+        return ("holder_conflict",
+                "the transition holders are not exactly this intent")
+    observations = ctx.observations
+    error = broker_ownership_error(
+        intent_id=client_order_id, broker_order_id=broker_order_id,
+        source=OwnershipSource.OBSERVATION,
+        transition_broker_order_id=broker_id,
+        transition_holders=ctx.transition_holders,
+        observation_owners=observations.owners,
+        observation_reservations=observations.reservations)
+    if error is not None:
+        return "holder_conflict", error
+    return None
+
+
+def d8_inventory(state: D8JournalState, ctx: D8OwnershipContext,
+                 as_of_seq: int) -> D8Inventory:
+    """The ONE selection predicate; writer snapshot and replay parity."""
+    if not state.epochs:
+        raise JournalRecordError("no process epoch: D8 selection refused")
+    epoch = state.epochs[-1]
+    eligible, excluded = [], []
+    for cid in sorted(ctx.intents):
+        _state, broker_id, _prep = ctx.intents[cid]
+        error = _d8_target_ownership_error(
+            ctx, epoch.seq, cid, broker_id or "", as_of_seq, state.targets,
+            None)
+        if error is None:
+            eligible.append(D8Target(
+                client_order_id=cid, broker_order_id=broker_id,
+                owning_prepared_seq=_prep,
+                owning_ack_seq=ctx.ack_seqs[cid]))
+        else:
+            excluded.append((cid, error[0]))
+    return D8Inventory(
+        epoch=epoch, as_of_seq=as_of_seq,
+        targets=tuple(sorted(eligible, key=lambda t: t.broker_order_id)),
+        excluded=tuple(excluded),
+        blocked_by_liquidation=bool(ctx.liquidation_present))
+
+
+def _d8_epoch_error(state: D8JournalState, record) -> Optional[str]:
+    if not state.epochs:
+        return "D8 record without a process epoch"
+    if record.process_epoch != state.epochs[-1].process_epoch:
+        return "foreign or stale process epoch (positional cur(s))"
+    return None
+
+
+def _d8_open_operation(state: D8JournalState, record
+                       ) -> Tuple[Optional[str], Optional[D8OperationState]]:
+    op = state.operations.get(record.operation_id)
+    if op is None or op.process_epoch != record.process_epoch:
+        return "no opened pass for this operation in this epoch", None
+    if state.span_outcome is not op.opened:
+        return "the operation's epoch span is closed", None
+    if op.closed is not None:
+        return "the pass is already closed", None
+    return None, op
+
+
+def d8_record_error(state: D8JournalState, record,
+                    ctx: D8OwnershipContext) -> Optional[str]:
+    """
+    Every precondition for appending/folding ONE D8 or epoch record at
+    `record.seq`, or None. PURE; identical in writer and replay.
+    """
+    t = type(record)
+    if t is ProcessEpochOpenedRecord:
+        if record.account_fingerprint != ctx.header_fingerprint \
+                or record.mode is not ctx.header_mode:
+            return "epoch account/mode differs from the journal header"
+        if any(e.process_epoch == record.process_epoch for e in state.epochs):
+            return "duplicate process_epoch"
+        return None
+    error = _d8_epoch_error(state, record)
+    if error is not None:
+        return error
+    epoch = state.epochs[-1]
+    if t is D8PassNotRunRecord:
+        if state.span_outcome is not None:
+            return "this epoch span already has an opened or not_run record"
+        return None
+    if t is D8PassOpenedRecord:
+        if state.span_outcome is not None:
+            return "this epoch span already has an opened or not_run record"
+        if record.operation_id in state.operations:
+            return "duplicate operation_id"
+        if record.account_fingerprint != ctx.header_fingerprint \
+                or record.mode is not ctx.header_mode:
+            return "pass account/mode differs from the journal header"
+        if record.epoch_seq != epoch.seq:
+            return "epoch_seq is not the current epoch's sequence"
+        inventory = d8_inventory(state, ctx, record.seq)
+        if inventory.blocked_by_liquidation:
+            return "a liquidation attempt is present (conflicting debt)"
+        expected = tuple(t_.broker_order_id for t_ in inventory.targets)
+        if record.target_set != expected:
+            return "target_set is not exactly the eligible journal inventory"
+        if record.excluded_count != len(inventory.excluded):
+            return "excluded_count does not match the journal inventory"
+        return None
+    error, op = _d8_open_operation(state, record)
+    if error is not None:
+        return error
+    if t is D8PassClosedRecord:
+        if record.result is D8CloseResult.COMPLETE:
+            for target in op.opened.target_set:
+                held = state.targets.get(target)
+                ok = held is not None and held.operation_id == \
+                    record.operation_id and (
+                        held.skip in D8_COMPLETE_SKIPS
+                        or (held.prepared is not None
+                            and held.state in D8_COMPLETE_STATES))
+                if not ok:
+                    return ("'complete' requires every target transitioned "
+                            "ACKNOWLEDGED/REJECTED or skipped terminal/"
+                            "absent/inconclusive/permanent_failure")
+        return None
+    target = record.target_broker_order_id
+    if target not in op.opened.target_set:
+        return "the target is not in the operation's frozen target set"
+    held = state.targets.get(target)
+    if held is not None and held.operation_id != record.operation_id:
+        return "another D8 operation already holds the target"
+    if t is D8TargetAdmittedRecord:
+        if record.target_set_digest != op.opened.target_set_digest:
+            return "target_set_digest differs from the opened pass"
+        if held is not None:
+            return "the target was already admitted or skipped (D-5)"
+        if record.attempt_id in state.attempts:
+            return "duplicate attempt_id"
+        return None
+    if t is D8TargetSkipRecord:
+        if held is not None and (held.skip is not None
+                                 or held.prepared is not None):
+            return "the target already holds a skip or a PREPARED (D-5)"
+        if record.disposition in D8_ADMITTED_SKIPS:
+            if held is None or held.attempt_id is None:
+                return "this skip requires a durable ADMITTED"
+        elif held is not None:
+            return "a not_admitted skip requires no D8 record for the target"
+        return None
+    if t is D8CancelPreparedRecord:
+        if held is None or held.attempt_id is None:
+            return "PREPARED requires a durable ADMITTED"
+        if held.skip is not None or held.prepared is not None:
+            return "PREPARED after a skip or a second PREPARED (D-5)"
+        if record.attempt_id != held.attempt_id:
+            return "attempt_id differs from the ADMITTED record"
+        if record.target_set_digest != op.opened.target_set_digest:
+            return "target_set_digest differs from the opened pass"
+        if record.account_fingerprint != ctx.header_fingerprint \
+                or record.mode is not ctx.header_mode:
+            return "PREPARED account/mode differs from the journal header"
+        if ctx.liquidation_present:
+            return "a liquidation attempt is present (conflicting debt)"
+        own = _d8_target_ownership_error(
+            ctx, epoch.seq, record.client_order_id, target, record.seq,
+            state.targets, record.operation_id)
+        if own is not None:
+            return "O(target) refused: %s (%s)" % own
+        intent = ctx.intents[record.client_order_id]
+        if record.owning_prepared_seq != intent[2] \
+                or record.owning_ack_seq != ctx.ack_seqs.get(
+                    record.client_order_id):
+            return "owning_prepared_seq/owning_ack_seq do not match"
+        return None
+    if t is D8CancelTransitionRecord:
+        if held is None or held.prepared is None:
+            return "an outcome requires a durable D8 PREPARED"
+        if record.attempt_id != held.attempt_id:
+            return "attempt_id differs from the PREPARED record"
+        if held.state is not D8CancelState.PREPARED \
+                or record.prev_state is not D8CancelState.PREPARED:
+            return "the attempt already has its one outcome"
+        return None
+    return "unknown D8 record type %s" % t.__name__
+
+
+def apply_d8_record(state: D8JournalState, record) -> D8JournalState:
+    """The new family state after *record* (already checked). PURE."""
+    t = type(record)
+    if t is ProcessEpochOpenedRecord:
+        return state._replace(epochs=state.epochs + (record,),
+                              span_outcome=None)
+    activity = state.epoch_activity | {record.process_epoch}
+    if t is D8PassNotRunRecord:
+        return state._replace(span_outcome=record,
+                              not_run=state.not_run + (record,),
+                              epoch_activity=activity)
+    if t is D8PassOpenedRecord:
+        ops = dict(state.operations)
+        ops[record.operation_id] = D8OperationState(
+            operation_id=record.operation_id,
+            process_epoch=record.process_epoch, opened=record)
+        return state._replace(span_outcome=record,
+                              operations=MappingProxyType(ops),
+                              epoch_activity=activity)
+    if t is D8PassClosedRecord:
+        ops = dict(state.operations)
+        ops[record.operation_id] = ops[record.operation_id]._replace(
+            closed=record)
+        return state._replace(operations=MappingProxyType(ops),
+                              epoch_activity=activity)
+    targets = dict(state.targets)
+    attempts = dict(state.attempts)
+    target = record.target_broker_order_id
+    held = targets.get(target) or D8TargetState(
+        operation_id=record.operation_id, target_broker_order_id=target)
+    if t is D8TargetAdmittedRecord:
+        held = held._replace(attempt_id=record.attempt_id)
+        attempts[record.attempt_id] = target
+    elif t is D8TargetSkipRecord:
+        held = held._replace(skip=record.disposition)
+    elif t is D8CancelPreparedRecord:
+        held = held._replace(prepared=record, state=D8CancelState.PREPARED)
+    elif t is D8CancelTransitionRecord:
+        held = held._replace(state=record.state)
+    targets[target] = held
+    return state._replace(targets=MappingProxyType(targets),
+                          attempts=MappingProxyType(attempts),
+                          epoch_activity=activity)
+
+
+def d8_blocking_attempt_ids(state: D8JournalState) -> Tuple[str, ...]:
+    """Every attempt with a durable PREPARED, in ANY state (C-3)."""
+    return tuple(sorted(held.attempt_id for held in state.targets.values()
+                        if held.prepared is not None))
+
+
+def d8_epochs_without_activity(state: D8JournalState) -> int:
+    """Diagnostic only (OD-B3): epochs whose span carries no D8 record."""
+    return sum(1 for e in state.epochs
+               if e.process_epoch not in state.epoch_activity)

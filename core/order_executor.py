@@ -317,6 +317,20 @@ REVOKE_REASON_CANCEL_TARGET_UNRESOLVED = (
     "a cancellation attempt did not prove its target order terminal; it "
     "may still fill and no further exposure may be created by this process"
 )
+#: FULL D8 (C-5 R-11/R-12). THREE MORE, for the shutdown cancellation pass
+#: only, so an operator can tell a D8 revocation from an in-flow one.
+REVOKE_REASON_D8_POST_SEND_DURABILITY = (
+    "a D8 shutdown cancellation was attempted and its durable outcome could "
+    "not be recorded; the journal no longer describes what this process did"
+)
+REVOKE_REASON_D8_AMBIGUOUS = (
+    "a D8 shutdown cancellation returned an ambiguous outcome; the order may "
+    "or may not still be live at the venue"
+)
+REVOKE_REASON_D8_UNRECOGNISED_OUTCOME = (
+    "a D8 shutdown cancellation returned an outcome this integration does "
+    "not recognise"
+)
 #: F17 RC-1 (RD-2 b). TWO MORE, ONE PER TRIGGER FAMILY. A SUBMITTED order
 #: whose state could not be established after its fill timeout (R-1: the
 #: post-timeout read failed or answered about a different order, or the
@@ -3487,6 +3501,90 @@ class OrderExecutor:
         # is evidence about the order. The caller's post-read, outside this
         # lease, remains the only thing that may authorise a replacement.
         return outcome
+
+    def run_d8_attempt(self, coord, handle, target: str):
+        """
+        FULL D8: ONE shutdown cancellation attempt for ONE journal-selected
+        target (contract REV4 §2.1). Lease site 4: the lease body is one
+        non-executing `try` whose first executing statement is the
+        coordinator's admission (C-2); the SINGLE handler sits outside
+        `admit` and inside the lease, so every revoke precedes release on
+        every path where its first statement executes. At most one DELETE;
+        no resend; no second DELETE.
+        """
+        from core.d8_shutdown import (
+            D8BoundaryError,
+            D8CancelBoundary,
+            D8CancelState,
+        )
+
+        self._refuse_if_dry_run("run_d8_attempt", target)              # P0
+        self._require_paper_for_protected_mutation()                   # P1
+        lease_manager = self._mutation_lease_manager                   # P2
+        if lease_manager is None:
+            raise ProtectedSubmissionError(
+                "refusing the D8 cancellation: this OrderExecutor holds no "
+                "mutation lease manager. Nothing was read, written or sent.")
+        coord.precheck(handle, target)                                 # P3
+        sentinel = coord.new_delete_sentinel()                         # P4
+
+        def mutate(t):                                                 # P5
+            sentinel.entered = True
+            self._client.cancel_order(t)
+
+        outcome = None
+        body_exc = [None]      # R-31 diagnosis only: the body's exception
+        finished = [False]     # R-31 diagnosis only: body completed
+        try:
+            with lease_manager.acquire(
+                    timeout=coord.remaining()) as lease:               # L0
+                try:                                                   # L1
+                    with coord.admit(handle, target,
+                                     lease=lease) as token:            # A0
+                        coord.arm_send_unresolved(token)               # A1
+                        outcome = D8CancelBoundary(coord).attempt(
+                            handle=handle, token=token,
+                            lookup=self._cancel_target_lookup,
+                            mutate=mutate)
+                except BaseException as exc:                           # H0
+                    if sentinel.entered:                               # H1
+                        lease_manager.authority.revoke(                # H2
+                            reason=REVOKE_REASON_D8_POST_SEND_DURABILITY,
+                            client_order_id=None,
+                            exception_type=type(exc).__name__)
+                        coord.mark_revocation_confirmed(lease=lease)   # H3
+                    body_exc[0] = exc
+                    raise                                              # H4
+                else:
+                    if sentinel.entered and \
+                            outcome.state is D8CancelState.AMBIGUOUS:  # N0
+                        lease_manager.authority.revoke(
+                            reason=REVOKE_REASON_D8_AMBIGUOUS,
+                            client_order_id=None,
+                            exception_type=outcome.exception_type)
+                        coord.mark_revocation_confirmed(lease=lease)
+                    elif sentinel.entered and outcome.state not in (
+                            D8CancelState.ACKNOWLEDGED,
+                            D8CancelState.REJECTED):                   # N2
+                        lease_manager.authority.revoke(
+                            reason=REVOKE_REASON_D8_UNRECOGNISED_OUTCOME,
+                            client_order_id=None)
+                        coord.mark_revocation_confirmed(lease=lease)
+                        raise D8BoundaryError(
+                            "unrecognised D8 outcome after DELETE entry; "
+                            "authority revoked")
+                    elif sentinel.entered and not outcome.recorded:    # N5
+                        lease_manager.authority.revoke(
+                            reason=REVOKE_REASON_D8_POST_SEND_DURABILITY,
+                            client_order_id=None)
+                        coord.mark_revocation_confirmed(lease=lease)
+                    finished[0] = True
+        except BaseException as exc:                                   # LX
+            if finished[0] or (body_exc[0] is not None
+                               and exc is not body_exc[0]):
+                coord.note_lease_release_failure()
+            raise
+        return outcome                                                 # R0
 
     def _require_paper_for_protected_mutation(self) -> None:
         """

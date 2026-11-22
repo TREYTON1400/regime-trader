@@ -355,7 +355,9 @@ class TestGateTruthTable:
             if isinstance(n, ast.Attribute)
             and isinstance(n.value, ast.Name) and n.value.id == "replay")
         # Circuit-breaker L2-D1 adds the THIRD family, read the same way.
+        # FULL D8 (SC-9) adds the FOURTH family, read the same direct way.
         assert reads == ["cancel_reconciliation",
+                         "d8_cancel_reconciliation",
                          "liquidation_reconciliation",
                          "reconciliation"], reads
 
@@ -564,6 +566,15 @@ class TestScopeGuards:
         assert public == [
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
+            # FULL D8 (SC-8): the seven D8 atomic-only appends, R-W1 template,
+            # each refusing before any byte unless it carries THIS epoch.
+            "append_d8_cancel_prepared_at_next_seq",
+            "append_d8_cancel_transition_at_next_seq",
+            "append_d8_pass_closed_at_next_seq",
+            "append_d8_pass_not_run_at_next_seq",
+            "append_d8_pass_opened_at_next_seq",
+            "append_d8_target_admitted_at_next_seq",
+            "append_d8_target_skip_at_next_seq",
             # Circuit-breaker L2-D1: ONE atomic-only liquidation PREPARED.
             "append_liquidation_outcome_at_next_seq",
             "append_liquidation_prepared_at_next_seq",
@@ -571,6 +582,8 @@ class TestScopeGuards:
             # observation append. No exact-sequence twin.
             "append_liquidation_recovery_observation_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
+            # FULL D8 (SC-8): startup step 7a epoch, at most one per writer.
+            "append_process_epoch_opened_at_next_seq",
             # Circuit-breaker L0: ONE atomic-only method for the risk-baseline
             # family. No exact-sequence twin, and no generic append.
             "append_risk_baseline_at_next_seq",

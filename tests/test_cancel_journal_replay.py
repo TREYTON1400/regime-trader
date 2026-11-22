@@ -617,6 +617,15 @@ class TestIsolation:
         assert public == [
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
+            # FULL D8 (SC-8): the seven D8 atomic-only appends, R-W1 template,
+            # each refusing before any byte unless it carries THIS epoch.
+            "append_d8_cancel_prepared_at_next_seq",
+            "append_d8_cancel_transition_at_next_seq",
+            "append_d8_pass_closed_at_next_seq",
+            "append_d8_pass_not_run_at_next_seq",
+            "append_d8_pass_opened_at_next_seq",
+            "append_d8_target_admitted_at_next_seq",
+            "append_d8_target_skip_at_next_seq",
             # Circuit-breaker L2-D1: ONE atomic-only liquidation PREPARED.
             "append_liquidation_outcome_at_next_seq",
             "append_liquidation_prepared_at_next_seq",
@@ -624,6 +633,8 @@ class TestIsolation:
             # observation append. No exact-sequence twin.
             "append_liquidation_recovery_observation_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
+            # FULL D8 (SC-8): startup step 7a epoch, at most one per writer.
+            "append_process_epoch_opened_at_next_seq",
             # Circuit-breaker L0: ONE atomic-only method for the risk-baseline
             # family. No exact-sequence twin, and no generic append.
             "append_risk_baseline_at_next_seq",
@@ -681,6 +692,16 @@ class TestIsolation:
 
     def test_r37_no_runtime_or_executor_consumes_cancel_replay(self):
         import pathlib
+        import re
+
+        def _r37_token(text, sym):
+            return re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
+                             % re.escape(sym), text) is not None
+        assert _r37_token("self.cancel_reconciliation", "cancel_reconciliation")
+        assert not _r37_token("d8_cancel_reconciliation",
+                              "cancel_reconciliation")
+        assert not _r37_token("D8CancelTransitionRecord",
+                              "CancelTransitionRecord")
         root = pathlib.Path("core")
         users = []
         for f in sorted(root.glob("*.py")):
@@ -691,7 +712,7 @@ class TestIsolation:
             for sym in ("CancelReplayState", "CANCEL_RECONCILIATION_STATES",
                         "cancel_states", "cancel_reconciliation",
                         "CancelPreparedRecord", "CancelTransitionRecord"):
-                if sym in text:
+                if _r37_token(text, sym):        # identifier-exact (D8)
                     users.append((f.name, sym))
         # FOUR sanctioned consumers, each narrow and for a different
         # reason. The GATE reads only the blocker tuple, to decide

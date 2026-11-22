@@ -1265,6 +1265,9 @@ class TestObservationIsNotAuthority:
         ("mutation_journal_record.py", "_validate_observation"): 1,
         ("mutation_journal_record.py", "serialize_transition"): 1,
         ("mutation_journal_record.py", "serialize_cancel_transition"): 1,
+        # FULL D8: the D8 observation wire helper writes the token out as a
+        # value, exactly like the two serialisers above.
+        ("mutation_journal_record.py", "_d8_observation_wire"): 1,
         # Three operator-facing messages. Each interpolates the token into
         # a string; none of them branches on WHICH token it is.
         ("order_executor.py", "_cancel_error_note"): 1,
@@ -1357,6 +1360,13 @@ class TestObservationIsNotAuthority:
             "attribute", None, "SERIALIZATION", (
                 ("Dict.values[]", "IfExp.orelse", "Dict.values[]",
                  "Return.value"),
+            )),
+        # FULL D8: the D8 observation wire helper returns the token as a
+        # plain VALUE of the wire dict (the None case returns earlier).
+        # Serialization only -- no comparison, branch or derivation.
+        ("mutation_journal_record.py", "_d8_observation_wire"): (
+            "attribute", None, "SERIALIZATION", (
+                ("Dict.values[]", "Return.value"),
             )),
         # -- DIAGNOSTIC_FORMATTING: interpolated into operator text. -----
         # An `or` fallback inside a `%` tuple: the token is shown, never
@@ -1483,10 +1493,11 @@ class TestObservationIsNotAuthority:
         visible, reviewed edit rather than something a future change can
         add quietly alongside the production read it legalises.
         """
-        assert len(self.NOTE_USE_CONTRACTS) == 6
+        # FULL D8 rows 8/9: the seventh site is the reviewed, visible edit.
+        assert len(self.NOTE_USE_CONTRACTS) == 7
         assert sorted(self.NOTE_USE_CONTRACTS) == sorted(
             self.SANCTIONED_NOTE_READS), (
-            "the two layers must name exactly the same six sites")
+            "the two layers must name exactly the same seven sites")
         assert all(v == 1 for v in self.SANCTIONED_NOTE_READS.values()), (
             "one read per sanctioned function; a second is a new surface")
         categories = sorted({v[2] for v in self.NOTE_USE_CONTRACTS.values()})
@@ -1769,13 +1780,16 @@ class TestStartupIntegration:
 class _Verdict:
     """A replay verdict with only the two fields the loop reads."""
 
-    def __init__(self, eligibility, cancel_ids=(), submit_ids=()):
+    def __init__(self, eligibility, cancel_ids=(), submit_ids=(), d8_ids=()):
         self.eligibility = eligibility
         self.blocking_cancel_ids = tuple(cancel_ids)
         self.blocking_client_order_ids = tuple(submit_ids)
         # The real verdict always carries the liquidation family (L2-D1),
         # defaulting to empty; the refusal message reads it directly.
         self.blocking_liquidation_attempt_ids = ()
+        # FULL D8 (SC-9): the real verdict always carries the D8 family,
+        # read DIRECTLY by the startup refusal (no default; see s6).
+        self.blocking_d8_attempt_ids = tuple(d8_ids)
 
 
 class _Session:
@@ -1903,6 +1917,47 @@ class TestStartupLoopBehaviour:
         orch._startup()
         assert trace == ["bootstrap1", "startup_components"], trace
         assert trace.count("reconcile") == 0
+
+    def test_s5_d8_debt_refuses_with_exact_r33_before_any_reconcile(
+            self, monkeypatch):
+        """
+        FULL D8 (SC-9, exercised): D8 debt refuses startup FIRST with the
+        exact R-33 text -- even when cancellation debt is ALSO present, so
+        the legacy reconciler would otherwise run. No reconcile, no second
+        bootstrap, no components.
+        """
+        from core.mutation_replay_gate import D8_STARTUP_REFUSAL_TEMPLATE
+        trace = []
+        orch = self._orchestrator(
+            monkeypatch,
+            [_Verdict(self.BLOCKED, cancel_ids=("cid-1",),
+                      d8_ids=("att-1", "att-2"))],
+            trace)
+        with pytest.raises(RuntimeError) as err:
+            orch._startup()
+        assert str(err.value) == D8_STARTUP_REFUSAL_TEMPLATE.format(
+            ids="att-1, att-2")
+        assert trace == ["bootstrap1", "release1"], trace
+        assert trace.count("reconcile") == 0
+        assert "startup_components" not in trace
+
+    def test_s6_a_verdict_without_the_d8_field_fails_closed(self,
+                                                             monkeypatch):
+        """NO MISSING-DEBT FALLBACK: a verdict object lacking the D8 family
+        is not treated as "no D8 debt"; startup raises and proceeds no
+        further."""
+        class _Incomplete(_Verdict):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                del self.blocking_d8_attempt_ids
+        trace = []
+        orch = self._orchestrator(
+            monkeypatch, [_Incomplete(self.BLOCKED, cancel_ids=("cid-1",))],
+            trace)
+        with pytest.raises(AttributeError):
+            orch._startup()
+        assert trace.count("reconcile") == 0
+        assert "startup_components" not in trace
 
     def test_s2_blocked_with_no_cancel_debt(self, monkeypatch):
         """

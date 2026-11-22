@@ -580,11 +580,38 @@ class TestReconciliationComposition:
         away", and only the first is true here.
         """
         tree = ast.parse(_source())
-        revokes = [n.lineno for n in ast.walk(tree)
+        revokes = [n for n in ast.walk(tree)
                    if isinstance(n, ast.Call)
                    and getattr(n.func, "attr",
                                getattr(n.func, "id", "")) == "revoke"]
-        assert revokes == [], revokes
+        # O6 (owner-approved): the blanket ban becomes EXACTLY ONE revoke,
+        # of the EXISTING authority, inside open_process_epoch's failure
+        # handler, with the trusted constant reason, after FAILED is set,
+        # followed by a bare re-raise of the original. Constructor and
+        # close() still never revoke; nothing restores or re-grants.
+        assert len(revokes) == 1, [n.lineno for n in revokes]
+        call = revokes[0]
+        assert ast.unparse(call.func) == "self._mutation_authority.revoke"
+        assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [
+            ("reason", "REVOKE_REASON_EPOCH_PROVENANCE_UNAVAILABLE")]
+        assert call.args == []
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                  and n.name == "open_process_epoch")
+        handlers = [h for t in ast.walk(fn) if isinstance(t, ast.Try)
+                    for h in t.handlers
+                    if any(n is call for n in ast.walk(h))]
+        assert len(handlers) == 1
+        h = handlers[0]
+        assert ast.unparse(h.type) == "BaseException"
+        src = ast.unparse(h)
+        assert src.index("EpochState.FAILED") < src.index(".revoke(")
+        assert isinstance(h.body[-1], ast.Raise) and h.body[-1].exc is None
+        for name in ("__init__", "close"):
+            f = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                     and n.name == name)
+            assert not any(isinstance(n, ast.Call) and getattr(
+                n.func, "attr", "") in ("revoke", "restore", "grant")
+                for n in ast.walk(f)), name
 
 
 # ===========================================================================
@@ -603,11 +630,17 @@ class TestSurface:
             "cancel_boundary",
             "close",
             "close_liquidation_admission_for_shutdown",
+            # FULL D8: the coordinator (None without authority), the epoch
+            # id/state diagnostics and the one-shot step-7a open.
+            "d8_coordinator",
+            "epoch_id",
+            "epoch_state",
             "liquidation_authorizer",
             "liquidation_boundary",
             "liquidation_scopes_active",
             "mutation_authority",
             "mutation_lease_manager",
+            "open_process_epoch",
             "permit_registry",
             "replay_verdict",
             "session",
@@ -744,6 +777,7 @@ class TestStructure:
         assert core_imports == [
             "core.cancel_boundary",
             "core.cancel_permit",
+            "core.d8_shutdown",
             "core.liquidation_boundary",
             "core.liquidation_permit",
             "core.mutation_authority",

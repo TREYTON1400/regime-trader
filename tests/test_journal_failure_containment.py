@@ -42,6 +42,21 @@ from core.mutation_journal import (
 from core.mutation_journal_replay import resume_journal
 
 SITE_NAMES = sorted(FI.SITES)
+#: FULL D8: the eight D8 atomic appends are helper sites too. STRUCTURAL
+#: shape tests cover them here; their behavioural fault matrix is the 8x6
+#: Q1-X matrix in tests/test_d8_q1x_append_faults.py (the fault-injection
+#: helper module is outside this change's path set).
+D8_SITE_NAMES = sorted([
+    "append_process_epoch_opened_at_next_seq",
+    "append_d8_pass_opened_at_next_seq",
+    "append_d8_pass_not_run_at_next_seq",
+    "append_d8_target_admitted_at_next_seq",
+    "append_d8_target_skip_at_next_seq",
+    "append_d8_cancel_prepared_at_next_seq",
+    "append_d8_cancel_transition_at_next_seq",
+    "append_d8_pass_closed_at_next_seq",
+])
+STRUCTURAL_SITE_NAMES = sorted(SITE_NAMES + D8_SITE_NAMES)
 WINDOWS = ("I2_armed_before_write", "I5_post_barrier_poison_interrupted",
            "I6_publication", "I7_commit_store")
 CASES = [(s, w) for s in SITE_NAMES for w in WINDOWS
@@ -97,7 +112,8 @@ class TestStructure:
         sites = sorted(name for name, fn in _methods().items()
                        if name != "_append_payload_locked"
                        and _calls(fn, "self._append_payload_locked"))
-        assert sites == SITE_NAMES
+        assert len(D8_SITE_NAMES) == 8 and len(SITE_NAMES) == 16
+        assert sites == STRUCTURAL_SITE_NAMES
 
     def test_arm_is_the_last_statement_before_the_first_write(self):
         helper = _methods()["_append_payload_locked"]
@@ -116,7 +132,7 @@ class TestStructure:
         for name in ("self._require_ready", "frame_record"):
             assert all(c.lineno < arms[0] for c in _calls(helper, name))
 
-    @pytest.mark.parametrize("site", SITE_NAMES)
+    @pytest.mark.parametrize("site", STRUCTURAL_SITE_NAMES)
     def test_commit_follows_every_publication_and_only_return_after(
             self, site):
         fn = _methods()[site]
@@ -135,7 +151,7 @@ class TestStructure:
         assert all(not isinstance(s, ast.Return)
                    for s in after[:commits[0]]), site
 
-    @pytest.mark.parametrize("site", SITE_NAMES)
+    @pytest.mark.parametrize("site", STRUCTURAL_SITE_NAMES)
     def test_input_snapshot_precedes_the_lock(self, site):
         fn = _methods()[site]
         with_stmt, _ = _site_block(fn)

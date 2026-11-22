@@ -277,9 +277,12 @@ Document the emergency shutdown procedure in the RUNBOOK.
 Current state (2026-10-22), recorded so this checklist is not read as already satisfied: the
 application has **no** supported in-app way to cancel outstanding orders in bulk or to close
 positions. The executor's bulk-cancellation, per-position close and liquidation routes are retired
-and refuse; shutdown cancels nothing, so working orders may remain and fill; positions are not
-closed automatically; and liquidation/recovery are not wired into production. D8 remains OPEN
-until a protected cancellation replacement exists.
+and refuse; positions are not closed automatically; and liquidation/recovery are not wired into
+production. The build contains the D8 shutdown cancellation pass (RUNBOOK §3a): on a D8-capable
+runtime it may make at most one protected, journaled DELETE request per order the process itself
+acknowledged; otherwise shutdown cancels nothing. Working orders may remain and fill after any
+shutdown. This is implementation evidence only: D8 remains OPEN, and it carries no operational
+approval and does not satisfy this checklist item.
 
 ---
 

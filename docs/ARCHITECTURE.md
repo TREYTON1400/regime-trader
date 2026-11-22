@@ -289,8 +289,19 @@ protected individual cancellation during retry reconciliation. Consequences for 
   identity vocabulary so historical journals keep decoding and a future protected close can use
   it; its presence does **not** mean a protected close is implemented.
 - **Positions are not closed automatically** — not on a circuit-breaker halt and not on shutdown.
-- **Shutdown cancels nothing.** Working orders may remain at the broker and may fill (D8 remains
-  OPEN until a protected cancellation replacement exists).
+- **Shutdown admission is contained, not cancellation.** Step 1 closes ordinary admission (from the shutdown request, OD-PS1) and liquidation admission; admitted flows and an admitted liquidation may finish within one shared 30 s budget; otherwise the process enters a terminal operator hold that retains the runtime and journal. This contains supported in-process callers only (not direct boundary calls, the raw client or standalone executors) and cancels nothing.
+- **D8 shutdown pass (implemented; D8 remains OPEN; not operationally approved).** On a D8-capable,
+  non-dry-run runtime (`core/d8_shutdown.py`), after the drain, one journaled pass selects only
+  orders this process's epoch (opened durably at startup step 7a) journaled as acknowledged, and for
+  each makes one exact read and at most one DELETE request after a durable `d8_cancel_prepared_v1`.
+  It never resends and never closes positions. Without a D8-capable runtime (dry run, no mutation
+  runtime, or no D8 coordinator) shutdown makes no broker mutation. Working orders may remain at the
+  broker and may fill after any shutdown.
+- **D8 debt is replayed and blocks startup.** Replay folds every D8 record; each durable D8
+  `PREPARED` — whatever outcome follows it — is D8 cancellation debt (`d8_cancel_reconciliation`), and
+  the startup gate reads it directly and refuses (R-33) **before** any legacy cancellation
+  reconciliation. Nothing discharges it. A reconciler result or a replay verdict never restores
+  mutation authority by itself.
 - **Liquidation and recovery are not wired into production.**
 
 ---

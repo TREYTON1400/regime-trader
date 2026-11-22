@@ -291,8 +291,18 @@ class TestStructure:
                         callers.add(fn.name)
         # `_cancel_exactly_once` is the callback NESTED inside
         # `_protected_cancel`, so a walk of the outer method sees it too.
-        assert callers == {"_protected_cancel", "_cancel_exactly_once"}, \
-            callers
+        # O7 (owner-approved): the D8 attempt's nested `mutate` is the only
+        # other site, so a walk of the outer method sees both names.
+        assert callers == {"_protected_cancel", "_cancel_exactly_once",
+                           "run_d8_attempt", "mutate"}, callers
+        d8 = _method("run_d8_attempt")
+        nested = [n for n in d8.body if isinstance(n, ast.FunctionDef)]
+        assert [n.name for n in nested] == ["mutate"]
+        # sentinel IMMEDIATELY before the ONE DELETE, nothing else
+        assert [ast.unparse(s) for s in nested[0].body] == [
+            "sentinel.entered = True", "self._client.cancel_order(t)"]
+        assert sum(isinstance(n, ast.FunctionDef) and n.name == "mutate"
+                   for n in ast.walk(tree)) == 1
         outer = _method("_protected_cancel")
         assert any(isinstance(n, ast.FunctionDef)
                    and n.name == "_cancel_exactly_once"

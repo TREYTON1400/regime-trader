@@ -399,9 +399,25 @@ class TestRoundTrip:
         # F17 S1 Stage 1 APPENDS `submission_determinations`; every earlier
         # field keeps its position, so old positional and keyword
         # constructors stay valid (asserted below).
-        assert fields[-3:] == ("submission_observations", "prepared_digests",
-                               "submission_determinations")
+        # FULL D8 (SC-10) APPENDS seven D8 fields AFTER
+        # `submission_determinations`; every earlier field keeps its
+        # position (asserted below via the old-constructor slice).
+        d8_fields = ("process_epochs", "d8_operations", "d8_targets",
+                     "d8_attempts", "d8_cancel_reconciliation",
+                     "submission_ack_seqs", "d8_state")
+        assert fields[-7:] == d8_fields
+        assert fields[-10:-7] == ("submission_observations",
+                                  "prepared_digests",
+                                  "submission_determinations")
         defaults = RP.ReplayResult._field_defaults
+        assert defaults["process_epochs"] == ()
+        assert defaults["d8_cancel_reconciliation"] == ()
+        assert defaults["d8_state"] is R.EMPTY_D8_STATE
+        for f in ("d8_operations", "d8_targets", "d8_attempts",
+                  "submission_ack_seqs"):
+            assert dict(defaults[f]) == {}, f
+            with pytest.raises(TypeError):        # immutable mapping
+                defaults[f]["x"] = 1
         assert defaults["submission_observations"] is \
             R.EMPTY_SUBMISSION_OBSERVATIONS
         assert dict(defaults["prepared_digests"]) == {}

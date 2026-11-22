@@ -831,7 +831,10 @@ class TestReleaseAndMisuse:
     def test_23_no_public_release_surface_exists(self):
         public = {m for m in dir(MutationLeaseManager)
                   if not m.startswith("_")}
-        assert public == {"authority", "active", "acquire"}, public
+        # PROPOSAL PR-1 (owner-authorized scratch expansion): exactly one
+        # added operation, VALIDATION ONLY. Still no release/grant surface.
+        assert public == {"authority", "active", "acquire",
+                          "lease_matches"}, public
         for forbidden in ("release", "grant", "revoke", "restore", "reset",
                           "clear", "force", "override", "submit", "cancel",
                           "reconcile"):
@@ -1186,7 +1189,14 @@ class TestOrderingAndSurface:
                                "MutationLeaseManager"]
         public = {m for m in dir(MutationLeaseManager)
                   if not m.startswith("_")}
-        assert public == {"authority", "active", "acquire"}
+        # PROPOSAL PR-1: exact set plus an exact signature pin for the one
+        # added validation operation (keyword-only `lease`, no default).
+        assert public == {"authority", "active", "acquire", "lease_matches"}
+        params = inspect.signature(
+            MutationLeaseManager.lease_matches).parameters
+        assert list(params) == ["self", "lease"]
+        assert params["lease"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params["lease"].default is inspect.Parameter.empty
 
     def test_49_the_constructor_signature_is_pinned(self):
         params = inspect.signature(MutationLeaseManager.__init__).parameters
@@ -1232,11 +1242,21 @@ class TestOrderingAndSurface:
         """
         targets = ("MutationLeaseManager", "MutationLeaseError",
                    "MutationLease")
-        offenders = tw.offending_importers(
-            "mutation_lease", self.LEASE_NAMING_MODULES)
+        # PROPOSAL PR-2: d8_shutdown may name EXACTLY `MutationLeaseError`
+        # (to map a lease refusal to the approved not-run reason) and
+        # nothing else from this module; both allowlists stay pinned.
+        d8 = frozenset(self.LEASE_NAMING_MODULES | {"d8_shutdown.py"})
+        offenders = tw.offending_importers("mutation_lease", d8)
         offenders += tw.offending_references(
-            self.LEASE_NAMING_MODULES, *targets)
+            self.LEASE_NAMING_MODULES, "MutationLeaseManager",
+            "MutationLease")
+        offenders += tw.offending_references(d8, "MutationLeaseError")
         assert sorted(offenders) == [], sorted(offenders)
+        import pathlib as _p
+        d8_src = _p.Path("core/d8_shutdown.py")
+        named = tw.referenced_names(tw.parse(d8_src), "MutationLeaseManager",
+                                    "MutationLease")
+        assert named == [], named
 
     def test_53_only_the_composition_root_constructs_a_lease_manager(self):
         offenders = tw.offending_construction_sites(

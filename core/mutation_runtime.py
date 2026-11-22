@@ -50,10 +50,19 @@ before startup depends on it.
 """
 from __future__ import annotations
 
+import threading
 import time
+import uuid
 from typing import Optional
 
 from core.cancel_boundary import CancelBoundary
+from core.d8_shutdown import (
+    REVOKE_REASON_EPOCH_PROVENANCE_UNAVAILABLE,
+    D8ShutdownCoordinator,
+    EpochState,
+    EpochStateError,
+    append_process_epoch,
+)
 from core.cancel_permit import CancelPermitRegistry
 from core.liquidation_boundary import (
     LiquidationBoundary,
@@ -208,6 +217,19 @@ class MutationRuntime:
         # does AND the bootstrap bound an adapter; it is composed from THIS
         # runtime and that adapter only, and nothing calls it yet.
         self._liquidation_lifecycle = LiquidationLifecycleGate()
+
+        # FULL D8. The process epoch id is minted here (pure; the
+        # constructor still writes nothing) and opened only by
+        # `open_process_epoch` at startup step 7a. L9 is a leaf lock.
+        self._epoch_id: str = str(uuid.uuid4())
+        self._epoch_lock = threading.Lock()
+        self._epoch_state: EpochState = EpochState.NOT_OPENED
+        # The D8 coordinator exists iff the lease manager does (authority).
+        self._d8_coordinator: Optional[D8ShutdownCoordinator] = None
+        if lease_manager is not None:
+            self._d8_coordinator = D8ShutdownCoordinator(
+                session=session, lease_manager=lease_manager,
+                epoch_opened=self._epoch_is_opened)
         self._liquidation_boundary: Optional[LiquidationBoundary] = None
         if self._liquidation_authorizer is not None \
                 and liquidation_adapter is not None:
@@ -315,6 +337,58 @@ class MutationRuntime:
         """
         return self._liquidation_boundary
 
+    # -- FULL D8: process epoch and shutdown coordinator ------------------
+
+    @property
+    def epoch_id(self) -> str:
+        """This process's epoch id (canonical uuid4 text). Never reused."""
+        return self._epoch_id
+
+    @property
+    def epoch_state(self) -> EpochState:
+        """NOT_OPENED -> OPENING -> OPENED | FAILED. One-way (L9)."""
+        with self._epoch_lock:
+            return self._epoch_state
+
+    def _epoch_is_opened(self) -> bool:
+        with self._epoch_lock:
+            return self._epoch_state is EpochState.OPENED
+
+    @property
+    def d8_coordinator(self) -> Optional[D8ShutdownCoordinator]:
+        """The D8 shutdown coordinator, or None without authority."""
+        return self._d8_coordinator
+
+    def open_process_epoch(self, *, expected_next_seq: int):
+        """
+        Startup step 7a: durably record this process's epoch, once.
+
+        A second call, or one after FAILED, raises EpochStateError. ANY
+        failure of the append sets FAILED, revokes this runtime's existing
+        authority (trusted constant) and re-raises the original: mutation
+        is never enabled. Nothing here can grant or restore authority.
+        """
+        with self._epoch_lock:
+            if self._epoch_state is not EpochState.NOT_OPENED:
+                raise EpochStateError(
+                    "the process epoch was already opened or failed; a "
+                    "process gets exactly one epoch attempt.")
+            self._epoch_state = EpochState.OPENING
+        try:
+            opened = append_process_epoch(
+                self._session, process_epoch=self._epoch_id,
+                expected_next_seq=expected_next_seq)
+        except BaseException:
+            with self._epoch_lock:
+                self._epoch_state = EpochState.FAILED
+            if self._mutation_authority is not None:
+                self._mutation_authority.revoke(
+                    reason=REVOKE_REASON_EPOCH_PROVENANCE_UNAVAILABLE)
+            raise
+        with self._epoch_lock:
+            self._epoch_state = EpochState.OPENED
+        return opened
+
     # -- lifetime ---------------------------------------------------------
 
     def close_liquidation_admission_for_shutdown(self) -> int:
@@ -382,9 +456,15 @@ class MutationRuntime:
         # authoriser and the scope are left intact, and no new liquidation
         # may begin. Otherwise no scope can start from here on.
         self._liquidation_lifecycle.close_admission()
+        # FULL D8: the D8 admission closes next. A pass scope still active
+        # (or leaked) or an armed send latch refuses with NOTHING closed.
+        if self._d8_coordinator is not None:
+            self._d8_coordinator.close_admission()
         self._closed = True
         # Invalidated BEFORE the journal is released, so no permit is ever
         # usable over a closed session. `close()` there cannot fail.
         if self._liquidation_authorizer is not None:
             self._liquidation_authorizer.close()
+        if self._d8_coordinator is not None:
+            self._d8_coordinator.close()
         self._session.close()

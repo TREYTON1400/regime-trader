@@ -60,7 +60,7 @@ must never be read as standing in for any of them.
 from __future__ import annotations
 
 from enum import Enum
-from typing import NamedTuple, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 from core.mutation_journal_session import JournalSession
 
@@ -143,6 +143,33 @@ class ReplayEligibilityVerdict(NamedTuple):
     #: do. The accepted risk trip it was prepared for is HALT state and
     #: never appears here. Appended with a default, like the second.
     blocking_liquidation_attempt_ids: Tuple[str, ...] = ()
+    #: FULL D8. The attempt ids of every durable `d8_cancel_prepared_v1`, in
+    #: replay's order. A FOURTH family, journal-local, addressing no broker
+    #: order by itself. Blocks FOREVER (C-3): no supported procedure clears
+    #: it, and it never reaches the legacy cancellation reconciler.
+    #: Appended with a default, like the two before it.
+    blocking_d8_attempt_ids: Tuple[str, ...] = ()
+
+
+#: C-5 R-33 (owner-marked A; DR-21 meaning). "Nothing was cancelled, cleared,
+#: adopted or written" describes ONLY this startup check's own actions; it
+#: does not prove that no earlier process sent a cancellation.
+D8_STARTUP_REFUSAL_TEMPLATE = (
+    "Startup refused: D8 cancellation debt for attempt(s) {ids}. Nothing was "
+    "cancelled, cleared, adopted or written. Broker state is unknown. No "
+    "supported procedure discharges this debt: preserve the journal and "
+    "escalate.")
+
+
+def d8_startup_refusal(verdict: "ReplayEligibilityVerdict") -> Optional[str]:
+    """
+    The exact R-33 refusal for a verdict carrying D8 debt, or None.
+    Reads the field DIRECTLY: a verdict that cannot answer raises.
+    """
+    ids = tuple(verdict.blocking_d8_attempt_ids)
+    if not ids:
+        return None
+    return D8_STARTUP_REFUSAL_TEMPLATE.format(ids=", ".join(ids))
 
 
 def classify_replay_eligibility(
@@ -220,6 +247,7 @@ def classify_replay_eligibility(
             blocking_client_order_ids=(),
             blocking_cancel_ids=(),
             blocking_liquidation_attempt_ids=(),
+            blocking_d8_attempt_ids=(),
         )
 
     # BOTH MUTATION FAMILIES, BECAUSE THE JOURNAL HOLDS BOTH. A submission
@@ -251,14 +279,18 @@ def classify_replay_eligibility(
     # replay object that cannot answer fails closed rather than reading as
     # "owes nothing".
     blocking_liquidations = tuple(replay.liquidation_reconciliation)
+    # FULL D8: THE FOURTH FAMILY, read directly, never defaulted. Every
+    # durable D8 PREPARED blocks forever, whatever outcome followed it.
+    blocking_d8 = tuple(replay.d8_cancel_reconciliation)
 
     if not blocking_submits and not blocking_cancels \
-            and not blocking_liquidations:
+            and not blocking_liquidations and not blocking_d8:
         return ReplayEligibilityVerdict(
             eligibility=ReplayEligibility.SAFE_TO_MUTATE,
             blocking_client_order_ids=(),
             blocking_cancel_ids=(),
             blocking_liquidation_attempt_ids=(),
+            blocking_d8_attempt_ids=(),
         )
 
     # Passed through verbatim, both of them. Replay decided which identities
@@ -271,4 +303,5 @@ def classify_replay_eligibility(
         blocking_client_order_ids=blocking_submits,
         blocking_cancel_ids=blocking_cancels,
         blocking_liquidation_attempt_ids=blocking_liquidations,
+        blocking_d8_attempt_ids=blocking_d8,
     )

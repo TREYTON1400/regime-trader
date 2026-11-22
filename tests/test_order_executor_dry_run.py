@@ -85,6 +85,10 @@ MUTATION_BOUNDARIES = (
     # F17 Slice B: the one protected cancellation path. This is where the
     # public client DELETE is named, under the mutation lease.
     "_protected_cancel",
+    # FULL D8: the one shutdown cancellation attempt. Its first statement is
+    # its own dry-run gate; it names the client DELETE only inside the nested
+    # `mutate`, under the attempt lease.
+    "run_d8_attempt",
     # `cancel_order` AND `cancel_order_by_id` LEFT THIS INVENTORY IN F17
     # RAW-CANCEL CONTAINMENT, for the reason `close_all_positions` did: they
     # no longer cause a broker mutation in ANY mode -- each refuses with
@@ -330,6 +334,11 @@ def _invoke(executor, name):
         # claim this sweep exists to make.
         return fn(broker_order_id="a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
                   symbol="SPY")
+    if name == "run_d8_attempt":
+        # FULL D8. The dry-run gate is the FIRST statement, so inert
+        # placeholders are never consulted under dry-run: no coordinator,
+        # no lease, no lookup, no DELETE.
+        return fn(object(), object(), "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d")
     if name == "_protected_submit":
         # F17-7. The shared core behind all three protected sends. Its
         # request is built by a factory INSIDE the lease, so under dry-run
@@ -1283,9 +1292,11 @@ class TestSurfaceIsComplete:
         # naming `_mutate_once`/`_trading.submit_order`: it refuses
         # unconditionally. What remains is exactly the protected send and
         # the protected cancel. Pinned below so a restored raw close fails.
-        assert len(derived) == 2, f"detector found {len(derived)} boundaries"
-        assert set(derived) == {"_protected_submit",
-                                "_protected_cancel"}, sorted(derived)
+        # THREE SINCE FULL D8: `run_d8_attempt` names the client DELETE
+        # (in its nested `mutate`), gated, leased and journalled.
+        assert len(derived) == 3, f"detector found {len(derived)} boundaries"
+        assert set(derived) == {"_protected_submit", "_protected_cancel",
+                                "run_d8_attempt"}, sorted(derived)
         assert "close_position" not in derived, (
             "close_position names a broker mutator again -- the retired "
             "unjournalled per-position close has come back")

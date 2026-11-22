@@ -177,6 +177,98 @@ def _orc(*, dry_run=False, executor=None, runtime=None, worker=None,
     return orc, events
 
 
+# ===========================================================================
+# Row 21 / test_04 (owner-authorized exact amendment): the shutdown closure's
+# executor census. Derived from the AST -- no hand-listed reader set.
+# ===========================================================================
+
+#: method -> EXACT set of executor attributes it may load (call OR reference).
+EXECUTOR_READER_MAP = {
+    "_close_ordinary_admission_step1": frozenset({"close_ordinary_admission"}),
+    "_d8_capable": frozenset(),
+    "_d8_run_targets": frozenset({"run_d8_attempt"}),
+    "_operator_hold_reason": frozenset({"ordinary_flows_active",
+                                        "wait_ordinary_flows_drained"}),
+    "_run_d8_pass_once": frozenset({"ordinary_flows_active"}),
+    "operator_hold_report": frozenset({"ordinary_flows_active"}),
+}
+
+
+def _shutdown_reach(klass):
+    methods = {f.name: f for f in klass.body if isinstance(f, ast.FunctionDef)}
+    reach, todo = set(), ["shutdown", "complete_shutdown"]
+    while todo:
+        m = todo.pop()
+        if m in reach or m not in methods:
+            continue
+        reach.add(m)
+        for node in ast.walk(methods[m]):
+            if (isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self" and node.attr in methods):
+                todo.append(node.attr)
+    return methods, reach
+
+
+def _executor_uses(fn):
+    """(is_reader, loaded executor attributes) for one method. A reader names
+    `order_executor` or holds an `executor` parameter; executor-bound names
+    propagate through aliases, so `x = executor; x.m()` is still seen."""
+    params = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+    names_it = any((isinstance(n, ast.Constant) and n.value == "order_executor")
+                   or (isinstance(n, ast.Attribute) and n.attr == "order_executor")
+                   for n in ast.walk(fn))
+    bound = {p for p in params if p == "executor"}
+    changed = True
+    while changed:
+        changed = False
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign):
+                v = n.value
+                hit = ("'order_executor'" in ast.unparse(v)
+                       and not isinstance(v, ast.Attribute)) or (
+                    isinstance(v, ast.Name) and v.id in bound)
+                if hit:
+                    for t in n.targets:
+                        if isinstance(t, ast.Name) and t.id not in bound:
+                            bound.add(t.id)
+                            changed = True
+
+    def is_executor(expr):
+        if isinstance(expr, ast.Name):
+            return expr.id in bound
+        return (isinstance(expr, ast.Call)
+                and "'order_executor'" in ast.unparse(expr))
+    uses = {n.attr for n in ast.walk(fn)
+            if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+            and is_executor(n.value)}
+    return (names_it or bool(bound)), frozenset(uses)
+
+
+def _executor_census_violations(tree):
+    klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                 and n.name == "Orchestrator")
+    methods, reach = _shutdown_reach(klass)
+    readers = {}
+    for name in sorted(reach):
+        is_reader, uses = _executor_uses(methods[name])
+        if is_reader or uses:
+            readers[name] = uses
+    violations = []
+    if readers != EXECUTOR_READER_MAP:
+        violations.append(("reader map", sorted(
+            (k, sorted(v)) for k, v in readers.items())))
+    missing = set(EXECUTOR_READER_MAP) - reach
+    if missing:
+        violations.append(("reachability miss", sorted(missing)))
+    for name in sorted(reach):
+        if name != "_d8_run_targets" and any(
+                isinstance(n, ast.Attribute) and n.attr == "run_d8_attempt"
+                for n in ast.walk(methods[name])):
+            violations.append(("run_d8_attempt outside _d8_run_targets", name))
+    return violations
+
+
 class _Worker:
     def __init__(self, result):
         self.result = result
@@ -252,7 +344,20 @@ class TestShutdownSendsNothing:
         assert (client.cancel_calls, client.mutate_calls,
                 client.lookup_calls) == before
         assert orc._mutation_runtime is None
-        assert WARNING_HEAD in caplog.text
+        # D-8A REPLACEMENT (decision report): this runtime is D8-capable, so
+        # the legacy warning is suppressed and the D8 report states the
+        # facts -- refused (authority revoked) and, here, no epoch -- with
+        # no examination, no broker observation and no success claim.
+        assert WARNING_HEAD not in caplog.text
+        d8 = [r.getMessage() for r in caplog.records
+              if r.getMessage().startswith("D8 SHUTDOWN REPORT:")]
+        assert len(d8) == 1, d8
+        assert "state=P7 ABORTED" in d8[0]
+        assert "D8 not run: authority_revoked_before_pass" in d8[0]
+        assert "no order examined; broker state not observed" in d8[0]
+        for claim in ("Cancelled", "cancelled", "termination cancels",
+                      "restart cancels", "debt discharged"):
+            assert claim not in caplog.text, claim
         journal = tmp_path / "mj" / "paper" / "journal.jsonl"
         resumed = resume_journal(path=str(journal), mode=JournalMode.PAPER,
                                  account_id=ACCOUNT)
@@ -261,6 +366,61 @@ class TestShutdownSendsNothing:
             assert resumed.result.mutation_reconciliation_required is True
         finally:
             resumed.writer.close()
+
+    @staticmethod
+    def _mutated(prepend, method):
+        """The REAL orchestrator AST with `prepend` statements inserted at
+        the top of `method` (a scratch tree, never written to disk)."""
+        tree = ast.parse(inspect.getsource(ORC))
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "Orchestrator")
+        fn = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                  and f.name == method)
+        fn.body[0:0] = ast.parse(prepend).body
+        return tree
+
+    @pytest.mark.parametrize("case,method,prepend,expect", [
+        ("extra reader", "_log_d8_report",
+         "_x = self.__dict__.get('order_executor')", "reader map"),
+        ("extra mutator call", "_operator_hold_reason",
+         "self.__dict__.get('order_executor').submit_order(None)",
+         "reader map"),
+        ("call from _d8_capable", "_d8_capable",
+         "self.__dict__.get('order_executor').ordinary_flows_active()",
+         "reader map"),
+        ("run_d8_attempt in an ordinary flow", "_run_d8_pass_once",
+         "self.__dict__.get('order_executor').run_d8_attempt(1, 2, 3)",
+         "run_d8_attempt outside _d8_run_targets"),
+        ("run_d8_attempt via a non-executor name", "_d8_stop",
+         "coord.run_d8_attempt(1, 2, 3)",
+         "run_d8_attempt outside _d8_run_targets"),
+        ("alias laundering", "_d8_run_targets",
+         "ex2 = executor\nex2.ordinary_flows_active()", "reader map"),
+        ("extra use in _d8_run_targets", "_d8_run_targets",
+         "executor.wait_ordinary_flows_drained(1)", "reader map"),
+    ])
+    def test_04b_executor_census_negative_controls(self, case, method,
+                                                   prepend, expect):
+        # passing control: the unmodified source is exact
+        assert _executor_census_violations(
+            ast.parse(inspect.getsource(ORC))) == []
+        found = [v[0] for v in _executor_census_violations(
+            self._mutated(prepend, method))]
+        assert expect in found, (case, found)
+
+    def test_04c_a_new_reachable_reader_is_detected_not_hand_listed(self):
+        tree = ast.parse(inspect.getsource(ORC))
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "Orchestrator")
+        klass.body.append(ast.parse(
+            "def _rogue(self):\n"
+            "    return self.__dict__.get('order_executor')\n").body[0])
+        assert _executor_census_violations(tree) == []   # unreachable: out
+        shutdown = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                        and f.name == "shutdown")
+        shutdown.body[0:0] = ast.parse("self._rogue()").body
+        assert [v[0] for v in _executor_census_violations(tree)] == [
+            "reader map"]
 
     def test_04_shutdown_names_no_broker_mutator(self):
         """
@@ -290,13 +450,17 @@ class TestShutdownSendsNothing:
                         and node.attr in methods):
                     todo.append(node.attr)
         assert {"shutdown", "_warn_no_shutdown_cancellation"} <= reach
-        # The ONLY methods that may name the executor (as the string
-        # "order_executor", via self.__dict__) and the ONLY executor calls.
-        executor_readers = {"_close_ordinary_admission_step1",
-                            "_operator_hold_reason", "operator_hold_report"}
-        executor_calls = {"close_ordinary_admission", "ordinary_flows_active",
-                          "wait_ordinary_flows_drained"}
-        assert executor_readers <= reach, sorted(executor_readers - reach)
+        # ROW 21 (owner-authorized exact amendment): the executor reader set
+        # and per-method use map are EXACT (call or reference), derived from
+        # the AST over the reachable closure -- see EXECUTOR_READER_MAP and
+        # test_04b for the negative controls.
+        assert _executor_census_violations(tree) == [], \
+            _executor_census_violations(tree)
+        executor_calls = set().union(*EXECUTOR_READER_MAP.values())
+        assert executor_calls == {"close_ordinary_admission",
+                                  "ordinary_flows_active",
+                                  "wait_ordinary_flows_drained",
+                                  "run_d8_attempt"}
         for name in sorted(reach):
             fn = methods[name]
             nodes = [n for stmt in fn.body for n in ast.walk(stmt)]
@@ -326,22 +490,16 @@ class TestShutdownSendsNothing:
                         "_mutation_runtime", "_risk_worker",
                         "weekly_start_equity",
                         # authority capability/state reads only:
-                        "mutation_authority", "state", "value"), (
+                        "mutation_authority", "state", "value",
+                        # FULL D8 (row 21): the exact-type coordinator read.
+                        "d8_coordinator"), (
                         name, call.args[1].value)
-            # the executor is named ONLY in the exact reader set,
-            # and readers use ONLY the three admission calls on it.
-            names_executor = "order_executor" in strings
-            if names_executor:
-                assert name in executor_readers, (name, "names executor")
-                assert not (attrs & {"submit_order", "_protected_cancel",
-                                     "_protected_submit",
-                                     "_protected_initial_submit",
-                                     "run_d8_attempt"}), (name, attrs)
-            used = attrs & (executor_calls | {"submit_order",
-                                              "_protected_cancel"})
-            if used:
-                assert name in executor_readers and used <= executor_calls, (
-                    name, sorted(used))
+            # No reachable method names an executor MUTATOR at all (the
+            # exact map above already confines run_d8_attempt to
+            # _d8_run_targets and every other executor use).
+            assert not (attrs & {"submit_order", "_protected_cancel",
+                                 "_protected_submit",
+                                 "_protected_initial_submit"}), (name, attrs)
 
 
 # ===========================================================================
@@ -513,6 +671,12 @@ class TestLifecyclePreserved:
         assert not rt.close.called
         assert orc._mutation_runtime is rt
         assert orc.order_executor.touched == [] and orc.client.touched == []
+        # PROPOSAL PR-6: the MagicMock runtime is not D8-capable (exact
+        # coordinator type), so the legacy warning is the accurate one.
+        from core.d8_shutdown import D8PassPhase
+        assert orc.__dict__.get("_d8_pass_state") in (
+            None, D8PassPhase.P6_NOT_APPLICABLE)
+        assert "D8 deferred" not in caplog.text
         assert WARNING_HEAD in caplog.text
         assert "System offline" not in caplog.text
 
@@ -582,9 +746,27 @@ class TestLifecyclePreserved:
         assert worker.stops >= 1
         assert orc._mutation_runtime is None
         assert events == ["snapshot", "summary"]
+        # D-8A REPLACEMENT: a REAL D8-capable runtime -> the D8 report
+        # (here P7, no epoch opened) precedes "System offline"; the legacy
+        # warning is suppressed; zero mutation (the executor double only
+        # admits/drains and trips on anything else).
+        from core.d8_shutdown import D8PassPhase
+        assert WARNING_HEAD not in caplog.text
+        assert orc._d8_pass_state is D8PassPhase.P7_ABORTED
+        assert caplog.text.index("D8 SHUTDOWN REPORT: state=P7 ABORTED") < \
+            caplog.text.index("System offline")
+        assert "no order examined; broker state not observed" in caplog.text
+        assert orc._shutdown_requested is True
+        # ...and the NON-D8 path (no runtime) keeps the warning, only.
+        caplog.clear()
+        worker2 = _Worker(WorkerStopResult.QUIESCENT)
+        orc2, _ = _orc(runtime=None, worker=worker2)
+        with caplog.at_level("WARNING"):
+            orc2.shutdown()
         assert caplog.text.index(WARNING_HEAD) < caplog.text.index(
             "System offline")
-        assert orc._shutdown_requested is True
+        assert "D8 SHUTDOWN REPORT: state=P3" not in caplog.text
+        assert orc2._d8_pass_state is D8PassPhase.P6_NOT_APPLICABLE
 
     def test_33_double_shutdown_is_still_a_no_op(self, caplog):
         orc, events = _orc()

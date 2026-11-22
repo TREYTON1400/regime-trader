@@ -1345,7 +1345,9 @@ class TestDryRunInteraction:
         # EIGHT SINCE F17 CLOSE-POSITION CONTAINMENT: `close_position` left
         # the ring -- it refuses unconditionally, before the gate or any
         # contact.
-        assert len(gated) == 8, sorted(gated)
+        # NINE SINCE FULL D8: `run_d8_attempt` carries its own gate.
+        assert len(gated) == 9, sorted(gated)
+        assert "run_d8_attempt" in gated, sorted(gated)
         assert "close_position" not in gated, sorted(gated)
         for retired in RETIRED_ENTRY_METHODS:
             assert retired not in gated, (retired, sorted(gated))

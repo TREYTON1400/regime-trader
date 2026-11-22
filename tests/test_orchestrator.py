@@ -858,6 +858,11 @@ class TestRiskWorkerRuntimeCloseBarrier:
         assert events == ["stop", "stop", "close"]
         assert runtime.close.call_count == 1
         assert orchestrator._mutation_runtime is None
+        # PROPOSAL PR-4: a stand-in runtime is NEVER D8-capable; the pass
+        # is explicitly not applicable (no swallowed-error P4).
+        from core.d8_shutdown import D8PassPhase
+        assert orchestrator._d8_pass_state is D8PassPhase.P6_NOT_APPLICABLE
+        assert orchestrator._d8_pass_detail == "no D8-capable runtime"
         assert orchestrator._risk_worker.stop_timeouts == [
             RISK_WORKER_STOP_TIMEOUT_SECONDS] * 2
         save.assert_called_once()

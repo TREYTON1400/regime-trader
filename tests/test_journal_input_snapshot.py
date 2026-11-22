@@ -48,7 +48,9 @@ from core.mutation_journal_record import JournalRecordError
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 10, 22, 15, 0, tzinfo=UTC)
 
-EXPECTED_VERSION = 1
+#: FULL D8 allowlist v2 (owner-approved): +8 records, +5 enums, +8 field
+#: paths (the F-4 observation mirrors); containers unchanged.
+EXPECTED_VERSION = 2
 EXPECTED_FIELDS = frozenset((
     ('CancelPreparedRecord', 'journal_schema'),
     ('CancelPreparedRecord', 'seq'),
@@ -58,6 +60,15 @@ EXPECTED_FIELDS = frozenset((
     ('CancelTransitionRecord', 'last_observation.http_status'),
     ('CancelTransitionRecord', 'last_observation.note'),
     ('CancelTransitionRecord', 'seq'),
+    # FULL D8 v2: the F-4 observation paths, mirrored from the legacy ones.
+    ('D8CancelTransitionRecord', 'last_observation.broker_code'),
+    ('D8CancelTransitionRecord', 'last_observation.exception_type'),
+    ('D8CancelTransitionRecord', 'last_observation.http_status'),
+    ('D8CancelTransitionRecord', 'last_observation.note'),
+    ('D8TargetSkipRecord', 'last_observation.broker_code'),
+    ('D8TargetSkipRecord', 'last_observation.exception_type'),
+    ('D8TargetSkipRecord', 'last_observation.http_status'),
+    ('D8TargetSkipRecord', 'last_observation.note'),
     ('LiquidationOutcomeRecord', 'journal_schema'),
     ('LiquidationOutcomeRecord', 'observations[*].failure_code'),
     ('LiquidationOutcomeRecord', 'observations[*].http_status'),
@@ -119,6 +130,10 @@ EXPECTED_RECORD_TYPES = (
     "SubmissionRecoveryObservationRecord", "SubmissionObservationState",
     "SubmissionDeterminationRecord", "SubmissionDeterminationState",
     "OrderIntent",
+    # FULL D8 v2: exactly the eight D8 record types, in allowlist order.
+    "ProcessEpochOpenedRecord", "D8PassOpenedRecord", "D8PassNotRunRecord",
+    "D8TargetAdmittedRecord", "D8TargetSkipRecord", "D8CancelPreparedRecord",
+    "D8CancelTransitionRecord", "D8PassClosedRecord",
 )
 EXPECTED_ENUM_TYPES = (
     "JournalState", "JournalSide", "JournalOrderType", "JournalTimeInForce",
@@ -130,6 +145,9 @@ EXPECTED_ENUM_TYPES = (
     "SubmissionOrderStatus", "OwnershipSource",
     "SubmissionDeterminationReason", "DeterminationSuitability",
     "DeterminationStaleReason", "IntentKind",
+    # FULL D8 v2: exactly the five D8 enums, in allowlist order.
+    "D8NotRunReason", "D8SkipDisposition", "D8CancelState", "D8CloseResult",
+    "D8CloseReason",
 )
 
 
@@ -152,7 +170,7 @@ class TestAllowlistPin:
     def test_version_and_field_paths_are_pinned(self):
         assert J._RW1_ALLOWLIST_VERSION == EXPECTED_VERSION
         assert J._RW1_CANON_FIELDS == EXPECTED_FIELDS
-        assert len(EXPECTED_FIELDS) == 54
+        assert len(EXPECTED_FIELDS) == 62
 
     def test_containers_are_pinned(self):
         assert J._RW1_CANON_CONTAINERS == EXPECTED_CONTAINERS
@@ -177,7 +195,34 @@ class TestAllowlistPin:
                     enums.add(value)
                 elif issubclass(value, tuple) and hasattr(value, "_fields"):
                     records.add(value)
-        assert set(J._RW1_RECORD_TYPES) == records
+        # OWNER-APPROVED EXACT EXEMPTION (FULL D8 row 27): six D8 FOLD-STATE
+        # NamedTuples, never writer inputs, excluded from allowlist v2 by
+        # the approved contract. By value; any OTHER new NamedTuple still
+        # fails until reviewed into the allowlist.
+        state_only = {"D8Inventory", "D8JournalState", "D8OperationState",
+                      "D8OwnershipContext", "D8Target", "D8TargetState"}
+        exempt = {t for t in records if t.__name__ in state_only}
+        assert {t.__name__ for t in exempt} == state_only
+        assert all(t.__module__ == R.__name__ for t in exempt)
+        # exercised: none is allowlisted, serialisable, or named by any
+        # writer append signature.
+        assert not exempt & set(J._RW1_RECORD_TYPES)
+        assert not exempt & set(R.D8_SERIALIZERS)
+        import inspect as _inspect
+        import re
+        for name in dir(J.MutationJournalWriter):
+            if name.startswith("append"):
+                sig = str(_inspect.signature(
+                    getattr(J.MutationJournalWriter, name)))
+                for t in state_only:       # identifier-exact match
+                    assert not re.search(
+                        r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % t, sig), \
+                        (name, t)
+        assert re.search(r"(?<![A-Za-z0-9_])D8Target(?![A-Za-z0-9_])",
+                         "(self, x: 'D8Target')")          # control
+        assert not re.search(r"(?<![A-Za-z0-9_])D8Target(?![A-Za-z0-9_])",
+                             "(self, x: 'D8TargetAdmittedRecord')")
+        assert set(J._RW1_RECORD_TYPES) == records - exempt
         assert set(J._RW1_ENUM_TYPES) == enums
 
     def test_refusal_matches_handlers_of_either_existing_class(self):

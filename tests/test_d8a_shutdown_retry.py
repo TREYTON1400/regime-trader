@@ -668,9 +668,18 @@ class TestContainment:
                in r.getMessage()]
         # One accurate statement per ATTEMPT that ran (three), none for the
         # completed no-op; never a count, never a success claim.
+        d8 = [r for r in caplog.records
+              if r.getMessage().startswith("D8 SHUTDOWN REPORT:")]
         if dry_run:
             assert len(dry) == 3 and warns == []
         else:
-            assert len(warns) == 3 and dry == []
-            assert all(r.levelname == "WARNING" for r in warns)
+            # D-8A REPLACEMENT: the runtime is D8-capable, so each ATTEMPT
+            # that ran yields exactly ONE factual D8 report (deferred twice,
+            # then not run) and the legacy warning is never repeated.
+            assert len(d8) == 3 and warns == [] and dry == []
+            assert all(r.levelname == "WARNING" for r in d8)
+            msgs = [r.getMessage() for r in d8]
+            assert "D8 deferred: risk worker not quiescent" in msgs[0]
+            assert "D8 deferred: risk worker not quiescent" in msgs[1]
+            assert "no order examined; broker state not observed" in msgs[2]
         assert "Cancelled" not in caplog.text

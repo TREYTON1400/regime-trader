@@ -263,6 +263,10 @@ class TestSharedSequenceAuthority:
         w = _writer(tmp_path)
         try:
             assert [a for a in vars(w) if "seq" in a] == ["_next_seq"]
+            # PROPOSAL PR-5 (as cw31b): a map of positions, not a counter.
+            acks = vars(w)["_ack_position_by_cid"]
+            assert type(acks) is dict and all(
+                type(v) is int and v < w.next_seq for v in acks.values())
         finally:
             w.close()
 
@@ -708,14 +712,28 @@ class TestProductionCallerCensus:
         Nothing else may read it.
         """
         allowed = {"mutation_journal.py", "mutation_journal_replay.py"}
+        # O3 (owner-approved): EXACTLY ONE read outside the journal layer --
+        # startup step 7a's stale guard, the verified startup replay's
+        # `next_seq`, passed as `expected_next_seq` (the writer re-compares
+        # it under its lock and refuses before any byte). Any other read,
+        # anywhere, fails; the sanction is by (module, function, expression).
+        sanctioned = [("orchestrator.py", "_open_process_epoch",
+                       "replay.next_seq")]
         offenders = []
         for f in _core_modules():
             if f.name in allowed:
                 continue
-            for node in ast.walk(ast.parse(f.read_text())):
+            tree = ast.parse(f.read_text())
+            owner = {}
+            for fn in ast.walk(tree):                 # innermost wins
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for n in ast.walk(fn):
+                        owner[id(n)] = fn.name
+            for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == "next_seq":
-                    offenders.append((f.name, node.lineno))
-        assert offenders == [], offenders
+                    offenders.append((f.name, owner.get(id(node)),
+                                      ast.unparse(node)))
+        assert offenders == sanctioned, offenders
 
     def test_no_production_module_names_an_exact_seq_primitive(self):
         """
@@ -780,6 +798,17 @@ class TestProductionCallerCensus:
         # check-only, non-discharging determination append.
         "append_submission_determination_at_next_seq": {
             "submission_determination.py"},
+        # FULL D8: the shutdown coordinator is the ONE caller of each of the
+        # eight D8 atomic appends (the epoch through `append_process_epoch`;
+        # the other seven passed by reference to its pre-armed append gate).
+        "append_process_epoch_opened_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_pass_opened_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_pass_not_run_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_target_admitted_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_target_skip_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_cancel_prepared_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_cancel_transition_at_next_seq": {"d8_shutdown.py"},
+        "append_d8_pass_closed_at_next_seq": {"d8_shutdown.py"},
     }
 
     def test_each_boundary_is_the_only_caller_of_its_atomic_api(self):
@@ -794,12 +823,22 @@ class TestProductionCallerCensus:
         for f in _core_modules():
             if f.name == "mutation_journal.py":
                 continue
+            # STRENGTHENED (owner-approved, FULL D8 row 30): count every LOAD
+            # of an `*_at_next_seq` attribute -- a call OR a bound-method
+            # reference handed elsewhere -- so passing the method to a
+            # wrapper cannot hide a caller.
             for node in ast.walk(ast.parse(f.read_text())):
-                if (isinstance(node, ast.Call)
-                        and isinstance(node.func, ast.Attribute)
-                        and node.func.attr.endswith("_at_next_seq")):
-                    callers.setdefault(node.func.attr, set()).add(f.name)
+                if (isinstance(node, ast.Attribute)
+                        and isinstance(node.ctx, ast.Load)
+                        and node.attr.endswith("_at_next_seq")):
+                    callers.setdefault(node.attr, set()).add(f.name)
         assert callers == self.ATOMIC_CALLERS, callers
+        # inline negative control: a reference-only use IS detected
+        probe = ast.parse("def f(w, g):\n    g(w.append_x_at_next_seq, 1)\n")
+        assert [n.attr for n in ast.walk(probe)
+                if isinstance(n, ast.Attribute)
+                and isinstance(n.ctx, ast.Load)
+                and n.attr.endswith("_at_next_seq")] == ["append_x_at_next_seq"]
 
     def test_the_atomic_caller_map_is_pinned_by_value(self):
         """
@@ -832,6 +871,15 @@ class TestProductionCallerCensus:
                 "submission_observation_recorder.py"},
             "append_submission_determination_at_next_seq": {
                 "submission_determination.py"},
+            # FULL D8 (row 30, consequential): the same eight, by value.
+            "append_process_epoch_opened_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_pass_opened_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_pass_not_run_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_target_admitted_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_target_skip_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_cancel_prepared_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_cancel_transition_at_next_seq": {"d8_shutdown.py"},
+            "append_d8_pass_closed_at_next_seq": {"d8_shutdown.py"},
         }
         for method in ("append_prepared_at_next_seq",
                        "append_transition_at_next_seq",

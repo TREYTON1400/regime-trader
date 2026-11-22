@@ -508,7 +508,10 @@ class TestOrchestratorDeclaration:
         # F17 K1 (reviewed intentional pin change): the read-only
         # acknowledged-order assessment is the first statement, still
         # before the one declaration and any component.
+        # FULL D8 step 7a: the process epoch opens after K1 and BEFORE the
+        # one declaration and any component.
         assert body == ["self._assess_acknowledged_orders()",
+                        "self._open_process_epoch()",
                         "self._declare_liquidation_policy()",
                         "self._startup_components()"], body
         sites = [n.lineno for n in ast.walk(tree)

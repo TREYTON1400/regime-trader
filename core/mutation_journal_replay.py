@@ -100,6 +100,7 @@ from core.mutation_journal import (
     MutationJournalWriter,
     account_fingerprint,
     canonical_bytes,
+    d8_pass_digest_error,
     payload_checksum,
     require_liquidation_attempt_id_matches,
     require_risk_trip_key_matches,
@@ -151,6 +152,15 @@ from core.mutation_journal_record import (
     liquidation_created_order_ids,
     liquidation_sweep_present,
     submission_determination_error,
+    D8_DESERIALIZERS,
+    EMPTY_D8_STATE,
+    D8JournalState,
+    D8OwnershipContext,
+    ProcessEpochOpenedRecord,
+    apply_d8_record,
+    d8_blocking_attempt_ids,
+    d8_inventory,
+    d8_record_error,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA, OrderIntentError
 
@@ -169,6 +179,7 @@ __all__ = [
     "ENVELOPE_KEYS",
     "HEADER_KEYS",
     "resume_journal",
+    "replay_inventory",
 ]
 
 
@@ -465,6 +476,23 @@ class ReplayResult(NamedTuple):
     #: from every blocking tuple. Defaulted for the same compatibility reason.
     submission_determinations: SubmissionDeterminationState = (
         EMPTY_SUBMISSION_DETERMINATIONS)
+    #: FULL D8 (appended after every existing field, all defaulted, so old
+    #: positional and keyword constructors keep their meaning). Every
+    #: `process_epoch_opened_v1`, in sequence order. Never blocking.
+    process_epochs: Tuple[ProcessEpochOpenedRecord, ...] = ()
+    #: Opened D8 passes by operation id (evidence; never blocking).
+    d8_operations: Mapping[str, Any] = MappingProxyType({})
+    #: D8 per-target state by broker order id (evidence).
+    d8_targets: Mapping[str, Any] = MappingProxyType({})
+    #: D8 attempt id -> target broker order id.
+    d8_attempts: Mapping[str, str] = MappingProxyType({})
+    #: The attempt ids of EVERY durable `d8_cancel_prepared_v1`, in any
+    #: state. MUTATION DEBT, blocking FOREVER (C-3); no discharge exists.
+    d8_cancel_reconciliation: Tuple[str, ...] = ()
+    #: Sequence of each intent's ACKNOWLEDGED transition (owning_ack_seq).
+    submission_ack_seqs: Mapping[str, int] = MappingProxyType({})
+    #: The whole D8 family state, for writer hydration and parity.
+    d8_state: D8JournalState = EMPTY_D8_STATE
 
     @property
     def mutation_reconciliation_required(self) -> bool:
@@ -478,7 +506,8 @@ class ReplayResult(NamedTuple):
         accepted risk trip is NOT part of it -- that is HALT state.
         """
         return (bool(self.reconciliation) or bool(self.cancel_reconciliation)
-                or bool(self.liquidation_reconciliation))
+                or bool(self.liquidation_reconciliation)
+                or bool(self.d8_cancel_reconciliation))
 
 
 class ResumedJournal(NamedTuple):
@@ -1107,7 +1136,9 @@ def _fold_submission_determination(determinations: list, intents: dict,
 
 def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
                           offset: int, *, header_fingerprint: str,
-                          header_mode_value: str) -> None:
+                          header_mode_value: str,
+                          d8_targets: Optional[Mapping[str, Any]] = None
+                          ) -> None:
     """
     Fold one `cancel_prepared` record, or raise.
 
@@ -1143,6 +1174,10 @@ def _fold_cancel_prepared(cancels: dict, payload: Mapping[str, Any],
             f"{record.mode.value!r}, but this journal's header is "
             f"{header_mode_value!r}."
         )
+    if d8_targets and record.target_broker_order_id in d8_targets:
+        raise JournalIntegrityError(
+            f"cancel_prepared at offset {offset} names a target a D8 "
+            f"shutdown attempt already holds (legacy/D8 conflict).")
     existing = cancels.get(record.cancel_id)
     if existing is not None:
         raise JournalIntegrityError(
@@ -1222,6 +1257,48 @@ def _fold_cancel_transition(cancels: dict, payload: Mapping[str, Any],
     )
 
 
+def _d8_replay_context(intents: dict, ack_seqs: dict, cancels: dict,
+                       holders: Optional[dict], observations,
+                       liquidation_present: bool, *,
+                       header_fingerprint: str,
+                       header_mode_value: str) -> D8OwnershipContext:
+    """The D8 ownership context from replay's own accumulators."""
+    return D8OwnershipContext(
+        header_fingerprint=header_fingerprint,
+        header_mode=JournalMode(header_mode_value),
+        intents={cid: (s.state, s.broker_order_id, s.prepared.seq)
+                 for cid, s in intents.items()},
+        ack_seqs=dict(ack_seqs),
+        legacy_cancel_targets=frozenset(
+            c.target_broker_order_id for c in cancels.values()),
+        transition_holders={} if holders is None else holders,
+        observations=observations,
+        liquidation_present=liquidation_present)
+
+
+def replay_inventory(result: "ReplayResult", *, as_of_seq: int):
+    """
+    PARITY: the D8 selection a writer at *as_of_seq* would compute, from a
+    verified `ReplayResult` alone. Same predicate code as the writer.
+    """
+    holders: dict = {}
+    for cid, s in result.intents.items():
+        if s.broker_order_id is not None:
+            holders.setdefault(s.broker_order_id, set()).add(cid)
+    ctx = D8OwnershipContext(
+        header_fingerprint=result.account_fingerprint,
+        header_mode=result.mode,
+        intents={cid: (s.state, s.broker_order_id, s.prepared.seq)
+                 for cid, s in result.intents.items()},
+        ack_seqs=dict(result.submission_ack_seqs),
+        legacy_cancel_targets=frozenset(
+            c.target_broker_order_id for c in result.cancel_states.values()),
+        transition_holders=holders,
+        observations=result.submission_observations,
+        liquidation_present=result.liquidation_attempt is not None)
+    return d8_inventory(result.d8_state, ctx, as_of_seq)
+
+
 def _fold_record(intents: dict, payload: Mapping[str, Any],
                  offset: int, *, cancels: dict,
                  header_fingerprint: str,
@@ -1234,7 +1311,9 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
                  digests: Optional[dict] = None,
                  holders: Optional[dict] = None,
                  observations: Optional[list] = None,
-                 determinations: Optional[list] = None) -> None:
+                 determinations: Optional[list] = None,
+                 d8: Optional[list] = None,
+                 ack_seqs: Optional[dict] = None) -> None:
     """
     Fold ONE verified payload into *intents*, in place, then forget it.
 
@@ -1375,12 +1454,16 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
         if holders is not None and broker_order_id is not None:
             holders.setdefault(broker_order_id, set()).add(
                 record.client_order_id)
+        if ack_seqs is not None and record.state is JournalState.ACKNOWLEDGED:
+            ack_seqs[record.client_order_id] = record.seq
         return
 
     if record_type == "cancel_prepared":
         _fold_cancel_prepared(cancels, payload, offset,
                               header_fingerprint=header_fingerprint,
-                              header_mode_value=header_mode_value)
+                              header_mode_value=header_mode_value,
+                              d8_targets=(None if d8 is None
+                                          else d8[0].targets))
         return
 
     if record_type == "cancel_transition":
@@ -1465,6 +1548,30 @@ def _fold_record(intents: dict, payload: Mapping[str, Any],
             cancels, attempts, outcomes, recoveries, payload, offset,
             header_fingerprint=header_fingerprint,
             header_mode_value=header_mode_value)
+        return
+
+    if record_type in D8_DESERIALIZERS:
+        # FULL D8. Dispatched by EXACT name; any other spelling (a `_v2`
+        # included) still reaches the unknown-type refusal below.
+        if d8 is None or ack_seqs is None:
+            raise JournalIntegrityError(
+                f"{record_type} at offset {offset} cannot be folded: no D8 "
+                f"accumulator was supplied.")
+        record = _deserialize(D8_DESERIALIZERS[record_type], payload,
+                              offset, record_type)
+        ctx = _d8_replay_context(
+            intents, ack_seqs, cancels, holders,
+            EMPTY_SUBMISSION_OBSERVATIONS if observations is None
+            else observations[0],
+            attempts is not None and attempts[0] is not None,
+            header_fingerprint=header_fingerprint,
+            header_mode_value=header_mode_value)
+        error = d8_pass_digest_error(record) or d8_record_error(
+            d8[0], record, ctx)
+        if error is not None:
+            raise JournalIntegrityError(
+                f"{record_type} at offset {offset} refused: {error}")
+        d8[0] = apply_d8_record(d8[0], record)
         return
 
     # UNCHANGED, AND STILL THE LAST WORD. Two known types were added above by
@@ -1742,6 +1849,9 @@ def resume_journal(*, mode: JournalMode, account_id: str,
         observations: list = [EMPTY_SUBMISSION_OBSERVATIONS]
         #: F17 S1 Stage 1: the check-only determination family state.
         determinations: list = [EMPTY_SUBMISSION_DETERMINATIONS]
+        #: FULL D8: the family state and each intent's ACK sequence.
+        d8: list = [EMPTY_D8_STATE]
+        ack_seqs: dict = {}
         expected_seq = HEADER_SEQ
         last_seq = 0
         tail: Optional[TailDamage] = None
@@ -1785,7 +1895,8 @@ def resume_journal(*, mode: JournalMode, account_id: str,
                         attempts=attempts, outcomes=outcomes,
                         recoveries=recoveries, digests=digests,
                         holders=holders, observations=observations,
-                        determinations=determinations)
+                        determinations=determinations,
+                        d8=d8, ack_seqs=ack_seqs)
                 except MutationJournalError:
                     _require_stable_size(fd, initial_size, journal_path,
                                          "after the physical read pass")
@@ -1847,6 +1958,13 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             submission_observations=observations[0],
             prepared_digests=MappingProxyType(dict(digests)),
             submission_determinations=determinations[0],
+            process_epochs=d8[0].epochs,
+            d8_operations=d8[0].operations,
+            d8_targets=d8[0].targets,
+            d8_attempts=d8[0].attempts,
+            d8_cancel_reconciliation=d8_blocking_attempt_ids(d8[0]),
+            submission_ack_seqs=MappingProxyType(dict(ack_seqs)),
+            d8_state=d8[0],
         )
 
         if tail is not None:
@@ -1904,7 +2022,12 @@ def resume_journal(*, mode: JournalMode, account_id: str,
             submission_observations=result.submission_observations,
             # F17 S1 Stage 1: the determination family, so a resumed writer
             # refuses exactly the determinations the next replay refuses.
-            submission_determinations=result.submission_determinations)
+            submission_determinations=result.submission_determinations,
+            # FULL D8: ACK sequences and the D8 family, so a resumed writer
+            # refuses exactly the D8 records the next replay refuses. The
+            # writer's own epoch is deliberately NOT hydrated.
+            submission_ack_seqs=result.submission_ack_seqs,
+            d8_state=result.d8_state)
         adopted = True
         return ResumedJournal(result=result, writer=writer)
 

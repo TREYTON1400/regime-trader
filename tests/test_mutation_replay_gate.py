@@ -486,11 +486,17 @@ class TestMixedAndIdentity:
         # compatible. The two identity families stay separately typed.
         # FOUR SINCE L2-D1: `blocking_liquidation_attempt_ids` was appended
         # with a default the same way, and this construction still proves it.
+        # FIVE SINCE FULL D8 (SC-9): `blocking_d8_attempt_ids` appended
+        # last with the same empty default; this construction proves the
+        # addition is backward compatible. The startup refusal reads it
+        # DIRECTLY (no getattr default) -- see test_cancel_reconciler s6.
         assert verdict._fields == (
             "eligibility", "blocking_client_order_ids",
-            "blocking_cancel_ids", "blocking_liquidation_attempt_ids")
+            "blocking_cancel_ids", "blocking_liquidation_attempt_ids",
+            "blocking_d8_attempt_ids")
         assert verdict.blocking_cancel_ids == ()
         assert verdict.blocking_liquidation_attempt_ids == ()
+        assert verdict.blocking_d8_attempt_ids == ()
         for leaked in ("writer", "session", "replay", "registry", "permit"):
             assert leaked not in verdict._fields
 

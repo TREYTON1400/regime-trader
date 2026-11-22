@@ -389,13 +389,13 @@ The system is designed to recover gracefully:
 | PID file | Not deleted (stale PID remains) | Next startup detects stale PID; operator verifies no duplicate before proceeding |
 | Snapshot | May reflect state from last completed bar save | Atomic write (`rename()`) minimizes corruption; worst case: one bar of state lost |
 | Open positions | Alpaca holds positions regardless of bot state | `tracker.reconcile()` runs on startup; compares internal state vs Alpaca actual state |
-| Pending orders | Remain open in Alpaca | Graceful shutdown does **not** cancel them either (D8-A temporary containment; D8 remains OPEN) — orders may remain working and may fill after shutdown |
+| Pending orders | Remain open in Alpaca (a crash runs no shutdown code) | A graceful shutdown on a non-D8-capable path cancels nothing. On a D8-capable runtime it may make at most one protected, journaled DELETE request per order this process acknowledged; an acknowledged request does not prove the order is terminal, and an unknown outcome leaves broker state unknown and the debt unresolved. D8 remains OPEN. Orders may remain working and may fill after any shutdown |
 
 **On restart after a crash:**
 1. The stale PID file will be detected — verify no duplicate process is running before proceeding
 2. Reconciliation runs automatically and logs any discrepancies
 3. Review `logs/main.log` for the crash cause (look for `CRITICAL` or `EXCEPTION` entries)
-4. Review open orders and positions in the Alpaca dashboard and cancel any stale orders if needed — after a crash **and** after a graceful shutdown, which cancels nothing
+4. Review open orders and positions in the Alpaca dashboard and cancel any stale orders if needed — after a crash **and** after any graceful shutdown. No shutdown, termination or restart proves an order terminal, clears D8 debt or restores authority. If startup refuses with D8 cancellation debt, follow RUNBOOK §3b (P-1) instead: broker reads or actions there are OA-4 and unavailable until operational approval
 
 ---
 

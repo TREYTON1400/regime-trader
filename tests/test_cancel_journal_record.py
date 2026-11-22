@@ -651,12 +651,22 @@ class TestUnwired:
         runtime, the executor, the submission boundary, the permit, the
         orchestrator and everything not named against the exact symbol.
         """
+        import re
+        def has_token(text, sym):     # identifier-exact (FULL D8 collision)
+            return re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
+                             % re.escape(sym), text) is not None
+        # inline negative controls: a real token is still caught; a longer
+        # identifier that merely CONTAINS it is not.
+        assert has_token("x = CancelPreparedRecord(", "CancelPreparedRecord")
+        assert has_token("m.CancelPreparedRecord", "CancelPreparedRecord")
+        assert not has_token("D8CancelPreparedRecord", "CancelPreparedRecord")
         root = pathlib.Path("core")
         users = []
         for f in sorted(root.glob("*.py")):
             text = f.read_text()
             for sym in self.NEW_SYMBOLS:
-                if sym in text and f.name not in self._sanctioned_for(sym):
+                if has_token(text, sym) and \
+                        f.name not in self._sanctioned_for(sym):
                     users.append((f.name, sym))
         assert users == [], users
 
@@ -737,6 +747,15 @@ class TestUnwired:
         assert sorted(public) == [
             "append_cancel_prepared", "append_cancel_prepared_at_next_seq",
             "append_cancel_transition", "append_cancel_transition_at_next_seq",
+            # FULL D8 (SC-8): the seven D8 atomic-only appends, R-W1 template,
+            # each refusing before any byte unless it carries THIS epoch.
+            "append_d8_cancel_prepared_at_next_seq",
+            "append_d8_cancel_transition_at_next_seq",
+            "append_d8_pass_closed_at_next_seq",
+            "append_d8_pass_not_run_at_next_seq",
+            "append_d8_pass_opened_at_next_seq",
+            "append_d8_target_admitted_at_next_seq",
+            "append_d8_target_skip_at_next_seq",
             # Circuit-breaker L2-D1: ONE atomic-only liquidation PREPARED.
             "append_liquidation_outcome_at_next_seq",
             "append_liquidation_prepared_at_next_seq",
@@ -744,6 +763,8 @@ class TestUnwired:
             # observation append. No exact-sequence twin.
             "append_liquidation_recovery_observation_at_next_seq",
             "append_prepared", "append_prepared_at_next_seq",
+            # FULL D8 (SC-8): startup step 7a epoch, at most one per writer.
+            "append_process_epoch_opened_at_next_seq",
             # Circuit-breaker L0: ONE atomic-only method for the risk-baseline
             # family. No exact-sequence twin, and no generic append.
             "append_risk_baseline_at_next_seq",

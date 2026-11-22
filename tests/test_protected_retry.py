@@ -2433,7 +2433,9 @@ class TestReconciliationSemanticsPreserved:
                          and any(isinstance(n, ast.With)
                                  and "acquire" in ast.dump(n)
                                  for n in ast.walk(f)))
-        assert holders == ["_protected_cancel", "_protected_submit"], holders
+        # FULL D8: the attempt lease (site 4) is the third, separate holder.
+        assert holders == ["_protected_cancel", "_protected_submit",
+                           "run_d8_attempt"], holders
         cancel_fn = next(f for f in klass.body
                          if isinstance(f, ast.FunctionDef)
                          and f.name == "_protected_cancel")
@@ -2762,8 +2764,9 @@ class TestCancelArchitectureIsPinned:
             "_protected_submit"]
         assert _callers_of("_require_cancel_capabilities") == [
             "_protected_cancel"]
+        # FULL D8 (contract P1): the D8 attempt checks PAPER too.
         assert _callers_of("_require_paper_for_protected_mutation") == [
-            "_protected_cancel", "_protected_submit"]
+            "_protected_cancel", "_protected_submit", "run_d8_attempt"]
 
     # -- S16-S18  the closed primitives --------------------------------
     @pytest.mark.parametrize("rel,digest", [
@@ -2800,8 +2803,13 @@ class TestCancelArchitectureIsPinned:
         # wait_liquidation_drained(timeout) (bounded sleep-poll; admits,
         # closes and releases nothing). Submission and cancellation
         # composition are byte-unchanged.
+        # RE-PINNED (scratch FULL D8, owner-approved digest correction):
+        # previous digest 295c8967df304103f79a1f20e8252a5f15e82c1eb9c67a90bc44fa86720b80ad
+        # is the blob at 9fd1f6c. The D8 diff adds the coordinator, epoch
+        # state and the one FAILED-epoch revoke; submission, cancellation
+        # and liquidation composition are unchanged.
         ("core/mutation_runtime.py",
-         "295c8967df304103f79a1f20e8252a5f15e82c1eb9c67a90bc44fa86720b80ad"),
+         "e7f011d9b0a58dabb542666f35ea0fc71f8c2dac96a8fca64c55df9824132c31"),
     ])
     def test_s16_s17_s18_the_closed_primitives_are_byte_identical(
             self, rel, digest):

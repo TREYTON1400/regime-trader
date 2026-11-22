@@ -1003,6 +1003,10 @@ class TestMutationPathCensus:
             # the gated submission funnel's own entry points
             ("orchestrator.py", "_on_bar", "submit_order"),
             ("orchestrator.py", "_on_crypto_bar", "submit_order"),
+            # FULL D8: the ONE shutdown DELETE, exposure-REDUCING, behind the
+            # attempt lease (site 4), a durable D8 PREPARED, one-shot token
+            # and revoke-before-release (nested `mutate`; owner = outer fn).
+            ("order_executor.py", "run_d8_attempt", "cancel_order"),
             # latent -- zero production callers
             # D8-A: `cancel_all` raises on its own; it no longer delegates.
             # F17 RAW-CANCEL CONTAINMENT REMOVED TWO SITES HERE:
@@ -1132,9 +1136,12 @@ class TestRevocationIsOneWay:
         # F17 RC-1 INTENTIONAL CENSUS ADDITION (review 2b51e330,
         # disposition 3): the single-call helper the unproven-submission
         # triggers use. Nothing else gains a `revoke` call.
+        # FULL D8: `run_d8_attempt` revokes (post-DELETE durability /
+        # AMBIGUOUS / unrecognised) inside its lease, before release.
         assert owners == {"_protected_submit", "_protected_cancel",
                           "_revoke_for_unresolved_cancel_target",
-                          "_revoke_for_unproven_submission"}
+                          "_revoke_for_unproven_submission",
+                          "run_d8_attempt"}
 
 
 # ===========================================================================

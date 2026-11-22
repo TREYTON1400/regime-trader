@@ -54,6 +54,10 @@ MUTATING_METHODS = [
     "modify_stop",
     "cancel_order", "cancel_all_orders", "cancel_all", "cancel_order_by_id",
     "close_position", "close_all_positions", "execute_rebalance",
+    # FULL D8: the one shutdown cancellation attempt. It carries its OWN
+    # dry-run gate as its first statement (refusal exercised in
+    # tests/test_order_executor_dry_run.py and test_d8_cancel_boundary).
+    "run_d8_attempt",
 ]
 
 

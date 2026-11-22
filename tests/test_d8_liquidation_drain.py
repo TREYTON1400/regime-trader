@@ -52,7 +52,8 @@ class _ParkedTrading(FakeTrading):
 
 
 class _Rig:
-    def __init__(self, tmp_path, *, liquidation_in_flight, trading=None):
+    def __init__(self, tmp_path, *, liquidation_in_flight, trading=None,
+                 epoch=False):
         self.go = threading.Event()
         self.entered = threading.Event()
 
@@ -61,6 +62,11 @@ class _Rig:
             assert self.go.wait(JOIN)
         self.liq = LiqClient(result=(succ(),), on_call=on_call)
         self.rt, _ = build(tmp_path / "rt", client=self.liq)
+        if epoch:
+            # PROPOSAL PR-7: REAL startup step 7a on this runtime. Nodes
+            # built WITHOUT it remain as the epoch-absent negative controls.
+            from tests.test_d8_epoch import open_epoch
+            open_epoch(self.rt)
         self.trading = (trading if trading is not None else
                         FakeTrading(reads=[("new", 10.0, 0.0)]))
         # the shared signal, wired as _startup_components does.
@@ -169,6 +175,34 @@ class TestLiquidationDrain:
             assert not rig.rt._closed
             assert rig.final == []
             assert rig.orc.cleanup_confirmed() is False
+        finally:
+            rig.finish()
+
+    def test_02e_opened_epoch_hold_records_liquidation_active_durably(
+            self, tmp_path, budget):
+        """PROPOSAL PR-7: same hold as test_02, but the process epoch is
+        OPEN, so the 5a not-run is DURABLE (P5, `liquidation_active`) and
+        never an in-memory epoch_not_opened outcome. No D8 broker contact."""
+        import json
+        from core.d8_shutdown import D8PassPhase
+        budget(0.4)
+        rig = _Rig(tmp_path, liquidation_in_flight=True, epoch=True)
+        try:
+            assert rig.orc.shutdown() is ShutdownState.OPERATOR_HOLD
+            assert rig.orc.operator_hold_report()["reason"] == \
+                "liquidation_drain_budget_expired"
+            assert rig.orc._d8_pass_state is D8PassPhase.P5_NOT_RUN
+            assert "liquidation_active" in rig.orc._d8_pass_detail
+            assert "epoch_not_opened" not in rig.orc._d8_pass_detail
+            payloads = [json.loads(l)["payload"] for l in open(
+                rig.rt.session.writer.path, "rb").read().splitlines()]
+            nr = [p for p in payloads if p["record_type"] ==
+                  "d8_pass_not_run_v1"]
+            assert [p["reason"] for p in nr] == ["liquidation_active"]
+            assert nr[0]["process_epoch"] == rig.rt.epoch_id
+            assert [p["record_type"] for p in payloads].count(
+                "d8_pass_opened_v1") == 0
+            assert rig.liq.calls == 1          # the liquidation only
         finally:
             rig.finish()
 

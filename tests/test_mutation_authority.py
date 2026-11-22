@@ -1369,6 +1369,14 @@ class TestSurfaceAndUnwired:
     #: permission `test_56a` exists to deny it.
     AUTHORITY_COMPOSITION_IMPORTERS = frozenset({tw.COMPOSITION_ROOT})
 
+    #: CATEGORY C (owner-approved, FULL D8 row 37): the shutdown coordinator.
+    #: Kept SEPARATE from the type-only set (whose test_56a rules and
+    #: by-value pin are unchanged) with its OWN exact rules in test_56:
+    #: names exactly {MutationAuthorityState, MutationHaltError}, never
+    #: constructs or revokes, and touches `.authority` only through
+    #: `require_allowed()` and `state`.
+    AUTHORITY_D8_IMPORTERS = frozenset({"d8_shutdown.py"})
+
     #: Production modules that may CONSTRUCT a `MutationAuthority`. Exactly
     #: the composition root, and nothing else -- narrower than deleting the
     #: census, not wider.
@@ -1396,8 +1404,31 @@ class TestSurfaceAndUnwired:
         """
         allowed = (self.AUTHORITY_TYPE_ONLY_IMPORTERS
                    | self.AUTHORITY_COMPOSITION_IMPORTERS
+                   | self.AUTHORITY_D8_IMPORTERS
                    | {"mutation_authority.py"})
         assert tw.offending_importers("mutation_authority", allowed) == []
+        # CATEGORY C rules, exercised on the real module (no extra
+        # authority access, no construction, no revocation).
+        assert self.AUTHORITY_D8_IMPORTERS == frozenset({"d8_shutdown.py"})
+        assert not (self.AUTHORITY_D8_IMPORTERS & (
+            self.AUTHORITY_TYPE_ONLY_IMPORTERS
+            | self.AUTHORITY_COMPOSITION_IMPORTERS))
+        tree = ast.parse((_repo_root() / "core" / "d8_shutdown.py").read_text())
+        names = {a.name for n in ast.walk(tree)
+                 if isinstance(n, ast.ImportFrom)
+                 and n.module == "core.mutation_authority" for a in n.names}
+        assert names == {"MutationAuthorityState", "MutationHaltError"}, names
+        assert not [n for n in ast.walk(tree) if isinstance(n, ast.Import)
+                    and any("mutation_authority" in a.name for a in n.names)]
+        assert tw.construction_sites(tree, "MutationAuthority") == []
+        called = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute)}
+        assert not called & {"revoke", "restore", "grant", "reset",
+                             "_publish_revocation"}, called
+        access = {n.attr for n in ast.walk(tree)
+                  if isinstance(n, ast.Attribute)
+                  and ast.unparse(n.value).endswith(".authority")}
+        assert access == {"require_allowed", "state"}, access
 
     def test_56a_the_allowlisted_importer_does_not_become_a_wiring_tunnel(
             self):
@@ -1669,6 +1700,8 @@ class TestCompositionRoot:
     ALLOWED_PROJECT_IMPORTS = frozenset({
         "core.cancel_boundary",
         "core.cancel_permit",
+        # FULL D8: the composition root builds the shutdown coordinator.
+        "core.d8_shutdown",
         "core.liquidation_boundary",
         "core.liquidation_permit",
         "core.mutation_authority",
@@ -2210,6 +2243,7 @@ class TestCompositionRoot:
         assert self.ALLOWED_PROJECT_IMPORTS == frozenset({
             "core.cancel_boundary",
             "core.cancel_permit",
+            "core.d8_shutdown",       # FULL D8 row 36 (consequential)
             "core.liquidation_boundary",
             "core.liquidation_permit",
             "core.mutation_authority",
@@ -3012,6 +3046,11 @@ class TestAdmissionLatch:
              "LiquidationAuthorizer.issue_capability"),
             ("core/liquidation_permit.py", "LiquidationAuthorizer.authorize"),
             ("core/liquidation_permit.py", "LiquidationAuthorizer.consume"),
+            # FULL D8: selection check 8 and the per-attempt grant (L_A),
+            # both inside the coordinator lock, both AFTER the lease.
+            ("core/d8_shutdown.py",
+             "D8ShutdownCoordinator.require_selection_admissible"),
+            ("core/d8_shutdown.py", "D8ShutdownCoordinator._grant_locked"),
         }, sorted(sites)
 
     # -- 82-84, 88, 90: lock-free refusal and publication ------------------

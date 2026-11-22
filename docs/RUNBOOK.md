@@ -97,23 +97,45 @@ kill -TERM $(cat regime_trader.pid)
 python main.py --mode status   # should report "no snapshot" or show stale timestamp
 ```
 
-> **Shutdown does NOT cancel orders or close positions (D8-A, temporary containment).**
-> Graceful shutdown no longer issues any broker cancellation: the old automatic
-> bulk cancel was unjournalled, and there is no protected replacement yet. A
-> non-dry-run shutdown logs a `WARNING` beginning:
+> **What shutdown does with orders depends on whether the run is D8-capable.**
+> D8 remains **OPEN** (finding not closed; no operational approval; see §3a).
+>
+> **Without a D8-capable runtime** (dry run, no mutation runtime, or no D8
+> coordinator): Shutdown does NOT cancel orders or close positions. A non-dry-run
+> shutdown on this path logs a `WARNING` beginning:
 >
 > `SHUTDOWN: automatic broker cancellation was NOT performed`
 >
-> After every live or paper shutdown:
+> **With a D8-capable runtime** that legacy warning is not logged. Instead, after
+> admission is closed and admitted work has drained, the process runs **at most one**
+> journaled, protected D8 cancellation pass (§3a) and logs one
+> `D8 SHUTDOWN REPORT: state=…` line. The pass cancels only orders this process
+> journaled as acknowledged during its own run, makes at most one DELETE request per
+> such order, never resends, and never closes positions.
+>
+> Keep four things apart; none implies another:
+>
+> 1. **Local shutdown completion** (`System offline`) means local cleanup finished.
+>    It says nothing about the broker.
+> 2. **Cancellation acknowledgement** (a D8 outcome `acknowledged`) means the broker
+>    accepted the DELETE request. It does **not** prove the order is terminal; it may
+>    still fill.
+> 3. **Target evidence** (a D8 skip such as `terminal` or `absent`) is what one exact
+>    read returned at that moment. It is not proof that the order can never fill.
+> 4. **Unresolved debt**: any durable D8 `PREPARED` blocks every later start
+>    (P-1), whatever its recorded outcome.
+>
+> After **every** live or paper shutdown, on either path:
 >
 > 1. Assume working orders may remain at the broker and may fill after the bot stops.
 > 2. Existing positions were not closed.
 > 3. Check open orders and positions in the Alpaca dashboard, and decide there
 >    what to cancel or close. The bot does not verify broker state at shutdown.
+>    (If a D8 report or startup refusal names D8 debt, broker reads or actions are
+>    governed by P-1/P-2 and OA-4 instead; see §3b.)
 >
 > A dry-run shutdown never mutates the broker, and it does not check live broker
-> state either. D8 remains **OPEN** until a protected shutdown cancellation is
-> designed and certified.
+> state either.
 
 > **How shutdown proceeds, and when it is finished.** `SIGTERM` / `Ctrl-C`
 > only *request* shutdown; the bot stops admitting work at once and its main
@@ -129,23 +151,160 @@ python main.py --mode status   # should report "no snapshot" or show stale times
 >
 > Shutdown is finished only when `System offline` is logged; the PID file is
 > then removed (only if it still names this process) and the process exits 0.
+>
+> **Terminal operator hold.** If shutdown cannot prove that ordinary admission is closed, or admitted work is still running when the 30 s shutdown budget expires, the process logs `SHUTDOWN OPERATOR HOLD for session <session>: reason=<reason>; closure=<closure> …` (CRITICAL) and then holds: it keeps its journal and mutation runtime, admits no new submit, cancel or liquidation, and never retries or releases. Repeated SIGTERM/Ctrl-C and in-process interruptions are recorded and do not end the hold. Only forced termination ends it, and that requires operator approval (P-2, OA-2); it cancels nothing and clears nothing, and the next start's replay decides.
+>
 > If the session ended because of a fatal error, the process still exits
 > **nonzero** after cleanup. A PID file left behind therefore means cleanup
 > was not confirmed — check `logs/main.log` and the broker.
 
-> **Do NOT use `kill -9` unless you accept losing orderly cleanup.** SIGKILL (or
+> **Do NOT use `kill -9` except as the approved last step of P-2 (OA-2).** SIGKILL (or
 > any forced process death) runs no shutdown code: the snapshot may be stale,
 > in-memory state is lost, and the PID file is left behind. The next start
 > treats that file as **stale** when its PID is no longer running (a reused PID
 > can make it look live — verify by hand). The journal's lock is released by
 > the OS, and the next start's journal verification decides what is
-> outstanding. Orders are not cancelled on any path. If cleanup keeps logging
+> outstanding. Forced termination cancels no order, clears no debt and completes
+> no D8 pass. If cleanup keeps logging
 > `SHUTDOWN INCOMPLETE`, read the reason it gives before forcing anything.
 
 > **The next start may refuse (F17 K1).** Every start — paper and dry run alike — reads each
 > order the journal records as acknowledged, and refuses unless every one is dead with a reported
 > fill of exactly zero. An order left working, or one that filled, makes the next start refuse.
 > See §8f.
+
+### 3a. The D8 shutdown cancellation pass (implemented; not authorised for operational use)
+
+**Status:** implemented in this build; D8 remains **OPEN** and no operational approval has been
+given (G4 pending). This section describes behaviour; it is not approval to trade.
+
+- **Startup step 7a.** Before any order-capable component exists, the process durably records its
+  own process epoch at exactly the sequence the verified startup replay ended on. If that record
+  cannot be written, the process revokes its mutation authority and does not start trading. A dry
+  run writes no epoch (`epoch write skipped (dry-run); D8 local-only`).
+- **When the pass runs.** Once per process, only on a D8-capable, non-dry-run runtime, after shutdown
+  has closed admission and admitted work has drained within the shared 30 s budget, and only if the
+  risk-off worker is quiescent. It is bounded by the **same** original shutdown deadline (never reset).
+- **What it selects.** Journal-only: orders this process's epoch journaled as acknowledged and that
+  have no legacy cancellation record, no conflicting liquidation and no other holder. At most 64.
+  Orders acknowledged by an earlier process are never selected. No broker listing is used.
+- **Per selected order.** One exact read. If the order is not working, a durable skip is recorded and
+  nothing is sent. If it is working: a durable D8 `PREPARED` record is written first, then at most one
+  DELETE request, then its outcome (`acknowledged`, `rejected`, `ambiguous`) is recorded if the
+  journal allows. No resend, no second DELETE, no position close.
+- **If the outcome is unknown** (ambiguous, or the outcome could not be recorded after the DELETE may
+  have been sent), mutation authority is revoked before the lease is released, and the send latch
+  stays armed: the runtime cannot be closed and shutdown enters the terminal hold
+  `reason=d8_send_unresolved` (R-32 below). A leaked pass scope enters `reason=d8_pass_scope_leaked`.
+- **If the drain budget expires first**, the process records `d8_pass_not_run` (`drain_incomplete` or
+  `liquidation_active`) when the journal allows, then enters the operator hold; no order is examined.
+- **Next start.** Every durable D8 `PREPARED` — whatever outcome follows it — refuses every later
+  start (R-33). There is no discharge, adoption, replay relaxation or authority restoration (P-1).
+
+**D8 report lines (approved C-5 wording; exact).**
+
+| Row | Exact text | When |
+|---|---|---|
+| R-29 | revocation `"confirmed"`, `"not required"`, `"revocation not confirmed"` | field of every D8 report; never "not required" while a DELETE was entered with the latch armed |
+| R-30 | `containment_class: "lifecycle-scoped (not global lease blocking)"` | field of every D8 report |
+| R-31 | `Mutation lease release did not complete; mutation serialization may be wedged; mutation safety is unproven.` | the attempt lease could not be released; diagnostic only — no zero-mutation or liveness claim |
+| R-32 | `shutdown cannot complete: a D8 cancellation outcome is unresolved; process termination requires operator approval and cancels nothing; the next start's replay decides` | `D8SendUnresolvedError` observed at close: terminal `OPERATOR_HOLD`, never retried |
+| R-33 | `Startup refused: D8 cancellation debt for attempt(s) <ids>. Nothing was cancelled, cleared, adopted or written. Broker state is unknown. No supported procedure discharges this debt: preserve the journal and escalate.` | a durable D8 `PREPARED` exists. "Nothing was cancelled…" refers only to that startup check's own actions; it does not prove an earlier process sent nothing |
+| R-34 | `no DELETE sent by this process` | per admitted attempt: the token was never consumed and the DELETE was never entered |
+| R-34 | `PREPARED; DELETE entry unknown` | per admitted attempt: the token was consumed after a durable `PREPARED`, and the DELETE was not entered |
+| R-34 | `DELETE may have been sent; authority revocation not confirmed` | per admitted attempt: the DELETE was entered, its latch was not cleared by a durable acknowledged/rejected outcome, and revocation was not confirmed |
+| R-34 | `SENT_OUTCOME_UNRECORDED` | per admitted attempt: the DELETE was entered and no outcome was durably recorded |
+| R-34 | `journal uncertain; no pass; replay decides` | the selection snapshot was refused (writer not READY); no pass began |
+| R-34 | `D8 not run: <reason>; no order examined; broker state not observed` | a not-run decision (R-20 family) |
+| R-34 | `exact read attempted` | the exact lookup was called and its outcome is unknown (skip record note) |
+| R-34 | `epoch with no D8 activity: <n>` | startup count of earlier epochs with no D8 activity (log only; OD-B3) |
+| R-34 | `epoch write skipped (dry-run); D8 local-only` | dry run at startup step 7a |
+
+None of these implies broker terminality or absence. The `d8_send_unresolved` hold name is **not**
+evidence that a DELETE was sent; only the per-attempt statements above say what happened.
+
+The pass state is logged as `D8 SHUTDOWN REPORT: state=<P-state>; <detail>; {report}`. The report's
+`attempts` list carries one of the per-attempt R-34 statements above for every admitted attempt, or
+the attempt's recorded outcome (`acknowledged`, `rejected`, `ambiguous`) when none of them applies.
+`append_gate` (`open`, `uncertain`, `unavailable`) states the journal's own condition. A closed pass
+reads `closed(<result>, <reason>)` using the journal's close values. `<reason>` in the not-run family
+is one of `drain_incomplete`, `authority_revoked_before_pass`, `no_eligible_targets`,
+`conflicting_liquidation_debt`, `budget_expired_before_selection`,
+`lease_unavailable_before_selection`, `target_set_over_limit`, `liquidation_active`; or an
+in-memory-only reason that is never persisted: `epoch_not_opened` or `admission refused: <REASON>`.
+A not-run decision whose record was refused before write keeps the same line, with state `P7`
+instead of `P5`.
+
+**Append gate not OPEN (U-3).** When the append gate is not OPEN — the append was suppressed, or a
+failed append left its durability unknown (`uncertain`) or the journal unavailable
+(`unavailable`) — no further D8 record is written and the pass is `P7` with exactly
+`journal uncertain; replay decides`. This covers a selection-time abort on a gate that is not OPEN,
+a not-run decision whose record was suppressed or failed with durability unknown, a pass-opened
+append that failed that way, and a pass whose skip or close append was suppressed or failed that
+way. It never says "no pass", because the pass-opened record may be durable. The separately
+approved `journal uncertain; no pass; replay decides` is used only when the selection snapshot was
+refused.
+
+**Pass-level lines (owner-approved; each only at its exact trigger, all `P7`):**
+
+| Exact text | When |
+|---|---|
+| `D8 not run: selection failed before pass opening (in-memory outcome only; not persisted)` | an unexpected failure after the selection lease was requested and before pass opening was called; the gate is OPEN and no decision had been reached |
+| `D8 not run: pass opening refused before write (in-memory outcome only; not persisted)` | the pass-opened append was refused before write (the gate is back OPEN, which proves nothing was written) |
+| `pass ended before close; per-attempt statements stand; replay decides` | the pass-opened record was written, the gate is OPEN, and the pass ended before its close append was reached |
+| `pass close refused before write; per-attempt statements stand; replay decides` | this pass's close append was refused before write (the gate is back OPEN) |
+| `D8 outcome not classified; replay decides` | any other unexpected end that none of the lines above proves (for example, a failure after a decision had been reached, or a skip refused before write so the close was never attempted) |
+
+None of these lines says whether a DELETE was sent or what the broker holds; the per-attempt
+statements above remain the only record of what each admitted attempt did.
+
+### 3b. Operator procedures P-1 and P-2 (design text; every OA-n unavailable until G4)
+
+> **No operational action below is authorised.** OA-1…OA-4 each need a separate, explicit owner
+> operational approval (G4), which has not been given. Until then they are **unavailable**.
+> **OA-4 scope (narrow):** OA-4 governs broker reads or broker actions undertaken as part of P-1
+> permanent D8 PREPARED-debt handling or P-2 stuck-D8-shutdown handling. It does not silently rewrite
+> unrelated existing HEAD RUNBOOK guidance for ordinary non-D8 shutdown or the pre-existing R-W1
+> journal halt. Any D8-build RUNBOOK text that could be read to authorize those actions must mark them
+> OA-4 and remain unavailable until G4 operational approval.
+
+**P-1 — Permanent D8 PREPARED debt (terminal).** Detection: the R-33 startup refusal; possibly a last
+shutdown report with `send_unresolved: True` or `revocation not confirmed`. Once any D8 attempt reaches
+`PREPARED`, that journal can never start a trading process again under the approved policy.
+
+| # | Step | Approval |
+|---|---|---|
+| P1-1 | Record the refusal line verbatim, its timestamp, the build commit and the attempt ids it names. | none (read-only) |
+| P1-2 | **Stop starting.** Every start, dry run included, makes K1 broker reads (§8f) and may run the legacy cancellation reconciliation pass (§8b). Any further start attempt is **OA-1**. | **[OA-1 — unavailable]** |
+| P1-3 | Preserve the journal, its lock file, `logs/main.log`, the snapshot and the PID file exactly as found; record the journal's SHA-256 and size in place, only after confirming no regime-trader process is alive. | none (read-only) |
+| P1-4 | Diagnose with read-only tools only: `python main.py --mode status` (local snapshot only), log greps, process/lock checks. | none |
+| P1-5 | Escalate to the owner with the P1-1 record, the attempt ids, the last shutdown report lines, journal hash/size and logs. | none |
+| P1-6 | Broker state stays unknown to the system. Viewing or acting in the broker's own interface is outside the system; it never discharges the debt and the next start still refuses. | **[OA-4 — unavailable]** |
+
+Never permitted: editing, truncating, moving, renaming or deleting the journal or its lock; resending
+or retrying the DELETE; presenting a manual broker action as D8 completion; provisioning a fresh
+journal or re-pointing the journal path; starting an older build; declaring the debt discharged;
+restoring mutation authority. §8c/§8d (submission evidence) do not apply to D8 debt.
+
+**P-2 — Stuck shutdown (including LW-3).** Three questions stay separate: A. local liveness (is the
+process alive but unable to finish?); B. unresolved broker state (could orders still work or fill, or
+a DELETE have been sent with an unknown result? — applies after **every** shutdown and is never
+resolved by termination); C. process ownership (PID file, journal lock).
+
+| Class A cause | What the operator sees |
+|---|---|
+| Terminal operator hold (admission not provably closed, drain budget expired, `d8_send_unresolved`, `d8_pass_scope_leaked`) | `SHUTDOWN OPERATOR HOLD for session <session>: reason=<reason>; closure=<closure> …` then periodic `OPERATOR HOLD continues: …` — terminal (D-1); signals and in-process interruptions are recorded and absorbed (H-5, D-2); only forced termination (OA-2) ends it; the runtime and journal stay owned until then |
+| `WorkerNotQuiescentError`, `LiquidationRuntimeBusyError` | `CRITICAL SHUTDOWN INCOMPLETE … retrying every 5s` |
+| LW-3 (lease owner lock leaked) | no further progress lines; the process stays alive; not bounded by the 30 s budget. A liveness limitation only — no mutation-safety claim |
+
+| # | Step | Approval |
+|---|---|---|
+| P2-1 | Record first: the last 200 log lines, every D8 report line, the hold reason line and the last `OPERATOR HOLD continues` report, `ps`/`lsof` for the PID and journal. The in-memory report is lost at process death. | none |
+| P2-2 | Classify A/B/C. State class B explicitly in the record, every time. | none |
+| P2-3 | Wait; do not escalate the signal. A second SIGTERM/SIGINT is recorded and does not end a hold. Do not rerun anything, force lease release or attempt a second DELETE. | none |
+| P2-4 | Forced termination: runs no shutdown code; the OS releases the journal lock; the PID file stays; the D8 report is lost. It does **not** cancel any order, clear any debt, resolve the latch, complete or rerun the pass, confirm a revocation, or say whether an in-flight DELETE reached the broker. | **[OA-2 — unavailable]** |
+| P2-5 | Do not restart to "retry the pass". A restart is a new process with a new pass only if replay is SAFE; it also makes K1 broker reads. If a D8 `PREPARED` is durable, go to P-1. | **[OA-3 — unavailable]** |
+| P2-6 | Broker-side checks or actions are outside the system and are never D8 completion. | **[OA-4 — unavailable]** |
 
 ---
 
@@ -648,9 +807,11 @@ delete, re-provision or edit the journal.
 
 ## 8f. Startup Refuses: Acknowledged Orders Not Established (F17 K1)
 
-**Status: implemented, not authorised for operational use** (C22 owner acceptance of this text and
-of the refusal vocabulary is pending). This section describes behaviour; it is not approval to
-trade.
+**Status: implemented, not authorised for operational use.** Operational use requires **both**
+(1) C22 owner acceptance of this text and of the refusal vocabulary, **and** (2) a separate,
+explicit operational authorisation. Neither has been given. C22 acceptance on its own does not
+authorise operational use, and an operational authorisation cannot be given before C22
+acceptance. This section describes behaviour; it is not approval to trade.
 
 **What happens at every start.** After the journal replays SAFE (and after any cancellation pass
 and its fresh replay), and **before** the liquidation policy is declared or any order-capable
@@ -934,6 +1095,8 @@ Review all three outputs before considering live trading.
 | `EXECUTION-QUOTE GATE` warning + `ORDER_REJECTED` alert | 3 consecutive BUY refusals for the same symbol *and* reason | New exposure was blocked from refusal #1; this is the persistence threshold. One successful BUY clears the state |
 | Flicker mode active | Rapid regime changes detected | Wait — system auto-recovers when regime stabilizes |
 | Duplicate PID file on startup | Previous crash; stale PID | Verify no process running, delete PID file, restart |
+| `WARNING Order not submitted (shutdown closed mutation admission): <sym> <side> weight=<w>` (equity) or `WARNING Crypto order not submitted (shutdown closed mutation admission): <sym> <side> weight=<w>` (OD-C1) | Shutdown closed ordinary mutation admission after the flow was admitted and before its send (D-7). The order result reads `order not submitted (shutdown closed mutation admission)`; nothing was recorded or sent | Informational. Not a broker failure; no order exists for it |
+| Order result `market retry refused (ordinary_mutation_closed); remainder <qty> not sent` (or `bounded BUY retry …`); record error `<label> refused (ordinary_mutation_closed): filled <f> of <q>; remainder <qty> not sent` (C-4) | Shutdown closed ordinary mutation admission before a retry was admitted. The original order's exposure evidence is kept exactly as reconciled | The remainder was not sent. The original order's fill (if any) stands; check it in the Alpaca dashboard. No claim is made about order terminality |
 
 ---
 

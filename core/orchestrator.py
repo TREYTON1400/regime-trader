@@ -41,7 +41,30 @@ from core.acknowledged_restart_assessment import (
 from core.cancel_reconciler import reconcile_cancellation_debt
 from core.liquidation_boundary import LiquidationRuntimeBusyError
 from core.mutation_bootstrap import bootstrap_mutation_runtime
-from core.mutation_replay_gate import ReplayEligibility
+from core.mutation_replay_gate import ReplayEligibility, d8_startup_refusal
+from core.d8_shutdown import (
+    D8_MAX_TARGETS,
+    D8CancelState,
+    D8CloseReason,
+    D8CloseResult,
+    D8NotRunReason,
+    D8PassBusyError,
+    D8PassPhase,
+    D8SendUnresolvedError,
+    D8ShutdownCoordinator,
+    D8SkipDisposition,
+    attempt_stop,
+    d8_complete_qualifies,
+    d8_epochs_without_activity,
+    R34_EPOCH_NO_ACTIVITY,
+    is_pass_abort,
+    not_run_outcome,
+    D8PassStage,
+    pass_abort_detail,
+    pass_close_outcome,
+    pass_failure_outcome,
+    selection_refusal_reason,
+)
 from core.order_intent import IntentKind, new_intent
 from core.regime_strategies import _compute_atr, Direction
 
@@ -195,6 +218,18 @@ SHUTDOWN_HOLD_STATUS_LOG_INTERVAL_SECONDS: float = 60.0
 REVOKE_REASON_SHUTDOWN_CLOSURE_UNPROVEN = (
     "shutdown could not prove that ordinary mutation admission is closed; "
     "no further protected mutation may be made by this process")
+
+
+#: C-5 R-32 (owner-marked M). Trigger (DR-18): `D8SendUnresolvedError`
+#: observed at close -> terminal OPERATOR_HOLD, never retried.
+D8_SEND_UNRESOLVED_REPORT = (
+    "shutdown cannot complete: a D8 cancellation outcome is unresolved; "
+    "process termination requires operator approval and cancels nothing; "
+    "the next start's replay decides")
+#: C-5 R-31 (DR-20), diagnostic only; asserts no zero-mutation property.
+D8_LEASE_RELEASE_REPORT = (
+    "Mutation lease release did not complete; mutation serialization may be "
+    "wedged; mutation safety is unproven.")
 
 
 class ShutdownState(Enum):
@@ -557,6 +592,14 @@ class Orchestrator:
             if verdict.eligibility is ReplayEligibility.SAFE_TO_MUTATE:
                 break
 
+            # FULL D8: D8 cancellation debt refuses startup FIRST, with the
+            # exact R-33 text, and never reaches the legacy cancellation
+            # reconciler. The field is read directly (fail closed).
+            d8_refusal = d8_startup_refusal(verdict)
+            if d8_refusal is not None:
+                self._release_mutation_runtime()
+                raise RuntimeError(d8_refusal)
+
             # Only CANCELLATION debt is recoverable here. Unresolved
             # SUBMISSION debt is a different obligation with no read that
             # can discharge it, so a journal owing one is refused exactly
@@ -600,6 +643,9 @@ class Orchestrator:
         # is released unused.
         try:
             self._assess_acknowledged_orders()
+            # FULL D8 STEP 7a: the durable process epoch, after K1 and
+            # before any mutation-capable component exists (D-8/D-10).
+            self._open_process_epoch()
             self._declare_liquidation_policy()
             self._startup_components()
         except BaseException:
@@ -643,6 +689,27 @@ class Orchestrator:
             stop_requested=lambda: self._shutdown_requested is not False,
         )
         logger.warning("%s (dry_run=%s)", report.describe(), self._dry_run)
+
+    def _open_process_epoch(self) -> None:
+        """
+        Startup step 7a. Dry run writes nothing (D-9). Otherwise the
+        runtime appends `process_epoch_opened_v1` at exactly the startup
+        replay's next sequence; any failure leaves FAILED, revokes and
+        re-raises, so `_startup_components` is never reached.
+        """
+        runtime = self._mutation_runtime
+        if self._dry_run:
+            logger.warning("epoch write skipped (dry-run); D8 local-only")
+            return
+        replay = runtime.session.replay
+        try:
+            idle = d8_epochs_without_activity(replay.d8_state)
+            if idle:
+                logger.warning("%s: %d (log only; OD-B3)",
+                               R34_EPOCH_NO_ACTIVITY, idle)
+        except Exception:
+            pass
+        runtime.open_process_epoch(expected_next_seq=replay.next_seq)
 
     def _declare_liquidation_policy(self) -> None:
         """
@@ -1044,6 +1111,15 @@ class Orchestrator:
         busy = False
         try:
             runtime.close()
+        except (D8SendUnresolvedError, D8PassBusyError) as exc:
+            # FULL D8 (R-09, U-1): NOTHING WAS CLOSED; keep the exact
+            # runtime and re-raise. The shutdown maps these to a terminal
+            # hold; they are never retried.
+            busy = True
+            logger.critical(
+                "refusing to release the mutation runtime: %s. The journal "
+                "stays open; release did NOT complete.", type(exc).__name__)
+            raise
         except LiquidationRuntimeBusyError:
             # NOTHING WAS CLOSED, so nothing is forgotten: keep the runtime,
             # refuse loudly, and let the caller retry once it is quiescent.
@@ -2947,8 +3023,17 @@ class Orchestrator:
                 # budget. Otherwise: terminal non-trading OPERATOR HOLD.
                 hold = self._operator_hold_reason(closure)
                 if hold is not None:
+                    # FULL D8 5a (K-21, U-3): healthy-writer not-run record
+                    # for the two budget-expired holds, then HOLD.
+                    self._d8_record_hold_not_run(hold)
                     self._enter_operator_hold(hold)
                     return ShutdownState.OPERATOR_HOLD
+
+                # 4c. FULL D8 PASS (U-4): after closure and drain are
+                # proven, before 5c/5b. Once per process; an Exception is
+                # contained; a BaseException propagates (P7).
+                self._run_d8_pass_once(
+                    self.__dict__.get("_d8_worker_quiescent") is True)
 
                 # 5c. A COMPONENT THAT DID NOT STOP BLOCKS EVERYTHING BELOW.
                 # Releasing the journal or finalizing while a stream or the
@@ -2977,7 +3062,17 @@ class Orchestrator:
                 # either would skip this if it sat at the end, and a leaked
                 # flock blocks the NEXT start with an error that describes
                 # the wrong problem.
-                self._release_mutation_runtime()
+                try:
+                    self._release_mutation_runtime()
+                except D8SendUnresolvedError:
+                    self._enter_operator_hold(
+                        {"reason": "d8_send_unresolved", "closure": closure})
+                    return ShutdownState.OPERATOR_HOLD
+                except D8PassBusyError:
+                    self._enter_operator_hold(
+                        {"reason": "d8_pass_scope_leaked",
+                         "closure": closure})
+                    return ShutdownState.OPERATOR_HOLD
 
                 # 6. Final snapshot
                 self._save_snapshot()
@@ -3020,7 +3115,9 @@ class Orchestrator:
         # Safe to repeat. Not raising here keeps the rest of the
         # attempt running; `_release_mutation_runtime` re-checks and
         # refuses to close under a worker that is still alive.
-        self._stop_risk_worker()
+        # FULL D8: the result is kept for 4c (OD-B4a), so 4c needs no
+        # second stop call.
+        self._d8_worker_quiescent = self._stop_risk_worker()
 
         # 5. NO BROKER CANCELLATION (D8-A containment, owner-approved).
         #
@@ -3284,6 +3381,8 @@ class Orchestrator:
                 closure.get("result"), closure.get("phase"),
                 closure.get("exception"), closure.get("authority"),
                 hold.get("teardown"), ownership)
+            if hold.get("reason") == "d8_send_unresolved":
+                logger.critical(D8_SEND_UNRESOLVED_REPORT)
         except Exception:
             pass
 
@@ -3346,6 +3445,243 @@ class Orchestrator:
         except BaseException:
             pass
 
+    # --- FULL D8 shutdown pass (4c) ----------------------------------------
+
+    def _d8_coordinator_exact(self):
+        """The runtime's coordinator IF it is exactly a
+        `D8ShutdownCoordinator`, else None. EXACT TYPE: a stand-in (a mock,
+        a subclass) is never treated as D8-capable, so a pass can never be
+        "entered" against an object that cannot refuse."""
+        runtime = self.__dict__.get("_mutation_runtime")
+        coord = None if runtime is None else getattr(
+            runtime, "d8_coordinator", None)
+        return coord if type(coord) is D8ShutdownCoordinator else None
+
+    def _d8_capable(self) -> bool:
+        runtime = self.__dict__.get("_mutation_runtime")
+        return (not getattr(self, "_dry_run", False)
+                and runtime is not None
+                and self.__dict__.get("order_executor") is not None
+                and self._d8_coordinator_exact() is not None)
+
+    def _set_d8_phase(self, phase, detail: str) -> None:
+        self._d8_pass_state = phase
+        self._d8_pass_detail = detail
+
+    def _log_d8_report(self) -> None:
+        """R-29..R-34 report lines, from in-memory state only. Never a
+        broker claim; private error names never appear."""
+        try:
+            phase = self.__dict__.get("_d8_pass_state")
+            detail = self.__dict__.get("_d8_pass_detail")
+            runtime = self.__dict__.get("_mutation_runtime")
+            coord = None if runtime is None else getattr(
+                runtime, "d8_coordinator", None)
+            report = {} if coord is None else coord.report()
+            logger.warning("D8 SHUTDOWN REPORT: state=%s; %s; %s",
+                           getattr(phase, "value", phase), detail, report)
+            if report.get("lease_release_failed"):
+                logger.critical(D8_LEASE_RELEASE_REPORT)
+        except Exception:
+            pass
+
+    def _d8_record_hold_not_run(self, hold: dict) -> None:
+        """U-3 5a: write the approved not-run for the two budget-expired
+        holds (healthy writer only), then the hold follows. Once-flag set
+        (F-5); no broker contact."""
+        if self.__dict__.get("_d8_pass_started"):
+            return
+        self._d8_pass_started = True
+        reason_name = hold.get("reason")
+        if not self._d8_capable():
+            self._set_d8_phase(D8PassPhase.P6_NOT_APPLICABLE,
+                               "DRY_RUN_LOCAL_ONLY" if getattr(
+                                   self, "_dry_run", False)
+                               else "no D8-capable runtime")
+            return
+        wire = {"drain_budget_expired": D8NotRunReason.DRAIN_INCOMPLETE,
+                "liquidation_drain_budget_expired":
+                    D8NotRunReason.LIQUIDATION_ACTIVE}.get(reason_name)
+        if wire is None:
+            self._set_d8_phase(
+                D8PassPhase.P7_ABORTED,
+                "D8 not run: %s; no order examined; broker state not "
+                "observed" % reason_name)
+            self._log_d8_report()
+            return
+        coord = self._mutation_runtime.d8_coordinator
+        try:
+            with coord.pass_scope(deadline=self._shutdown_deadline):
+                phase = self._d8_not_run(coord, wire)
+        except Exception as exc:
+            # The pass scope itself was refused (an admission refusal):
+            # nothing was attempted; U-3 applies only if the gate is not OPEN.
+            phase = D8PassPhase.P7_ABORTED
+            self._d8_pass_detail = pass_abort_detail(
+                exc, epoch_opened=coord.epoch_is_opened(),
+                gate=coord.append_gate)
+        self._set_d8_phase(phase, self._d8_pass_detail)
+        self._log_d8_report()
+
+    def _d8_not_run(self, coord, reason) -> "D8PassPhase":
+        """The writer binds THIS process's epoch under its lock and writes
+        nothing without one (R-20); the outcome is reported distinctly."""
+        write = coord.record_not_run(reason)
+        phase, self._d8_pass_detail = not_run_outcome(
+            reason, write, coord.append_gate)
+        return phase
+
+    def _run_d8_pass_once(self, worker_quiescent: bool) -> None:
+        """
+        4c. ONE D8 pass per process (Gate B §5.3, U-2..U-4). The once-flag
+        is stored before any work; a retry only re-logs the report. The
+        selection lease (site 5) admits through the coordinator's
+        selection admission as its first executing statement; E-F/E-G
+        refusals are recorded inside the lease.
+        """
+        if self.__dict__.get("_d8_pass_started"):
+            self._log_d8_report()
+            return
+        if getattr(self, "_dry_run", False):
+            self._d8_pass_started = True
+            self._set_d8_phase(D8PassPhase.P6_NOT_APPLICABLE,
+                               "DRY_RUN_LOCAL_ONLY")
+            self._log_d8_report()
+            return
+        runtime = self.__dict__.get("_mutation_runtime")
+        executor = self.__dict__.get("order_executor")
+        coord = self._d8_coordinator_exact()
+        if runtime is None or executor is None or coord is None:
+            self._d8_pass_started = True
+            self._set_d8_phase(D8PassPhase.P6_NOT_APPLICABLE,
+                               "no D8-capable runtime")
+            self._log_d8_report()
+            return
+        if not worker_quiescent:
+            self._set_d8_phase(D8PassPhase.P1_DEFERRED_WORKER,
+                               "D8 deferred: risk worker not quiescent")
+            self._log_d8_report()
+            return
+        self._d8_pass_started = True
+        self._set_d8_phase(D8PassPhase.P3_RUNNING, "running")
+        lease_manager = runtime.mutation_lease_manager
+        phase = None                       # None until a decision is reached
+        handle = None
+        stage = D8PassStage.BEFORE_SELECTION
+        try:
+            with coord.pass_scope(deadline=self._shutdown_deadline):
+                handle = None
+                if coord.remaining() <= 0.0:                          # E-A
+                    phase = self._d8_not_run(
+                        coord, D8NotRunReason.BUDGET_EXPIRED_BEFORE_SELECTION)
+                elif executor.ordinary_flows_active() > 0:   # defensive
+                    phase = self._d8_not_run(
+                        coord, D8NotRunReason.DRAIN_INCOMPLETE)
+                elif runtime.liquidation_scopes_active() > 0:  # defensive
+                    phase = self._d8_not_run(
+                        coord, D8NotRunReason.LIQUIDATION_ACTIVE)
+                else:
+                    stage = D8PassStage.SELECTION
+                    try:
+                        with lease_manager.acquire(
+                                timeout=coord.remaining()) as lease:  # site 5
+                            try:
+                                coord.require_selection_admissible(
+                                    lease=lease)
+                                inventory = coord.selection_snapshot()
+                                if inventory.blocked_by_liquidation:
+                                    phase = self._d8_not_run(
+                                        coord, D8NotRunReason
+                                        .CONFLICTING_LIQUIDATION_DEBT)
+                                elif not inventory.targets:
+                                    phase = self._d8_not_run(
+                                        coord,
+                                        D8NotRunReason.NO_ELIGIBLE_TARGETS)
+                                elif len(inventory.targets) > D8_MAX_TARGETS:
+                                    phase = self._d8_not_run(
+                                        coord,
+                                        D8NotRunReason.TARGET_SET_OVER_LIMIT)
+                                else:
+                                    stage = D8PassStage.OPENING
+                                    handle = coord.open_pass(
+                                        inventory, budget_seconds=float(
+                                            SHUTDOWN_DRAIN_BUDGET_SECONDS))
+                                    stage = D8PassStage.OPENED
+                            except Exception as refusal:          # E-F/E-G
+                                reason = selection_refusal_reason(refusal)
+                                if reason is None:
+                                    raise
+                                phase = self._d8_not_run(coord, reason)
+                    except Exception as refusal:                  # E-B/E-C
+                        reason = selection_refusal_reason(refusal)
+                        if reason is None:
+                            raise
+                        phase = self._d8_not_run(coord, reason)
+                if handle is not None:
+                    phase = self._d8_run_targets(coord, executor, handle)
+        except Exception as exc:
+            # Explicit facts only: the stage reached, whether a decision was
+            # made, this pass's opened/closed append facts and the gate. No
+            # exception TYPE name (U-5) and never "no pass" after opening.
+            phase, self._d8_pass_detail = pass_failure_outcome(
+                exc, stage=stage, decided=phase is not None,
+                epoch_opened=coord.epoch_is_opened(),
+                gate=coord.append_gate, opening=coord.opening_append,
+                closing=coord.close_append)
+        except BaseException:
+            self._set_d8_phase(D8PassPhase.P7_ABORTED, "interrupted")
+            self._log_d8_report()
+            raise
+        if phase is None:                  # defensive: no decision reached
+            phase = D8PassPhase.P7_ABORTED
+            self._d8_pass_detail = pass_failure_outcome(
+                RuntimeError(), stage=stage, decided=False,
+                epoch_opened=coord.epoch_is_opened(),
+                gate=coord.append_gate, opening=coord.opening_append,
+                closing=coord.close_append)[1]
+        self._d8_pass_state = phase
+        self._log_d8_report()
+
+    def _d8_stop(self, coord, handle, index, disposition, reason):
+        ok = coord.skip_not_admitted(handle, handle.targets[index:],
+                                     disposition)
+        ok = ok and coord.close_pass(handle, D8CloseResult.INCOMPLETE, reason)
+        phase, self._d8_pass_detail = pass_close_outcome(
+            D8CloseResult.INCOMPLETE, reason, ok, coord.append_gate,
+            coord.close_append)
+        return phase
+
+    def _d8_run_targets(self, coord, executor, handle):
+        """The per-target driver (Gate B §3.3, contract REV4 §1.3)."""
+        outcomes = {}
+        for index, target in enumerate(handle.targets):
+            try:
+                out = executor.run_d8_attempt(coord, handle, target)
+            except Exception as exc:
+                disposition, reason = attempt_stop(exc)
+                return self._d8_stop(coord, handle, index, disposition,
+                                     reason)
+            outcomes[target] = out
+            if out.state is D8CancelState.AMBIGUOUS:
+                return self._d8_stop(
+                    coord, handle, index + 1,
+                    D8SkipDisposition.NOT_ADMITTED_PASS_TERMINATED,
+                    D8CloseReason.AMBIGUOUS_REVOKED)
+        if all(d8_complete_qualifies(outcomes.get(t)) for t in handle.targets):
+            ok = coord.close_pass(handle, D8CloseResult.COMPLETE,
+                                  D8CloseReason.ALL_TARGETS_DISPOSITIONED)
+            phase, self._d8_pass_detail = pass_close_outcome(
+                D8CloseResult.COMPLETE,
+                D8CloseReason.ALL_TARGETS_DISPOSITIONED, ok,
+                coord.append_gate, coord.close_append)
+        else:
+            ok = coord.close_pass(handle, D8CloseResult.INCOMPLETE,
+                                  D8CloseReason.ATTEMPT_ERROR)
+            phase, self._d8_pass_detail = pass_close_outcome(
+                D8CloseResult.INCOMPLETE, D8CloseReason.ATTEMPT_ERROR, ok,
+                coord.append_gate, coord.close_append)
+        return phase
+
     def _warn_no_shutdown_cancellation(self) -> None:
         """
         Say what shutdown did NOT do (D8-A). Logs only; never contacts a
@@ -3360,6 +3696,11 @@ class Orchestrator:
                 "[DRY RUN] Shutdown performed no broker cancellation; a "
                 "dry-run session never mutates the broker. Live broker state "
                 "was not checked.")
+            return
+        if self._d8_capable():
+            # FULL D8: this path has a D8 shutdown pass; its own report
+            # (logged at 4c or at the hold) states what it did and did not
+            # do. The D8-A sentence is kept for every other path.
             return
         logger.warning(
             "SHUTDOWN: automatic broker cancellation was NOT performed "

@@ -692,6 +692,8 @@ class TestStartupRefusals:
             # defensive about it.
             blocking_cancel_ids = ()
             blocking_liquidation_attempt_ids = ()
+            # FULL D8 (SC-9): every real verdict carries the D8 family too.
+            blocking_d8_attempt_ids = ()
 
         class _Runtime:
             replay_verdict = _Verdict()
@@ -1619,11 +1621,13 @@ class TestAcknowledgedAssessmentAtStartup:
             SimpleNamespace(eligibility=ReplayEligibility.RECONCILIATION_REQUIRED,
                             blocking_cancel_ids=("c1",),
                             blocking_client_order_ids=(),
-                            blocking_liquidation_attempt_ids=()),
+                            blocking_liquidation_attempt_ids=(),
+                            blocking_d8_attempt_ids=()),
             SimpleNamespace(eligibility=ReplayEligibility.SAFE_TO_MUTATE,
                             blocking_cancel_ids=(),
                             blocking_client_order_ids=(),
-                            blocking_liquidation_attempt_ids=()),
+                            blocking_liquidation_attempt_ids=(),
+                            blocking_d8_attempt_ids=()),
         ]
         trace, seen = [], []
 

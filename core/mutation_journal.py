@@ -109,6 +109,28 @@ from core.mutation_journal_record import (
     serialize_transition,
     submission_determination_error,
     submission_observation_error,
+    EMPTY_D8_STATE,
+    D8CancelPreparedRecord,
+    D8CancelTransitionRecord,
+    D8JournalState,
+    D8OwnershipContext,
+    D8PassClosedRecord,
+    D8PassNotRunRecord,
+    D8PassOpenedRecord,
+    D8TargetAdmittedRecord,
+    D8TargetSkipRecord,
+    ProcessEpochOpenedRecord,
+    apply_d8_record,
+    d8_inventory,
+    d8_record_error,
+    serialize_d8_cancel_prepared,
+    serialize_d8_cancel_transition,
+    serialize_d8_pass_closed,
+    serialize_d8_pass_not_run,
+    serialize_d8_pass_opened,
+    serialize_d8_target_admitted,
+    serialize_d8_target_skip,
+    serialize_process_epoch_opened,
 )
 from core.order_intent import CLIENT_ORDER_ID_SCHEMA
 
@@ -156,6 +178,26 @@ __all__ = [
 
 class MutationJournalError(RuntimeError):
     """Base for every mutation-journal writer failure."""
+
+
+class D8SnapshotRefused(MutationJournalError):
+    """
+    PRIVATE (U-5; never in `__all__`, never persisted, never reported by
+    name). The writer refused a D8 selection snapshot before reading
+    anything. Raised BY THE WRITER, so every direct caller gets the same
+    fail-closed refusal; it is a `MutationJournalError`, so a caller that
+    only knows the journal family still refuses.
+
+    `epoch_absent` distinguishes "this process never opened its epoch"
+    (an in-memory outcome, never journal uncertainty) from "the writer is
+    not READY" (`writer_state` names the state).
+    """
+
+    def __init__(self, message: str, *, epoch_absent: bool,
+                 writer_state: str) -> None:
+        super().__init__(message)
+        self.epoch_absent = bool(epoch_absent)
+        self.writer_state = writer_state
 
 
 class JournalExistsError(MutationJournalError):
@@ -481,6 +523,40 @@ def submission_prepared_digest(payload: Mapping[str, Any]) -> str:
                           + canonical_bytes(payload)).hexdigest()
 
 
+#: FULL D8 operation digest domain (owner design §3.2). A binding between a
+#: pass and its frozen target set, recomputed by the writer and by replay.
+#: NEVER a broker idempotency key.
+D8_TARGET_SET_DIGEST_DOMAIN: str = "d8-target-set-v1"
+
+#: Canonical placeholder for a not-run draft built before the writer lock;
+#: never written -- always replaced by THIS writer's epoch under the lock.
+_D8_EPOCH_PLACEHOLDER: str = "00000000-0000-0000-0000-000000000000"
+
+
+def d8_target_set_digest(*, operation_id: str, process_epoch: str,
+                         account_fingerprint: str, mode: JournalMode,
+                         targets) -> str:
+    """sha256 over the domain, operation, epoch, account, mode and the
+    sorted targets, newline-joined. Pure."""
+    text = "\n".join([D8_TARGET_SET_DIGEST_DOMAIN, operation_id,
+                      process_epoch, account_fingerprint, mode.value]
+                     + sorted(targets))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def d8_pass_digest_error(record) -> Optional[str]:
+    """None iff a `d8_pass_opened_v1` carries its recomputed digest."""
+    if type(record) is not D8PassOpenedRecord:
+        return None
+    expected = d8_target_set_digest(
+        operation_id=record.operation_id, process_epoch=record.process_epoch,
+        account_fingerprint=record.account_fingerprint, mode=record.mode,
+        targets=record.target_set)
+    if record.target_set_digest != expected:
+        return "target_set_digest does not match the recomputed digest"
+    return None
+
+
 def _durability_barrier(fd: int) -> None:
     """
     Force *fd*'s written bytes to durable media.
@@ -720,6 +796,17 @@ _RW1_CANON_FIELDS = frozenset((
     ('TransitionRecord', 'last_observation.http_status'),
     ('TransitionRecord', 'last_observation.note'),
     ('TransitionRecord', 'seq'),
+    # ALLOWLIST v2 (full D8, F-4 option (a)): exactly the eight observation
+    # paths mirroring the v1 CancelTransitionRecord paths. No other D8 path
+    # is convertible; D8 records admit no container subclass.
+    ('D8CancelTransitionRecord', 'last_observation.broker_code'),
+    ('D8CancelTransitionRecord', 'last_observation.exception_type'),
+    ('D8CancelTransitionRecord', 'last_observation.http_status'),
+    ('D8CancelTransitionRecord', 'last_observation.note'),
+    ('D8TargetSkipRecord', 'last_observation.broker_code'),
+    ('D8TargetSkipRecord', 'last_observation.exception_type'),
+    ('D8TargetSkipRecord', 'last_observation.http_status'),
+    ('D8TargetSkipRecord', 'last_observation.note'),
 ))
 #: record types whose container subclass is accepted today (rebuilt exactly).
 _RW1_CANON_CONTAINERS = frozenset((
@@ -739,7 +826,7 @@ _RW1_MAX_DEPTH = 8
 #: is a reviewed change that bumps this number and updates the compatibility
 #: tests (tests/test_journal_input_snapshot.py). An unlisted type is refused
 #: before the lock; nothing is discovered at import time.
-_RW1_ALLOWLIST_VERSION = 1
+_RW1_ALLOWLIST_VERSION = 2
 
 #: The exact record (NamedTuple) types admitted, by identity.
 _RW1_RECORD_TYPES = (
@@ -763,6 +850,15 @@ _RW1_RECORD_TYPES = (
     _rw1_record_module.SubmissionDeterminationRecord,
     _rw1_record_module.SubmissionDeterminationState,
     _rw1_intent_module.OrderIntent,
+    # v2 (full D8): appended after the 20 v1 entries, order unchanged.
+    _rw1_record_module.ProcessEpochOpenedRecord,
+    _rw1_record_module.D8PassOpenedRecord,
+    _rw1_record_module.D8PassNotRunRecord,
+    _rw1_record_module.D8TargetAdmittedRecord,
+    _rw1_record_module.D8TargetSkipRecord,
+    _rw1_record_module.D8CancelPreparedRecord,
+    _rw1_record_module.D8CancelTransitionRecord,
+    _rw1_record_module.D8PassClosedRecord,
 )
 
 #: The exact Enum types whose members are admitted, by identity.
@@ -789,6 +885,12 @@ _RW1_ENUM_TYPES = (
     _rw1_record_module.DeterminationSuitability,
     _rw1_record_module.DeterminationStaleReason,
     _rw1_intent_module.IntentKind,
+    # v2 (full D8): appended after the 22 v1 entries, order unchanged.
+    _rw1_record_module.D8NotRunReason,
+    _rw1_record_module.D8SkipDisposition,
+    _rw1_record_module.D8CancelState,
+    _rw1_record_module.D8CloseResult,
+    _rw1_record_module.D8CloseReason,
 )
 
 
@@ -913,6 +1015,8 @@ class MutationJournalWriter:
                  = EMPTY_SUBMISSION_OBSERVATIONS,
                  submission_determinations: SubmissionDeterminationState
                  = EMPTY_SUBMISSION_DETERMINATIONS,
+                 submission_ack_seqs: Optional[Mapping[str, int]] = None,
+                 d8_state: Optional[D8JournalState] = None,
                  ) -> None:
         self._path = path
         self._mode = mode
@@ -1032,6 +1136,24 @@ class MutationJournalWriter:
                 "SubmissionDeterminationState from the verified replay.")
         self._submission_determinations: SubmissionDeterminationState = (
             submission_determinations)
+        # FULL D8. client_order_id -> the journal position (record seq) of
+        # that intent's ACKNOWLEDGED transition (owning_ack_seq). A
+        # per-intent MAP of past positions, never a counter: nothing here
+        # allocates or advances a sequence (`_next_seq` is the only one).
+        # Hydrated from replay; extended only inside the transition
+        # publication helper, before commit (R-W1).
+        self._ack_position_by_cid: Dict[str, int] = dict(
+            submission_ack_seqs or {})
+        # The D8 family (epochs, passes, targets), hydrated from replay.
+        if d8_state is None:
+            d8_state = EMPTY_D8_STATE
+        if type(d8_state) is not D8JournalState:
+            raise MutationJournalError(
+                "d8_state must be a D8JournalState from the verified replay.")
+        self._d8_state: D8JournalState = d8_state
+        # THIS PROCESS's epoch. NEVER HYDRATED: a resumed writer has none,
+        # and the new process must open its own (Gate A §3.4 step 5).
+        self._epoch: Optional[ProcessEpochOpenedRecord] = None
 
     # -- introspection -------------------------------------------------
 
@@ -1292,6 +1414,8 @@ class MutationJournalWriter:
                    SubmissionObservationState] = None,
                submission_determinations: Optional[
                    SubmissionDeterminationState] = None,
+               submission_ack_seqs: Optional[Mapping[str, int]] = None,
+               d8_state: Optional[D8JournalState] = None,
                ) -> "MutationJournalWriter":
         """
         INTERNAL. Adopt a journal fd that F17-3c has already verified.
@@ -1372,7 +1496,9 @@ class MutationJournalWriter:
                    submission_states=submission_states,
                    prepared_digests=prepared_digests,
                    submission_observations=submission_observations,
-                   submission_determinations=submission_determinations)
+                   submission_determinations=submission_determinations,
+                   submission_ack_seqs=submission_ack_seqs,
+                   d8_state=d8_state)
 
     # -- directory / file safety ---------------------------------------
 
@@ -1949,6 +2075,10 @@ class MutationJournalWriter:
         if broker_order_id is not None:
             self._transition_holders.setdefault(
                 broker_order_id, set()).add(record.client_order_id)
+        # FULL D8: owning_ack_seq. Stored inside this helper, which runs
+        # before `_commit_locked`, so it is covered by R-W1.
+        if record.state is JournalState.ACKNOWLEDGED:
+            self._ack_position_by_cid[record.client_order_id] = record.seq
 
     # -- cancellation records -------------------------------------------
     #
@@ -2060,6 +2190,12 @@ class MutationJournalWriter:
         # here -- even byte-identical -- would durably create a journal
         # this build cannot read back. A repeat is a caller bug, and the
         # honest answer is to refuse it while the journal is still good.
+        # FULL D8: a target any D8 record names is never cancelled again by
+        # the legacy path (no second DELETE across the two families).
+        if record.target_broker_order_id in self._d8_state.targets:
+            raise MutationJournalError(
+                f"cancellation {record.cancel_id!r} names a target that a D8 "
+                f"shutdown attempt already holds. Refused before any byte.")
         if record.cancel_id in self._cancel_states:
             known = self._cancel_states[record.cancel_id]
             raise MutationJournalError(
@@ -2677,6 +2813,233 @@ class MutationJournalWriter:
                         and self._submission_determinations is not published:
                     self._poison()
                 raise
+            return record
+
+
+    # -- FULL D8: epoch and shutdown-cancellation records ------------------
+    #
+    # EIGHT APPENDS, EACH THE UNCHANGED R-W1 TEMPLATE: CE-3 snapshot before
+    # L7; then READY -> seq -> serialize -> every precondition (shared pure
+    # rule `d8_record_error`, identical to replay's) -> the next family state
+    # built UNPUBLISHED -> ARM + write + barrier -> publish -> commit last.
+    # Any refusal before the arm writes nothing and leaves the writer READY.
+
+    def try_read_state(self, *, timeout: float) -> Optional[WriterState]:
+        """
+        DIAGNOSTIC. One bounded acquisition of the writer lock; the state, or
+        None if it was not acquired within *timeout*. Never a permission or
+        evidence predicate. `0 < timeout < inf`.
+        """
+        if type(timeout) not in (int, float) or isinstance(timeout, bool) \
+                or not (0.0 < float(timeout) < float("inf")):
+            raise ValueError("timeout must satisfy 0 < timeout < inf")
+        if not self._lock.acquire(timeout=float(timeout)):
+            return None
+        try:
+            return self._state
+        finally:
+            self._lock.release()
+
+    def _d8_context_locked(self) -> D8OwnershipContext:
+        intents = {
+            cid: (held.state, held.broker_order_id,
+                  self._submission_bindings[cid][0].seq)
+            for cid, held in self._submission_states.items()}
+        return D8OwnershipContext(
+            header_fingerprint=self._fingerprint, header_mode=self._mode,
+            intents=intents, ack_seqs=dict(self._ack_position_by_cid),
+            legacy_cancel_targets=frozenset(
+                c.target_broker_order_id
+                for c in self._cancel_states.values()),
+            transition_holders=self._transition_holders,
+            observations=self._submission_observations,
+            liquidation_present=self._liquidation_attempt is not None)
+
+    def d8_inventory_snapshot(self):
+        """
+        The journal-only D8 selection snapshot, under the writer lock, from
+        a READY writer with THIS process's epoch. No broker listing, no
+        absence claim. Refuses (private `D8SnapshotRefused`) otherwise; the
+        READY and epoch checks and the read share ONE lock hold.
+        """
+        with self._lock:
+            if self._state is not WriterState.READY:
+                raise D8SnapshotRefused(
+                    "D8 selection snapshot refused: the writer is %s "
+                    "(nothing read; replay decides)" % self._state.value,
+                    epoch_absent=False, writer_state=self._state.value)
+            if self._epoch is None:
+                raise D8SnapshotRefused(
+                    "D8 selection snapshot refused: this process opened no "
+                    "epoch (nothing read)", epoch_absent=True,
+                    writer_state=self._state.value)
+            return d8_inventory(self._d8_state, self._d8_context_locked(),
+                                self._next_seq)
+
+    def _require_d8_locked(self, record, what: str) -> D8JournalState:
+        """Every D8 precondition; returns the UNPUBLISHED next state."""
+        if type(record) is not ProcessEpochOpenedRecord:
+            if self._epoch is None \
+                    or record.process_epoch != self._epoch.process_epoch:
+                raise MutationJournalError(
+                    f"{what} refused before any byte was written: it does "
+                    f"not carry this process's opened epoch.")
+        if hasattr(record, "account_fingerprint"):
+            self._require_journal_context(
+                mode=record.mode, fingerprint=record.account_fingerprint,
+                what=what)
+        error = d8_pass_digest_error(record) or d8_record_error(
+            self._d8_state, record, self._d8_context_locked())
+        if error is not None:
+            raise MutationJournalError(
+                f"{what} refused before any byte was written: {error}")
+        return apply_d8_record(self._d8_state, record)
+
+    def append_process_epoch_opened_at_next_seq(
+            self, record: ProcessEpochOpenedRecord, *,
+            expected_next_seq: int) -> ProcessEpochOpenedRecord:
+        """
+        Durably open THIS process's epoch (startup step 7a). At most one per
+        writer; refused before any byte unless the journal has not advanced
+        since the verified startup replay (`expected_next_seq`).
+        """
+        record = _rw1_canonical_record(record, ProcessEpochOpenedRecord)
+        with self._lock:
+            self._require_ready()
+            if type(expected_next_seq) is not int \
+                    or self._next_seq != expected_next_seq:
+                raise MutationJournalError(
+                    "process epoch refused before any byte was written: the "
+                    "journal advanced since the startup replay.")
+            if self._epoch is not None:
+                raise MutationJournalError(
+                    "process epoch refused before any byte was written: this "
+                    "writer already opened an epoch.")
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_process_epoch_opened(record)
+            published = self._require_d8_locked(record, "process epoch")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._epoch = record
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_pass_opened_at_next_seq(
+            self, record: D8PassOpenedRecord) -> D8PassOpenedRecord:
+        """Durably append one `d8_pass_opened_v1` (R-W1 template)."""
+        record = _rw1_canonical_record(record, D8PassOpenedRecord)
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_pass_opened(record)
+            published = self._require_d8_locked(record, "D8 pass opened")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_pass_not_run_at_next_seq(
+            self, *, operation_id: str, reason, recorded_at
+    ) -> Optional[D8PassNotRunRecord]:
+        """
+        Durably append one `d8_pass_not_run_v1` for THIS process's epoch,
+        or return None having written NOTHING when this process opened no
+        epoch (R-20: an in-memory outcome only).
+
+        ONE LOCK HOLD. The epoch is read, bound into the record and the
+        record appended under the same writer lock, so there is no
+        check-then-use gap and no caller ever reads writer epoch state.
+        Every other precondition is the R-W1 template's.
+        """
+        # R-W1: every CALLER-supplied value is snapshotted and validated
+        # before the lock. The draft's epoch is a canonical placeholder that
+        # is ALWAYS replaced under the lock by this writer's own epoch.
+        draft = _rw1_canonical_record(D8PassNotRunRecord(
+            journal_schema=JOURNAL_SCHEMA, seq=1,
+            process_epoch=_D8_EPOCH_PLACEHOLDER,
+            operation_id=operation_id, reason=reason,
+            recorded_at=recorded_at), D8PassNotRunRecord)
+        with self._lock:
+            self._require_ready()
+            if self._epoch is None:
+                return None
+            record = draft._replace(process_epoch=self._epoch.process_epoch)
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_pass_not_run(record)
+            published = self._require_d8_locked(record, "D8 pass not run")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_target_admitted_at_next_seq(
+            self, record: D8TargetAdmittedRecord) -> D8TargetAdmittedRecord:
+        """Durably append one `d8_target_admitted_v1` (R-W1 template)."""
+        record = _rw1_canonical_record(record, D8TargetAdmittedRecord)
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_target_admitted(record)
+            published = self._require_d8_locked(record, "D8 target admitted")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_target_skip_at_next_seq(
+            self, record: D8TargetSkipRecord) -> D8TargetSkipRecord:
+        """Durably append one `d8_target_skip_v1` (R-W1 template)."""
+        record = _rw1_canonical_record(record, D8TargetSkipRecord)
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_target_skip(record)
+            published = self._require_d8_locked(record, "D8 target skip")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_cancel_prepared_at_next_seq(
+            self, record: D8CancelPreparedRecord) -> D8CancelPreparedRecord:
+        """Durably append one `d8_cancel_prepared_v1` (R-W1 template)."""
+        record = _rw1_canonical_record(record, D8CancelPreparedRecord)
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_cancel_prepared(record)
+            published = self._require_d8_locked(record, "D8 cancel PREPARED")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_cancel_transition_at_next_seq(
+            self, record: D8CancelTransitionRecord) -> D8CancelTransitionRecord:
+        """Durably append one `d8_cancel_transition_v1` (R-W1 template)."""
+        record = _rw1_canonical_record(record, D8CancelTransitionRecord)
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_cancel_transition(record)
+            published = self._require_d8_locked(record, "D8 cancel transition")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
+            return record
+
+    def append_d8_pass_closed_at_next_seq(
+            self, record: D8PassClosedRecord) -> D8PassClosedRecord:
+        """Durably append one `d8_pass_closed_v1` (R-W1 template)."""
+        record = _rw1_canonical_record(record, D8PassClosedRecord)
+        with self._lock:
+            self._require_ready()
+            record = record._replace(seq=self._next_seq)
+            payload = serialize_d8_pass_closed(record)
+            published = self._require_d8_locked(record, "D8 pass closed")
+            self._append_payload_locked(payload, record.seq)
+            self._d8_state = published
+            self._commit_locked(record.seq)  # R-W1
             return record
 
     def _require_journal_context(self, *, mode: JournalMode,
