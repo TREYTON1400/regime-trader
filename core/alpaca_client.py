@@ -131,6 +131,23 @@ class OrderLookupIdentityError(RuntimeError):
     """
 
 
+class InvalidPositionIdentifierError(ValueError):
+    """
+    `AlpacaClient.get_position` was handed an identifier that cannot name a
+    held asset (audit F13): not a string, empty, or containing "/".
+
+    Raised BEFORE rate limiting, retry entry or any SDK call, so nothing was
+    sent. Deliberately an exception and never `None`: `None` from
+    `get_position` means "no open position", and answering a malformed
+    question with "flat" would be a false position claim.
+
+    A slash-bearing value is the canonical TRADABLE pair (e.g. "BTC/USD"),
+    which the SDK would interpolate raw into `/v2/positions/{id}`. Callers
+    must translate to the held-asset form first (e.g. "BTCUSD"), as the
+    SELL-retry clamp does with `broker_symbol`.
+    """
+
+
 @dataclass
 class OrderLookupResult:
     """
@@ -1699,11 +1716,28 @@ class AlpacaClient:
         Return the open position for *symbol*, or None if flat.
 
         Args:
-            symbol: Ticker symbol (e.g. "SPY").
+            symbol: Broker HELD-ASSET identifier (e.g. "SPY", "BTCUSD"),
+                never the canonical tradable pair ("BTC/USD").
 
         Returns:
             BrokerPosition or None.
+
+        Raises:
+            InvalidPositionIdentifierError: *symbol* is not a string, is
+                empty, or contains "/" (audit F13). Checked before rate
+                limiting, retry entry or any SDK call; nothing is sent, and
+                None is never returned for it, because None means flat.
         """
+        if not isinstance(symbol, str):
+            raise InvalidPositionIdentifierError(
+                "get_position requires a str held-asset identifier, got %s; "
+                "nothing was sent" % type(symbol).__name__)
+        if not symbol or "/" in symbol:
+            raise InvalidPositionIdentifierError(
+                "get_position refuses identifier %r: empty or slash-bearing "
+                "identifiers are not held-asset forms (translate to the "
+                "held-asset form first); nothing was sent"
+                % (symbol,))
         self._rate_limit()
         try:
             pos = self._with_retry(self._trading.get_open_position, symbol)
