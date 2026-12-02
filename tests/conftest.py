@@ -306,6 +306,7 @@ def full_config(tmp_path):
             "paper_trading": True,
             "symbols": ["SPY"],
             "crypto_symbols": ["BTC/USD"],
+            "crypto_allocation_scale": 0.5,
             "timeframe": "1Day",
         },
         "hmm": {
@@ -326,7 +327,7 @@ def full_config(tmp_path):
             "mid_vol_allocation_trend": 0.95,
             "mid_vol_allocation_no_trend": 0.60,
             "high_vol_allocation": 0.60,
-            "low_vol_leverage": 1.25,
+            "low_vol_leverage": 1.0,
             "rebalance_threshold": 0.10,
             "uncertainty_size_mult": 0.50,
         },

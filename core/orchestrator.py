@@ -321,6 +321,129 @@ def _risk_nudge_for(worker) -> "Callable[[], None]":
     return risk_nudge
 
 
+# ---------------------------------------------------------------------------
+# F12 S2 offline backtest output labelling (formatting/reporting only)
+# ---------------------------------------------------------------------------
+
+def _f12_breach_summary(result) -> str:
+    """Compact limit-breach counts (position / exposure / cash) for tables;
+    reservation overruns are reported separately, never as a breach."""
+    d = result.diagnostics or {}
+    return (f"pos {d.get('position_limit_breaches', 0)} / "
+            f"exp {d.get('exposure_limit_breaches', 0)} / "
+            f"cash {d.get('cash_breaches', 0)}")
+
+
+def _f12_unfilled_order_lines(result) -> list:
+    """Final-horizon unfilled orders from result.final_unfilled_orders, one
+    line each, or an explicit 'none'. These were decided on the last evaluated
+    bar and never executed: no fill, no cancellation, no realized P&L."""
+    orders = list(result.final_unfilled_orders or [])
+    if not orders:
+        return ["Final-horizon unfilled orders: none"]
+    lines = [
+        f"Final-horizon unfilled orders: {len(orders)} (decided on the last "
+        "evaluated bar; NOT executed -- no next open exists; not filled, not "
+        "cancelled, no realized P&L; not included in trades)"
+    ]
+    for o in orders:
+        qty = o.get("qty")
+        limit = o.get("limit_price")
+        lines.append(
+            f"  - decided {o.get('decision_date', 'n/a')}: "
+            f"{str(o.get('side', 'n/a')).upper()} "
+            f"{format(qty, 'g') if isinstance(qty, (int, float)) else 'n/a'} "
+            f"{o.get('symbol', 'n/a')} "
+            f"(decision reservation limit "
+            f"{'$' + format(limit, ',.2f') if isinstance(limit, (int, float)) else 'n/a'})"
+        )
+    return lines
+
+
+def _f12_print_disclosures(console: Console, result) -> None:
+    """Print the proposed-contract label, assumptions, breach status and the
+    breach definitions. Printed without Rich markup so text is verbatim."""
+    from core.backtester import result_disclosures
+    for line in result_disclosures(result):
+        console.print(line, markup=False, highlight=False)
+    for line in _f12_unfilled_order_lines(result):
+        console.print(line, markup=False, highlight=False)
+    console.print("Definitions:", markup=False, highlight=False)
+    for name, text in result.breach_definitions.items():
+        console.print(f"  {name}: {text}", markup=False, highlight=False)
+
+
+def _f12_backtest_table(result) -> Table:
+    """Ordinary backtest results table, titled with the evaluation label."""
+    m = result.metrics
+    d = result.diagnostics or {}
+    table = Table(title=f"Walk-Forward Backtest Results — {result.evaluation_label}")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="white")
+    table.add_row("Total Return", f"{m.get('total_return', 0):+.2%}")
+    table.add_row("CAGR", f"{m.get('cagr', 0):+.2%}")
+    table.add_row("Benchmark Return", f"{m.get('benchmark_return', 0):+.2%}")
+    table.add_row("Sharpe Ratio", f"{m.get('sharpe_ratio', 0):.3f}")
+    table.add_row("Sortino Ratio", f"{m.get('sortino_ratio', 0):.3f}")
+    table.add_row("Max Drawdown", f"{m.get('max_drawdown', 0):.2%}")
+    table.add_row("Calmar Ratio", f"{m.get('calmar_ratio', 0):.3f}")
+    table.add_row("Win Rate", f"{m.get('win_rate', 0):.1%}")
+    table.add_row("Folds", str(len(result.folds)))
+    table.add_row("Universe", result.asset_scope)
+    table.add_row("Reduction mode", result.reduction_mode)
+    table.add_row("Fills", "next open, full quantity (no LIMIT model)")
+    table.add_row("Fees", "excluded")
+    table.add_row("Reservation overruns", str(d.get("reservation_overruns", 0)))
+    table.add_row("Limit breaches (pos/exp/cash)", _f12_breach_summary(result))
+    table.add_row("Final-horizon unfilled orders", str(len(result.final_unfilled_orders)))
+    return table
+
+
+def _f12_write_labelled_html_report(analyzer, report, result, report_path: str) -> None:
+    """Write the PerformanceAnalyzer HTML report with the F12 label in its
+    <title> and a visible disclosure block after <body>. The report is built
+    in a sibling '.partial' file and only moved into place once labelled, so
+    an unlabelled report is never left at report_path."""
+    import html as html_mod
+    from core.backtester import result_disclosures
+    partial = f"{report_path}.partial"
+    analyzer.generate_html_report(report, partial)
+    try:
+        text = Path(partial).read_text(encoding="utf-8")
+        if text.count("<title>") != 1 or text.count("<body>") != 1:
+            raise RuntimeError(
+                "HTML report template changed: cannot place the F12 label safely"
+            )
+        label = html_mod.escape(result.evaluation_label)
+        text = text.replace("<title>", f"<title>{label} — ", 1)
+        items = "".join(
+            f"<li>{html_mod.escape(line)}</li>" for line in result_disclosures(result)
+        )
+        defs = "".join(
+            f"<li><b>{html_mod.escape(k)}</b>: {html_mod.escape(v)}</li>"
+            for k, v in result.breach_definitions.items()
+        )
+        unfilled = _f12_unfilled_order_lines(result)
+        unfilled_html = (
+            f"<h3>{html_mod.escape(unfilled[0])}</h3>"
+            + ("<ul>" + "".join(
+                f"<li>{html_mod.escape(line.strip().lstrip('- '))}</li>"
+                for line in unfilled[1:]) + "</ul>" if len(unfilled) > 1 else "")
+        )
+        block = (
+            '<div class="f12-disclosure" style="border:2px solid #f80; '
+            'padding:1em; margin-bottom:1.5em; color:#fc8;">'
+            f"<h2>{label}</h2><ul>{items}</ul>{unfilled_html}"
+            f"<h3>Definitions</h3><ul>{defs}</ul></div>"
+        )
+        text = text.replace("<body>", "<body>\n" + block, 1)
+        Path(partial).write_text(text, encoding="utf-8")
+        os.replace(partial, report_path)
+    except Exception:
+        Path(partial).unlink(missing_ok=True)
+        raise
+
+
 class Orchestrator:
     """
     Wires every subsystem together and drives the live trading loop.
@@ -3831,21 +3954,8 @@ class Orchestrator:
         result = backtester.run(data, available)
         m = result.metrics
 
-        table = Table(title="Walk-Forward Backtest Results")
-        table.add_column("Metric", style="cyan")
-        table.add_column("Value", style="white")
-
-        table.add_row("Total Return", f"{m.get('total_return', 0):+.2%}")
-        table.add_row("CAGR", f"{m.get('cagr', 0):+.2%}")
-        table.add_row("Benchmark Return", f"{m.get('benchmark_return', 0):+.2%}")
-        table.add_row("Sharpe Ratio", f"{m.get('sharpe_ratio', 0):.3f}")
-        table.add_row("Sortino Ratio", f"{m.get('sortino_ratio', 0):.3f}")
-        table.add_row("Max Drawdown", f"{m.get('max_drawdown', 0):.2%}")
-        table.add_row("Calmar Ratio", f"{m.get('calmar_ratio', 0):.3f}")
-        table.add_row("Win Rate", f"{m.get('win_rate', 0):.1%}")
-        table.add_row("Folds", str(len(result.folds)))
-
-        console.print(table)
+        console.print(_f12_backtest_table(result))
+        _f12_print_disclosures(console, result)
 
         # Generate HTML report
         rfr = float(self.config.get("backtest", {}).get("risk_free_rate", 0.045))
@@ -3856,7 +3966,7 @@ class Orchestrator:
         valid_fields = {f.name for f in dc_fields(PerformanceReport)}
         report_kwargs = {k: v for k, v in m.items() if k in valid_fields}
         rp = PerformanceReport(**report_kwargs)
-        analyzer.generate_html_report(rp, report_path)
+        _f12_write_labelled_html_report(analyzer, rp, result, report_path)
         console.print(f"\nHTML report written to: [green]{report_path}[/]")
 
     # ------------------------------------------------------------------
@@ -3958,13 +4068,19 @@ class Orchestrator:
             ("2018-2024 Drawdowns","2018-06-01", "2024-12-31"),
         ]
 
-        table = Table(title="Stress-Test Results Across Crisis Periods")
+        from core.backtester import EVALUATION_LABEL
+        table = Table(
+            title=f"Stress-Test Results Across Crisis Periods — {EVALUATION_LABEL}"
+        )
         table.add_column("Period", style="cyan")
         table.add_column("Total Return", style="white")
         table.add_column("Max Drawdown", style="red")
         table.add_column("Sharpe", style="white")
         table.add_column("Benchmark", style="yellow")
         table.add_column("Bars", style="white")
+        table.add_column("Reservation overruns", style="white")
+        table.add_column("Limit breaches (pos/exp/cash)", style="red")
+        period_results: list = []
 
         for period_name, start_str, end_str in periods:
             console.print(f"\nFetching data for {period_name} ({start_str} to {end_str})…")
@@ -3984,7 +4100,7 @@ class Orchestrator:
 
             if not data:
                 console.print(f"  [red]No data for {period_name} — skipping.[/]")
-                table.add_row(period_name, "N/A", "N/A", "N/A", "N/A", "0")
+                table.add_row(period_name, "N/A", "N/A", "N/A", "N/A", "0", "N/A", "N/A")
                 continue
 
             available = [s for s in self._symbols if s in data]
@@ -3999,12 +4115,19 @@ class Orchestrator:
                     f"{m.get('sharpe_ratio', 0):.3f}",
                     f"{m.get('benchmark_return', 0):+.2%}",
                     str(len(result.equity_curve)),
+                    str((result.diagnostics or {}).get("reservation_overruns", 0)),
+                    _f12_breach_summary(result),
                 )
+                period_results.append((period_name, result))
             except Exception as exc:
                 console.print(f"  [red]Backtest failed for {period_name}: {exc}[/]")
-                table.add_row(period_name, "ERROR", "ERROR", "ERROR", "ERROR", "0")
+                table.add_row(period_name, "ERROR", "ERROR", "ERROR", "ERROR", "0",
+                              "ERROR", "ERROR")
 
         console.print(table)
+        for period_name, result in period_results:
+            console.print(f"\n{period_name}:", markup=False, highlight=False)
+            _f12_print_disclosures(console, result)
 
     # ------------------------------------------------------------------
     # Compare mode
@@ -4055,7 +4178,9 @@ class Orchestrator:
         equity_curve = result.equity_curve
 
         # ----- Benchmark 1: SPY buy-and-hold -----
-        spy_bars = data.get("SPY") or data.get(self._primary)
+        spy_bars = data.get("SPY")
+        if spy_bars is None:
+            spy_bars = data.get(self._primary)
         spy_equity: Optional[pd.Series] = None
         if spy_bars is not None and not spy_bars.empty:
             initial_cap = float(
@@ -4120,7 +4245,7 @@ class Orchestrator:
                 "max_drawdown": max_dd,
             }
 
-        table = Table(title="Strategy vs Benchmarks")
+        table = Table(title=f"Strategy vs Benchmarks — {result.evaluation_label}")
         table.add_column("Metric", style="cyan")
         table.add_column("Strategy", style="green")
         table.add_column("SPY B&H", style="yellow")
@@ -4165,8 +4290,13 @@ class Orchestrator:
             f"{strategy_metrics.get('calmar_ratio', 0):.3f}",
             "—", "—", "—",
         )
+        table.add_row(
+            "Limit breaches (pos/exp/cash)", _f12_breach_summary(result),
+            "—", "—", "—",
+        )
 
         console.print(table)
+        _f12_print_disclosures(console, result)
 
     # ------------------------------------------------------------------
     # Dashboard-only mode
