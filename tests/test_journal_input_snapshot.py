@@ -186,7 +186,18 @@ class TestAllowlistPin:
         """A record or enum type added to the record/intent modules fails
         here until it is reviewed into the allowlist (version bump)."""
         records, enums = set(), set()
-        for module in (R, O):
+        # F12 S3 (owner-authorised, D3): `JournalMode` is now DEFINED in the
+        # reviewed pure leaf `core.journal_identity` and re-exported by R.
+        # The leaf is discovered EXPLICITLY, by name, with the same
+        # defined-here filter, so any future enum or record type added to it
+        # also fails below until reviewed. No other foreign module is scanned
+        # and nothing is exempted by origin.
+        import core.journal_identity as JI
+        leaf_types = {v for v in vars(JI).values()
+                      if isinstance(v, type) and v.__module__ == JI.__name__}
+        assert leaf_types == {JI.JournalMode}, leaf_types
+        assert R.JournalMode is JI.JournalMode
+        for module in (R, O, JI):
             for value in list(vars(module).values()):
                 if not isinstance(value, type) \
                         or value.__module__ != module.__name__:

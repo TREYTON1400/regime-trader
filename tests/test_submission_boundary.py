@@ -1419,7 +1419,9 @@ class TestExistingBehaviourFrozen:
         # per-position close's raw send; both zeroes are unchanged.
         # 22 since F17 S1 Stage 1: one more bounded READ (named below); the
         # mutate_once figures and both zeroes are unchanged.
-        assert _topology() == (22, 0, 4, 0)
+        # 23 since F12 S3: one more bounded READ (named below); the
+        # mutate_once figures and both zeroes are unchanged.
+        assert _topology() == (23, 0, 4, 0)
         # F17 S1 STAGE 1 (owner-authorised option (a), 2026-11-01): the 22nd
         # site is exactly ONE bounded READ -- the additive
         # `lookup_order_evidence_by_client_order_id`, wrapping
@@ -1442,6 +1444,13 @@ class TestExistingBehaviourFrozen:
         assert _sites["lookup_order_by_client_order_id"] == [
             "get_order_by_client_id"], _sites
         assert "get_order_by_client_id" not in MUTATION_METHODS
+        # F12 S3 (owner-authorised boundary-preserving correction,
+        # 2026-12-02): 23 -- the 23rd site is exactly ONE bounded READ, the
+        # additive raw inventory read `get_open_orders_complete`, wrapping the
+        # SDK's raw `get` (GET /orders). Named here so the count increase
+        # cannot hide any other new retry use; the zero-mutation half is unmoved.
+        assert _sites["get_open_orders_complete"] == ["get"], _sites
+        assert "get" not in MUTATION_METHODS
 
     def test_69_sdk_retry_codes_remain_empty(self):
         from core.alpaca_client import SDK_RETRY_CODES

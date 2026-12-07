@@ -56,6 +56,11 @@ import threading
 from enum import Enum
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
+from core.journal_identity import (
+    FINGERPRINT_DOMAIN,
+    FINGERPRINT_HEX_LENGTH,
+    fingerprint_digest,
+)
 from core.mutation_journal_record import (
     CANCEL_LEGAL_TRANSITIONS,
     JOURNAL_SCHEMA,
@@ -248,10 +253,13 @@ class JournalPoisonedError(MutationJournalError):
 #:
 #: THE DIRECTION IS FORCED, not chosen. This module already imports the
 #: record module, and the record module's `_FINGERPRINT_HEX_LENGTH` comment
-#: records that importing back would create a cycle. So the record layer --
-#: where wire semantics belong anyway -- owns the enum, and every existing
-#: `from core.mutation_journal import JournalMode` keeps working unchanged
-#: because the import binds the name here and `__all__` already lists it.
+#: records that importing back would create a cycle. Since F12 S3 the enum
+#: is DEFINED in the standard-library-only leaf `core.journal_identity` and
+#: re-exported, as the same object, by the record module and by this one, so
+#: broker-facing code can name a mode without reaching the journal layer.
+#: Every existing `from core.mutation_journal import JournalMode` and
+#: `from core.mutation_journal_record import JournalMode` keeps working
+#: unchanged because each import binds the one class and `__all__` lists it.
 
 
 class WriterState(Enum):
@@ -272,14 +280,9 @@ class WriterState(Enum):
     CLOSED = "closed"
 
 
-#: Domain separator for the account fingerprint. Present so the digest can
-#: never collide with any other use of the same account id, and versioned so
-#: a future change is a deliberate namespace change rather than a silent one.
-FINGERPRINT_DOMAIN: str = "regime-trader/mutation-journal/v1"
-
-#: 128 bits, far more than namespace separation needs and short enough to
-#: read in a header.
-FINGERPRINT_HEX_LENGTH: int = 32
+#: `FINGERPRINT_DOMAIN` ("regime-trader/mutation-journal/v1") and
+#: `FINGERPRINT_HEX_LENGTH` (32) are imported from `core.journal_identity`,
+#: which owns the single fingerprint derivation, and re-exported unchanged.
 
 #: Same length, same reasoning. This is CORRUPTION DETECTION, not
 #: authentication: no adversarial guarantee is claimed.
@@ -363,8 +366,8 @@ def account_fingerprint(mode: JournalMode, account_id: str) -> str:
             "the control that matters most in live would be the one never "
             "tested."
         )
-    material = f"{FINGERPRINT_DOMAIN}|{mode.value}|{account_id}".encode("utf-8")
-    return hashlib.sha256(material).hexdigest()[:FINGERPRINT_HEX_LENGTH]
+    # Validated above, unchanged; the digest itself has one home.
+    return fingerprint_digest(mode, account_id)
 
 
 def risk_trip_source_key(**facts: Any) -> str:

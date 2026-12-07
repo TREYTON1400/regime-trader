@@ -1663,7 +1663,14 @@ class TestNotWired:
         for module in BROKER_FACING:
             assert module not in reach, (
                 "the writer reaches %s via %s" % (module, sorted(reach)))
-        assert reach <= {"mutation_journal_record", "order_intent"}, sorted(reach)
+        # F12 S3 (owner-authorised, D1): the pure `journal_identity` leaf is
+        # the ONE module admitted beside the record and intent layers. It
+        # reaches no project module, so it cannot become a route from the
+        # writer into execution; the BROKER_FACING loop above is unchanged.
+        assert reach <= {"mutation_journal_record", "order_intent",
+                         "journal_identity"}, sorted(reach)
+        assert graph["journal_identity"] == set(), sorted(graph["journal_identity"])
+        assert _reachable(graph, "journal_identity") == set()
 
     def test_108_order_executor_untouched(self):
         """

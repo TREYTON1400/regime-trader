@@ -27,6 +27,7 @@ from alpaca.trading.models import (
 from pydantic import ValidationError as _SDKValidationError
 from alpaca.trading.requests import GetOrdersRequest
 from alpaca.trading.enums import QueryOrderStatus
+from alpaca.common.enums import Sort
 from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
 from alpaca.data.requests import StockLatestQuoteRequest
 
@@ -58,6 +59,49 @@ class AccountInfo:
     trading_blocked: bool
     account_blocked: bool
     status: str
+
+
+class InventoryProvenanceError(RuntimeError):
+    """The client's resolved mode or verified account does not match the
+    expected account fingerprint. Raised BEFORE any inventory read."""
+
+
+class InventoryReadError(RuntimeError):
+    """The raw open-orders response was not a list of JSON objects."""
+
+
+class PositionsReadError(InventoryReadError):
+    """F12 S3: the SDK positions result was not a list of position objects.
+
+    `TradingClient.get_all_positions` (alpaca-py 0.43.4) returns
+    `TypeAdapter(List[Position]).validate_python(...)`, i.e. always a `list`.
+    Anything else -- `None`, a mapping, a string, a scalar, a tuple -- is
+    malformed and must not be read as "no positions". A subclass of
+    `InventoryReadError` so either read-shape failure can be caught as one
+    family.
+
+    Caller contract (F12 S3, corrected): the production callers
+    `PositionTracker.sync` and `.reconcile` convert this -- like any failed
+    position read -- into `core.position_tracker.PositionReadError`, publish
+    nothing, and PROPAGATE it; orchestrator startup refuses on it. (An
+    earlier version of this docstring said the callers "abort without
+    touching state"; that was inaccurate -- `sync()` had already published
+    account figures and `reconcile()` returned an empty report.)
+    """
+
+
+@dataclass(frozen=True)
+class RawOpenOrdersRead:
+    """One raw `GET /v2/orders` result (F12 S3).
+
+    `orders` are the venue's JSON objects exactly as returned by the SDK's
+    raw GET (field presence and string numerics preserved). `query` is the
+    exact request sent. `count` is len(orders). NOTHING here asserts that
+    the listing is complete: a count below the limit, including zero, is not
+    evidence of complete server enumeration (F12 D2 is unresolved)."""
+    orders: tuple
+    query: tuple
+    count: int
 
 
 @dataclass
@@ -1684,10 +1728,26 @@ class AlpacaClient:
 
         Returns:
             List of BrokerPosition dataclasses (empty list if no positions).
+
+        Raises:
+            PositionsReadError: (F12 S3) the SDK result is not a list, or a
+                row is None / a mapping / a string. Validated BEFORE any
+                falsey coercion, so a missing or malformed collection can
+                never become a valid empty account. A genuine empty list
+                still returns [] and valid rows serialise exactly as before.
         """
         self._rate_limit()
         raw_positions = self._with_retry(self._trading.get_all_positions)
 
+        if not isinstance(raw_positions, list):
+            raise PositionsReadError(
+                "positions response is %s, not a list"
+                % type(raw_positions).__name__)
+        for pos in raw_positions:
+            if pos is None or isinstance(pos, (str, bytes, dict)):
+                raise PositionsReadError(
+                    "positions response row is %s, not a position object"
+                    % type(pos).__name__)
         if not raw_positions:
             return []
 
@@ -1864,6 +1924,85 @@ class AlpacaClient:
         orders = self._with_retry(self._trading.get_orders, filter=request)
 
         return [self._order_to_dict(o) for o in (orders or [])]
+
+    #: F12 S3 inventory request (contract v3/v4 section 4.3), fixed.
+    COMPLETE_INVENTORY_LIMIT: int = 500
+
+    def get_open_orders_complete(self, *, expected_account_fingerprint: str
+                                 ) -> RawOpenOrdersRead:
+        """
+        F12 S3: provenance-bound RAW open-orders read. READ-ONLY.
+
+        `get_open_orders` is unchanged; this is a separate method.
+
+        PROVENANCE FIRST. Before any request: this client must have resolved
+        to PAPER (`is_paper is True`), and the journal fingerprint of its
+        VERIFIED account identity (captured by the health check, not supplied
+        by the caller) must equal `expected_account_fingerprint` (the journal
+        writer's fingerprint, supplied by the caller from journal facts).
+        Any mismatch raises InventoryProvenanceError and nothing is read.
+
+        REQUEST: status=open, limit=500, nested=true, direction=desc, sent via
+        the SDK's own raw GET with the same params dict `get_orders` builds,
+        so venue field presence and string numerics are preserved (the typed
+        model would default `order_class`).
+
+        NOT A COMPLETENESS CLAIM. The result carries its count; it never
+        states that the listing is complete. Fewer than 500 rows -- including
+        zero -- is not evidence that every open order was enumerated.
+
+        TRANSPORT RETRY. The single idempotent GET runs under `_with_retry`
+        like every other read here: transient failures are retried within
+        the configured attempt bound, a permanent status fails fast, and an
+        exhausted read propagates. This is transport recovery for ONE logical
+        read. It is distinct from the snapshot bracket's single re-read,
+        which compares two SUCCESSFUL observations and never recovers a
+        failed request.
+
+        JOURNAL BOUNDARY. The fingerprint comes from the standard-library
+        leaf `core.journal_identity` (the one derivation the journal itself
+        delegates to), so this broker-facing module never reaches the
+        journal writer, record or order-intent layers. The verified identity
+        is the one cached by the health check; no broker lookup is made.
+
+        Raises:
+            InventoryProvenanceError: mode or account mismatch (no read).
+            InventoryReadError: the response is not a list of JSON objects.
+            Exceptions from the SDK/transport propagate unchanged.
+        """
+        from core.journal_identity import JournalMode, fingerprint_digest
+
+        if type(expected_account_fingerprint) is not str \
+                or not expected_account_fingerprint.strip():
+            raise InventoryProvenanceError(
+                "expected account fingerprint is missing; refusing to read")
+        if self.is_paper is not True:
+            raise InventoryProvenanceError(
+                "client is not resolved to PAPER; refusing to read")
+        account_id = self.account_identity()
+        if type(account_id) is not str or not account_id.strip() \
+                or fingerprint_digest(JournalMode.PAPER, account_id) \
+                != expected_account_fingerprint:
+            raise InventoryProvenanceError(
+                "verified account does not match the expected fingerprint; "
+                "refusing to read")
+
+        request = GetOrdersRequest(
+            status=QueryOrderStatus.OPEN,
+            limit=self.COMPLETE_INVENTORY_LIMIT,
+            nested=True,
+            direction=Sort.DESC,
+        )
+        params = request.to_request_fields()
+        self._rate_limit()
+        raw = self._with_retry(self._trading.get, "/orders", params)
+        if not isinstance(raw, list) or not all(isinstance(o, dict) for o in raw):
+            raise InventoryReadError(
+                "open-orders response is not a list of JSON objects")
+        query = tuple(sorted(
+            (k, getattr(v, "value", v)) for k, v in params.items()))
+        return RawOpenOrdersRead(orders=tuple(dict(o) for o in raw),
+                                 query=query, count=len(raw))
 
     @staticmethod
     def _broker_error_code(exc: BaseException) -> Optional[int]:

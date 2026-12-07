@@ -186,6 +186,16 @@ def _validate_max_bars_without_data(value: object) -> int:
 #: the mutation runtime under it.
 RISK_WORKER_STOP_TIMEOUT_SECONDS: float = 5.0
 
+#: F12 S3 / owner P1: failed-start tracker cleanup is BOUNDED. At most this
+#: many `tracker.stop(timeout)` confirmation attempts, each waiting at most
+#: the per-attempt bound, all inside ONE budget fixed at the first attempt
+#: (never reset). Each attempt blocks on the tracker's own confirmation
+#: wait -- there is no sleep and no busy loop. Unconfirmed after the last
+#: attempt -> terminal OPERATOR_HOLD with the runtime and journal retained.
+STARTUP_TRACKER_STOP_ATTEMPTS: int = 3
+STARTUP_TRACKER_STOP_ATTEMPT_SECONDS: float = 10.0
+STARTUP_TRACKER_STOP_BUDGET_SECONDS: float = 30.0
+
 
 class WorkerNotQuiescentError(RuntimeError):
     """
@@ -772,8 +782,248 @@ class Orchestrator:
             self._declare_liquidation_policy()
             self._startup_components()
         except BaseException:
+            # F12 S3: stop the position tracker (and any WebSocket thread it
+            # started) BEFORE the runtime is released -- the same order as
+            # shutdown's teardown (tracker, then worker, then runtime).
+            # `run_live` does not call `shutdown()` on a startup failure, so
+            # nothing else would stop it. Never raises.
+            #
+            # OWNER P1: the runtime is released ONLY when the tracker's
+            # termination is CONFIRMED. Otherwise cleanup stays incomplete:
+            # a terminal OPERATOR_HOLD is latched with the runtime, journal
+            # and (via `run_live` / `main.run_live_process`) the PID marker
+            # retained, and `cleanup_confirmed()` stays False. The original
+            # exception is re-raised either way.
+            tracker_stop = self._stop_tracker_on_failed_start()
+            if not tracker_stop["confirmed"]:
+                # Latches the hold before any interruptible call and never
+                # raises deliberately: an interruption of the hold
+                # transition is recorded in the hold (H-5), and the ORIGINAL
+                # failure is re-raised so `run_live` parks in the terminal
+                # hold wait with runtime, journal and PID still owned.
+                self._hold_failed_start(tracker_stop)
+                raise
             self._release_mutation_runtime()
             raise
+
+    def _stop_tracker_on_failed_start(self) -> dict:
+        """
+        F12 S3 / owner P1: stop a tracker built during a FAILED startup and
+        report whether its termination is CONFIRMED.
+
+        `PositionTracker.stop(timeout)` records the stop (no SDK run can be
+        admitted and no in-progress `start()` can launch a worker after
+        it), cancels an admitted run, then WAITS -- bounded -- for the
+        worker's final STOPPED transition and JOINS the thread. It returns
+        only when termination is confirmed and raises otherwise
+        (`TrackerStopError`). It is called up to
+        `STARTUP_TRACKER_STOP_ATTEMPTS` times, each bounded by
+        `STARTUP_TRACKER_STOP_ATTEMPT_SECONDS` and all within ONE
+        `STARTUP_TRACKER_STOP_BUDGET_SECONDS` budget fixed at the first
+        attempt; a repeated `stop()` re-checks. No broker action is taken.
+
+        Returns `{"confirmed": bool, "attempts": [...], "budget_seconds":
+        float}`, each attempt recording the timeout requested and the
+        outcome. No tracker (never built) is confirmed. Never raises: an
+        exception is already in flight and must stay the reported cause. An
+        interrupt during an attempt is recorded and ends the attempts,
+        unconfirmed.
+        """
+        tracker = getattr(self, "tracker", None)
+        result = {"confirmed": tracker is None, "attempts": [],
+                  "budget_seconds": float(STARTUP_TRACKER_STOP_BUDGET_SECONDS)}
+        if tracker is None:
+            return result
+        deadline = time.monotonic() + float(STARTUP_TRACKER_STOP_BUDGET_SECONDS)
+        for _ in range(max(1, int(STARTUP_TRACKER_STOP_ATTEMPTS))):
+            remaining = deadline - time.monotonic()
+            if result["attempts"] and remaining <= 0:
+                break
+            timeout = max(0.0, min(float(STARTUP_TRACKER_STOP_ATTEMPT_SECONDS),
+                                   remaining))
+            attempt = {"timeout_seconds": timeout}
+            result["attempts"].append(attempt)
+            try:
+                tracker.stop(timeout=timeout)
+            except Exception as exc:
+                attempt["outcome"] = "%s: %s" % (type(exc).__name__, exc)
+                logger.error(
+                    "startup failed; position tracker stop attempt %d/%d "
+                    "(timeout %.1fs) not confirmed (%s: %s)",
+                    len(result["attempts"]), STARTUP_TRACKER_STOP_ATTEMPTS,
+                    timeout, type(exc).__name__, exc)
+                continue
+            except BaseException as interrupt:
+                attempt["outcome"] = "interrupted: %s" % type(
+                    interrupt).__name__
+                break
+            attempt["outcome"] = "confirmed"
+            result["confirmed"] = True
+            break
+        return result
+
+    def _hold_failed_start(self, tracker_stop: dict) -> None:
+        """
+        OWNER P1: a FAILED startup whose position tracker could not be
+        confirmed terminated. Cleanup is INCOMPLETE and stays so.
+
+        LATCH FIRST, THEN THE INTERRUPTIBLE WORK. The refusal/hold state is
+        established by plain attribute stores BEFORE any call that can be
+        interrupted -- no logging, no locks, no method call:
+          * the hold record, with `runtime_retained`, as `_shutdown_hold`,
+            and `_shutdown_last_refusal = "OperatorHold"`;
+          * the pre-created ordinary admission signal's `closing = True`
+            (the same one-way store `request_shutdown()` and the step-1
+            closure make; every admission of the executor refuses from
+            here on).
+        `_shutdown_requested` itself is NOT written here: by established
+        invariant it is set only by `request_shutdown()` and `shutdown()`
+        (pinned by test_d8a_shutdown_retry.py::test_c2), so it is set by
+        obligation 1 below. If that call is the interrupted one the flag
+        may stay False; nothing on this path consults it for admission
+        (startup failed before any trading loop or bar subscription), and
+        the hold, the closed signal and the step-1 closure still refuse.
+        From that point `shutdown_state` is OPERATOR_HOLD, `shutdown()`
+        returns OPERATOR_HOLD without tearing anything down,
+        `cleanup_confirmed()` is False, and nothing on this path releases
+        the runtime -- whatever happens next. The mutation runtime and
+        journal stay owned, so `main.run_live_process` keeps the PID marker.
+
+        THEN EVERY CONTAINMENT OBLIGATION RUNS, EACH GUARDED, NONE SKIPPED
+        because an earlier one was interrupted. Each outcome is recorded in
+        `hold["obligations"]` ("done" / "interrupted:<type>" / the result):
+          1. `request_shutdown()` (sets the admission flag; idempotent);
+          2. admission closure: the existing step-1 closure (ordinary
+             signal, liquidation admission, executor gate; an unproven
+             closure revokes). If it is interrupted, the latched closure
+             record is marked unproven and -- exactly as shutdown's step-1
+             interrupt path does -- the revoke-independent closures and
+             the revocation are attempted, each guarded;
+          3. risk-off worker containment: the existing `_stop_risk_worker()`
+             quiescence barrier; an interruption records it NOT quiescent;
+          4. `_enter_operator_hold(hold)` (re-latches the same record and
+             logs it); if interrupted, the hold stays latched and the
+             report is logged here instead.
+        A terminal hold is therefore never marked while an obligation is
+        silently skipped: every obligation is attempted and its outcome --
+        including an interruption -- is recorded and visible in
+        `operator_hold_report()`. An obligation that could not be completed
+        is ENFORCED by the hold itself: the runtime is never released, so a
+        not-quiescent worker or an unproven closure keeps the journal owned,
+        exactly like the existing release refusals.
+
+        AN INTERRUPTION DURING THIS TRANSITION IS RECORDED, NOT PROPAGATED
+        (H-5: on the terminal-hold path the hold takes priority over
+        re-raising). Under P1 the PROCESS itself must stay up: an exception
+        escaping `run_live_process` would end it, and the OS would then
+        drop the journal's exclusive `flock` -- a retained PID marker naming
+        a dead process is stale, not owned. So each interruption is recorded
+        (`transition_interrupts`, and the interrupted obligation as
+        "interrupted:<type>"), every remaining obligation is still
+        attempted, and this returns normally; the caller re-raises the
+        ORIGINAL startup failure and `run_live` enters the terminal hold
+        wait (`_operator_hold_wait`, which never returns and absorbs every
+        later interruption, D-2). No obligation is retried: the hold is a
+        terminal ownership hold, not a cleanup retry loop.
+        `incomplete_obligations` lists every obligation not completed --
+        interrupted, still pending, an admission closure whose result is
+        not "closed", or a worker not proven quiescent -- so the record
+        never claims closure or quiescence merely because the hold latched.
+
+        The position tracker holds no broker-mutation capability (a
+        read-only feed whose fill nudge only wakes the risk-off worker). The
+        hold is the P1 ownership boundary -- a live thread this process
+        cannot confirm stopped -- not a claim that the tracker can mutate.
+        No protection is claimed against an asynchronous interruption
+        landing between the latch stores themselves, before this method is
+        entered, or a second interruption landing inside one of the
+        recording handlers below (it would leave this method early with the
+        hold latched and the remaining obligations recorded "pending";
+        `run_live` still parks on any exception once a hold is latched).
+        """
+        # --- 1. LATCH: plain stores only; nothing here can be patched out.
+        hold = {"reason": "startup_tracker_stop_unconfirmed",
+                "phase": "startup", "tracker_stop": tracker_stop,
+                "closure": {"result": "pending", "phase": "startup_hold"},
+                "obligations": {"request_shutdown": "pending",
+                                "admission_closure": "pending",
+                                "risk_worker_containment": "pending",
+                                "hold_entry_report": "pending"},
+                "risk_worker_quiescent": None,
+                "transition_interrupts": [],
+                "secondary_interrupts": [],
+                "runtime_retained": (
+                    self.__dict__.get("_mutation_runtime") is not None)}
+        self._shutdown_hold = hold
+        self._shutdown_last_refusal = "OperatorHold"
+        sig = self.__dict__.get("_ordinary_admission_signal")
+        if sig is not None:
+            sig.closing = True
+        obligations = hold["obligations"]
+
+        def interrupted(name, exc):
+            obligations[name] = "interrupted:%s" % type(exc).__name__
+            hold["transition_interrupts"].append(
+                "%s:%s" % (name, type(exc).__name__))
+
+        # --- 2. OBLIGATIONS, each guarded; none skipped.
+        try:
+            self.request_shutdown()
+            obligations["request_shutdown"] = "done"
+        except BaseException as exc:
+            interrupted("request_shutdown", exc)
+
+        try:
+            hold["closure"] = self._close_ordinary_admission_step1()
+            obligations["admission_closure"] = hold["closure"].get("result")
+        except BaseException as exc:
+            interrupted("admission_closure", exc)
+            record = self.__dict__.get("_shutdown_admission_closure")
+            if record is None:
+                record = {"result": "unproven", "phase": "before_record",
+                          "exception": None, "authority": None}
+                self._shutdown_admission_closure = record
+            record["result"] = "unproven"
+            if record.get("exception") is None:
+                record["exception"] = type(exc).__name__
+            hold["closure"] = record
+            try:
+                self._ensure_admission_closed(record)
+            except BaseException as second:
+                hold["secondary_interrupts"].append(type(second).__name__)
+            try:
+                self._ensure_revoked(record)
+            except BaseException as second:
+                record["authority"] = "revoke_interrupted:%s" % type(
+                    second).__name__
+                hold["secondary_interrupts"].append(type(second).__name__)
+
+        try:
+            quiescent = self._stop_risk_worker()
+            hold["risk_worker_quiescent"] = quiescent
+            obligations["risk_worker_containment"] = (
+                "quiescent" if quiescent else "not_quiescent")
+        except BaseException as exc:
+            hold["risk_worker_quiescent"] = False
+            interrupted("risk_worker_containment", exc)
+
+        try:
+            self._enter_operator_hold(hold)
+            obligations["hold_entry_report"] = "done"
+        except BaseException as exc:
+            interrupted("hold_entry_report", exc)
+            # The latch above still stands; re-assert it and report it.
+            self._shutdown_hold = hold
+            self._shutdown_last_refusal = "OperatorHold"
+            try:
+                self._log_hold(hold)
+            except BaseException as second:
+                hold["secondary_interrupts"].append(type(second).__name__)
+
+        # --- 3. RECORD what is incomplete; never propagate (H-5).
+        hold["incomplete_obligations"] = [
+            name for name, outcome in obligations.items()
+            if outcome not in ("done", "closed", "quiescent")]
 
     def _assess_acknowledged_orders(self) -> None:
         """
@@ -1042,10 +1292,21 @@ class Orchestrator:
         # 6. Wire strategy to current HMM regime map
         self.strategy.initialize(self.hmm.regime_info)
 
-        # 7. Position tracker startup + reconcile
-        self.tracker.start()
+        # 7. Position tracker: REQUIRED REST reads FIRST, then the stream
+        # (F12 S3). `sync()` and `reconcile()` raise `PositionReadError` on a
+        # failed or malformed account/position read and publish nothing, so
+        # startup refuses here -- through `_startup`'s guard, which stops the
+        # tracker and releases the runtime -- instead of continuing over an
+        # empty or partial view. A genuine empty account is success. Read
+        # success is NOT trading permission: it grants no authority and the
+        # gates below and in `_startup` are unchanged. `start()` repeats its
+        # own required sync and only then launches the WebSocket; it raises
+        # `TrackerStartError` -- refusing startup through the same guard --
+        # when the supported stream mechanism is unavailable (owner P2: no
+        # REST-only success) or no worker could be launched.
         self.tracker.sync()
         self.tracker.reconcile()
+        self.tracker.start()
 
         # 8. Restore last session snapshot (populates live counters)
         self._restore_snapshot()
@@ -1720,8 +1981,57 @@ class Orchestrator:
 
         try:
             self._startup()
-        except RuntimeError as exc:
-            logger.critical("Startup failed: %s", exc)
+        except BaseException as exc:
+            # OWNER P1: a startup failure that latched a terminal OPERATOR
+            # HOLD (the tracker could not be confirmed stopped) never
+            # returns: like `complete_shutdown` (H-5), it waits in the hold,
+            # so the PROCESS stays up and the runtime, journal (its
+            # exclusive lock) and PID marker stay owned by it until it is
+            # terminated. This applies whatever exception reached here once
+            # a hold is latched -- the original failure, or an interruption
+            # that escaped the hold transition: on the terminal-hold path
+            # the hold takes priority over re-raising. Interruptions during
+            # the transition were recorded in the hold by
+            # `_hold_failed_start`. Otherwise unchanged: the failure is
+            # re-raised.
+            hold = self.__dict__.get("_shutdown_hold")
+            if hold is not None:
+                try:
+                    hold.setdefault("startup_exception", type(exc).__name__)
+                    if isinstance(exc, RuntimeError):
+                        logger.critical("Startup failed: %s", exc)
+                    logger.critical(
+                        "STARTUP FAILED INTO OPERATOR HOLD for session %s: "
+                        "%s: %s. Cleanup is NOT confirmed; the process, "
+                        "journal and PID marker stay owned; terminate the "
+                        "process to end the hold.",
+                        getattr(self, "session_id", "?"),
+                        type(exc).__name__, exc)
+                except BaseException as interrupt:
+                    self._record_hold_interrupt(interrupt)
+                while True:
+                    # H-5, as in `complete_shutdown`: an interruption that
+                    # escapes the hold wait (e.g. during its setup, before
+                    # its own handler) is recorded, not propagated, and the
+                    # wait is re-entered -- ownership retained. Recording,
+                    # reporting and the paced re-entry are each guarded so
+                    # they cannot open a further escape; the pause keeps a
+                    # repeated escape from becoming a busy loop.
+                    try:
+                        self._operator_hold_wait()
+                    except BaseException as interrupt:
+                        try:
+                            hold.setdefault("absorbed_by_cleanup_owner",
+                                            []).append(type(interrupt).__name__)
+                            self._log_hold(hold)
+                        except BaseException:
+                            pass
+                        try:
+                            time.sleep(SHUTDOWN_HOLD_STATUS_LOG_INTERVAL_SECONDS)
+                        except BaseException:
+                            pass
+            if isinstance(exc, RuntimeError):
+                logger.critical("Startup failed: %s", exc)
             raise
 
         # FROM HERE THE SYSTEM IS RUNNING, AND CLEANUP HAS EXACTLY ONE OWNER:
@@ -2956,8 +3266,11 @@ class Orchestrator:
 
         True when shutdown COMPLETED, or when shutdown was never begun and
         no mutation runtime is held -- the startup-failure path, where
-        `_startup` releases its own runtime before re-raising. False for
-        every refused, incomplete or in-progress state.
+        `_startup` releases its own runtime before re-raising, which it does
+        only after the position tracker was CONFIRMED stopped. False for
+        every refused, incomplete or in-progress state, and for the
+        OPERATOR_HOLD a startup failure latches when the tracker could not
+        be confirmed stopped (owner P1).
         """
         state = self.shutdown_state
         if state is ShutdownState.COMPLETE:
@@ -3084,9 +3397,11 @@ class Orchestrator:
         COMPONENT RETRY IS JUSTIFIED BY THEIR ACTUAL STOPS: market data's
         `unsubscribe_all` clears each stream in a `finally` and is a no-op
         when nothing is left; the dashboard's `stop` clears a flag, stops
-        the live display and joins with a timeout; the tracker's `stop` sets
-        an event, stops its stream (errors caught) and logs a snapshot. None
-        leaves a state a second call would corrupt.
+        the live display and joins with a timeout; the tracker's `stop`
+        records the stop, cancels an admitted stream run, and returns only
+        once its worker is CONFIRMED terminated (bounded wait and join),
+        raising `TrackerStopError` otherwise -- a repeated call re-checks.
+        None leaves a state a second call would corrupt.
 
         OVERLAPPING CALLS DO NOT RUN TWICE. The attempt lock is taken
         WITHOUT blocking, so a competing or reentrant call returns

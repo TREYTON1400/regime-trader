@@ -326,7 +326,9 @@ class TestSiteCensus:
         # TWENTY-TWO SINCE F17 S1 STAGE 1: exactly one more bounded READ,
         # named below. `test_16` still proves no mutation reaches the
         # retrying helper, and the `_mutate_once` count above is unmoved.
-        assert len(c["_with_retry"]) == 22, c["_with_retry"]
+        # TWENTY-THREE SINCE F12 S3: exactly one more bounded READ, named
+        # below; `test_16` still proves no mutation reaches the helper.
+        assert len(c["_with_retry"]) == 23, c["_with_retry"]
         # F17 S1 STAGE 1 (owner-authorised option (a), 2026-11-01): the 22nd
         # site is exactly ONE bounded READ -- the additive
         # `lookup_order_evidence_by_client_order_id`, wrapping
@@ -349,6 +351,13 @@ class TestSiteCensus:
         assert _sites["lookup_order_by_client_order_id"] == [
             "get_order_by_client_id"], _sites
         assert "get_order_by_client_id" not in MUTATION_METHODS
+        # F12 S3 (owner-authorised boundary-preserving correction,
+        # 2026-12-02): 23 -- the 23rd site is exactly ONE bounded READ, the
+        # additive raw inventory read `get_open_orders_complete`, wrapping the
+        # SDK's raw `get` (GET /orders). Named here so the count increase
+        # cannot hide any other new retry use; the zero-mutation half is unmoved.
+        assert _sites["get_open_orders_complete"] == ["get"], _sites
+        assert "get" not in MUTATION_METHODS
 
     def test_20_submit_order_sites_all_use_the_mutation_path(self):
         submits = [r for r in _census()["_mutate_once"] if r[2] == "submit_order"]

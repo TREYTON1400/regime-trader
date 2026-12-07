@@ -979,18 +979,24 @@ class TestB7BoundaryResolved:
         # The domain direction must NOT appear in the executor.
         assert "canonicalize_symbol(" not in code
 
-    def test_53d_symbol_policy_has_exactly_three_consumers(self):
+    def test_53d_symbol_policy_has_exactly_four_consumers(self):
         """
-        FLIPPED BY R2-B7. One authority, three boundaries -- and no fourth,
-        so a future consumer is a deliberate decision rather than drift.
+        FLIPPED BY R2-B7. One authority, and an exact set of boundaries -- so
+        a future consumer is a deliberate decision rather than drift.
+
+        FOUR SINCE F12 S3 (owner-authorised, D5; renamed one-to-one from
+        `test_53d_symbol_policy_has_exactly_three_consumers`):
+        `portfolio_snapshot` canonicalises broker symbols in open-order and
+        position reads through the shared `canonicalize_symbol`, so the
+        conversion keeps one authority. No fifth consumer is authorised.
         """
         import pathlib
         root = pathlib.Path(__file__).resolve().parent.parent / "core"
         consumers = sorted(p.name for p in root.glob("*.py")
                            if "symbol_policy" in p.read_text()
                            and p.name != "symbol_policy.py")
-        assert consumers == ["order_executor.py", "position_tracker.py",
-                             "risk_manager.py"], consumers
+        assert consumers == ["order_executor.py", "portfolio_snapshot.py",
+                             "position_tracker.py", "risk_manager.py"], consumers
 
     def test_53c_b7_is_documented_as_complete(self):
         arch = _read("docs/ARCHITECTURE.md")

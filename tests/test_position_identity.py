@@ -297,10 +297,39 @@ class TestPositionIngest:
             "broker_symbol"].default == ""
 
     def test_14c_unusable_broker_symbol_is_skipped_not_crashed(self):
-        t = tracker([FakeBrokerPosition("SPY", qty=1.0),
-                     FakeBrokerPosition("", qty=1.0)])
+        """
+        F12 S3 -- CORRECTED EXPECTATION (node name kept for traceability).
+
+        An empty broker symbol cannot name an instrument, so the mixed
+        response is a MALFORMED READ: `sync()` must raise PositionReadError
+        and publish NOTHING. It must not skip the row and continue: that
+        silently erased the holding the row represented (or, on a cold
+        start, made a partial view look complete). The tracker below holds
+        real prior state, which is preserved exactly -- account figures,
+        high-water marks, holdings and their trade identity.
+        """
+        from core.position_tracker import PositionReadError
+
+        t = tracker([FakeBrokerPosition("SPY", qty=5.0, market_value=2_500.0),
+                     FakeBrokerPosition("QQQ", qty=2.0, market_value=800.0)])
         t.sync()
-        assert list(t.get_weights()) == ["SPY"]
+
+        def full_state():
+            with t._lock:
+                return (t._equity, t._cash, t._buying_power, t._peak_equity,
+                        t._daily_start_equity, t._weekly_start_equity,
+                        {k: (p.qty, p.weight, p.trade_id, p.broker_symbol)
+                         for k, p in t._positions.items()})
+        before = full_state()
+        assert set(before[6]) == {"SPY", "QQQ"} and before[0] == 100_000.0
+
+        t._client._positions = [FakeBrokerPosition("SPY", qty=1.0),
+                                FakeBrokerPosition("", qty=1.0)]
+        t._client.get_account = lambda: SimpleNamespace(
+            equity=250_000.0, cash=1.0, buying_power=1.0)
+        with pytest.raises(PositionReadError, match="blank"):
+            t.sync()
+        assert full_state() == before             # no partial publication
 
 
 # ===========================================================================

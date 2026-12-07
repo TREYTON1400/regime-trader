@@ -114,6 +114,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple, Optional, Tuple
 
+from core.journal_identity import JournalMode
 from core.order_intent import (
     CLIENT_ORDER_ID_SCHEMA,
     IntentKind,
@@ -559,11 +560,11 @@ class JournalTimeInForce(Enum):
     GTC = "gtc"
 
 
-class JournalMode(Enum):
-    """Trading destination a journal is bound to."""
-
-    PAPER = "paper"
-    LIVE = "live"
+#: `JournalMode` is defined in the standard-library-only leaf
+#: `core.journal_identity` (F12 S3) and re-exported here as the SAME object,
+#: so `from core.mutation_journal_record import JournalMode` is unchanged and
+#: every `_require_member` / `_enum_from_value` identity check still holds.
+#: Imported at the top of this module.
 
 
 # ---------------------------------------------------------------------------

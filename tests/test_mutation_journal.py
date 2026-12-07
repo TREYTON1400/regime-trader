@@ -190,11 +190,16 @@ class TestFingerprint:
         A: the exact digest, so an accidental change to the domain
         separator or input order is caught rather than merely 'different'.
         """
-        import hashlib
-        expected = hashlib.sha256(
-            f"{FINGERPRINT_DOMAIN}|paper|{ACCOUNT_A}".encode("utf-8")
-        ).hexdigest()[:FINGERPRINT_HEX_LENGTH]
-        assert account_fingerprint(JournalMode.PAPER, ACCOUNT_A) == expected
+        # F12 S3: a LITERAL golden vector, independent of the imported
+        # constants, so moving the derivation into `core.journal_identity`
+        # cannot silently change persisted bytes. sha256 of UTF-8
+        # "regime-trader/mutation-journal/v1|paper|<ACCOUNT_A>", 32 hex.
+        assert FINGERPRINT_DOMAIN == "regime-trader/mutation-journal/v1"
+        assert FINGERPRINT_HEX_LENGTH == 32
+        assert account_fingerprint(JournalMode.PAPER, ACCOUNT_A) == \
+            "6b1427950c338cb217c17b21454bb4df"
+        assert account_fingerprint(JournalMode.LIVE, ACCOUNT_A) == \
+            "18081c6a1d7bd68f8f77a5bd0e99dd72"
 
     def test_03_different_accounts_differ(self):
         """B"""
@@ -228,16 +233,22 @@ class TestFingerprint:
         assert ACCOUNT_A not in fp
         assert ACCOUNT_A.replace("-", "") not in fp
 
-    def test_08_python_hash_is_not_used(self):
+    # F12 S3: the digest now lives in `core.journal_identity`; both checks
+    # cover that leaf as well as this module so neither becomes vacuous.
+    @pytest.mark.parametrize("module", ["journal_identity", "mutation_journal"])
+    def test_08_python_hash_is_not_used(self, module):
         """Builtin hash() is randomised per process by PYTHONHASHSEED."""
-        src = (_repo_root() / "core" / "mutation_journal.py").read_text()
+        src = (_repo_root() / "core" / f"{module}.py").read_text()
         import ast
-        for node in ast.walk(ast.parse(src)):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)]
+        assert calls, "positive control: the module makes calls"
+        for node in calls:
+            if isinstance(node.func, ast.Name):
                 assert node.func.id != "hash"
 
-    def test_09_no_random_salt(self):
-        src = (_repo_root() / "core" / "mutation_journal.py").read_text()
+    @pytest.mark.parametrize("module", ["journal_identity", "mutation_journal"])
+    def test_09_no_random_salt(self, module):
+        src = (_repo_root() / "core" / f"{module}.py").read_text()
         import ast
         imported = set()
         for n in ast.walk(ast.parse(src)):
@@ -245,8 +256,53 @@ class TestFingerprint:
                 imported.update(a.name.split(".")[0] for a in n.names)
             elif isinstance(n, ast.ImportFrom) and n.module:
                 imported.add(n.module.split(".")[0])
+        assert "hashlib" in imported or module == "mutation_journal"
         assert "random" not in imported
         assert "secrets" not in imported
+        assert "os" not in imported or module == "mutation_journal"
+
+    def test_09b_digest_has_one_home(self):
+        """The fingerprint material is built only in the leaf."""
+        import ast
+        for module in ("mutation_journal", "mutation_journal_record",
+                       "alpaca_client", "portfolio_snapshot"):
+            src = (_repo_root() / "core" / f"{module}.py").read_text()
+            assert "FINGERPRINT_DOMAIN}|" not in src, module
+        leaf = (_repo_root() / "core" / "journal_identity.py").read_text()
+        assert leaf.count("FINGERPRINT_DOMAIN}|") == 1
+        fn = next(n for n in ast.walk(ast.parse(
+            (_repo_root() / "core" / "mutation_journal.py").read_text()))
+            if isinstance(n, ast.FunctionDef) and n.name == "account_fingerprint")
+        called = {n.func.id for n in ast.walk(fn)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        assert "fingerprint_digest" in called
+
+    def test_09c_enum_identity_through_every_import_path(self):
+        import core.journal_identity as leaf
+        import core.mutation_journal_record as rec
+        assert JournalMode is mj.JournalMode is rec.JournalMode is leaf.JournalMode
+        assert mj.FINGERPRINT_DOMAIN is leaf.FINGERPRINT_DOMAIN
+        assert mj.FINGERPRINT_HEX_LENGTH == leaf.FINGERPRINT_HEX_LENGTH
+        assert rec._FINGERPRINT_HEX_LENGTH == leaf.FINGERPRINT_HEX_LENGTH
+        assert [m.value for m in JournalMode] == ["paper", "live"]
+        assert "JournalMode" in mj.__all__ and "JournalMode" in rec.__all__
+        assert {"FINGERPRINT_DOMAIN", "FINGERPRINT_HEX_LENGTH",
+                "account_fingerprint"} <= set(mj.__all__)
+
+    @pytest.mark.parametrize("bad", [None, "paper", "PAPER", 0, True])
+    def test_09d_invalid_mode_is_refused_with_the_existing_error(self, bad):
+        with pytest.raises(MutationJournalError,
+                           match="mode must be a JournalMode member, got"):
+            account_fingerprint(bad, ACCOUNT_A)
+
+    def test_09e_mode_is_validated_before_account(self):
+        with pytest.raises(MutationJournalError, match="mode must be a JournalMode"):
+            account_fingerprint("paper", None)
+
+    def test_09f_account_whitespace_is_hashed_not_trimmed(self):
+        padded = account_fingerprint(JournalMode.PAPER, f" {ACCOUNT_A} ")
+        assert padded == "76237fd6fb03b34893c04f071ee45fd2"
+        assert padded != account_fingerprint(JournalMode.PAPER, ACCOUNT_A)
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +331,9 @@ class TestHeader:
             assert h["mode"] == "paper"
             assert h["account_fingerprint"] == account_fingerprint(
                 JournalMode.PAPER, ACCOUNT_A)
+            # F12 S3: persisted bytes bound to the literal golden vector.
+            assert h["account_fingerprint"] == "6b1427950c338cb217c17b21454bb4df"
+            assert w.fingerprint == "6b1427950c338cb217c17b21454bb4df"
             assert h["seq"] == HEADER_SEQ == 1
         finally:
             w.close()
@@ -1583,10 +1642,24 @@ class TestApiAndWiring:
         assert consumers("submission_observation_command") == set(), \
             sorted(consumers("submission_observation_command"))
 
+        # F12 S3 (owner-authorised, D4): the pure `journal_identity` leaf is
+        # an approved dependency of the writer and record modules, so it is
+        # the ONE module admitted to this exact reach set. It must itself
+        # reach no project module, and its consumers are pinned exactly:
+        # the two journal modules that re-export/delegate to it, plus the
+        # two read-only S3 modules that derive a fingerprint without the
+        # journal layer. No new writer or record importer is admitted.
+        assert graph["journal_identity"] == set(), sorted(graph["journal_identity"])
+        assert _reachable(graph, "journal_identity") == set()
+        assert consumers("journal_identity") == {
+            "mutation_journal", "mutation_journal_record",
+            "alpaca_client", "portfolio_snapshot"}, \
+            sorted(consumers("journal_identity"))
         for module in ("mutation_journal_replay", "mutation_journal_session"):
             reach = _reachable(graph, module)
             assert reach <= {"mutation_journal", "mutation_journal_replay",
-                             "mutation_journal_record", "order_intent"}, \
+                             "mutation_journal_record", "order_intent",
+                             "journal_identity"}, \
                 (module, sorted(reach))
 
     #: F17-5 gave these two the identity, and only these two.

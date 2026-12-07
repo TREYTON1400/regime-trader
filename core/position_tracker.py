@@ -8,8 +8,12 @@ Combines:
   3. Integration with CircuitBreaker for drawdown monitoring
 """
 
+import asyncio
+import inspect
 import logging
+import math
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -27,6 +31,92 @@ import pandas as pd
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
+
+
+class PositionReadError(RuntimeError):
+    """
+    F12 S3: a REQUIRED account or position read failed, or returned a
+    malformed result. Raised by `PositionTracker.sync()`, `.reconcile()` and
+    `.start()`; NOTHING was published when it is raised.
+
+    It replaces the former log-and-return behaviour, which let a failed read
+    look like success: `sync()` had already published account metrics, and
+    `reconcile()` returned an empty report indistinguishable from a clean
+    comparison. A genuine empty position list is NOT an error.
+
+    A position row whose symbol cannot name an instrument (missing, not a
+    string, empty, whitespace-only or whitespace-padded) is a malformed
+    row: it fails the whole read rather than being skipped.
+    """
+
+
+class TrackerStopError(RuntimeError):
+    """
+    F12 S3: `PositionTracker.stop()` could NOT confirm that the WebSocket
+    worker is quiescent (stopped state reached AND thread no longer alive)
+    within its bound, or could not deliver a stop to an admitted run.
+
+    Raised instead of logged, so no caller can mistake an unconfirmed stop
+    for a completed one. The stop request itself stays recorded: the worker
+    can never be ADMITTED to a new SDK run afterwards, `start()` refuses
+    from then on (no same-instance restart), and `stop()` is safe to call
+    again to re-check.
+    """
+
+
+class TrackerStartError(RuntimeError):
+    """
+    F12 S3: `PositionTracker.start()` REFUSED or could not launch the
+    WebSocket worker. When it is raised, no worker thread is running for
+    this call and none will be launched by it.
+
+    Raised for: a stop already recorded (same-instance restart is not
+    supported -- construct a new tracker); another `start()` in progress;
+    a worker already launched for this instance; a stop recorded while this
+    start was in progress; the required SDK stream mechanism being
+    unavailable (owner P2: startup refuses rather than reporting a
+    REST-only success -- a one-time REST sync is not ongoing monitoring);
+    or `Thread.start()` failing.
+    """
+
+
+# F12 S3 -- WebSocket worker lifecycle. Every transition happens under
+# `PositionTracker._lock` and is announced on `_ws_cond`.
+#
+# START IS RESERVED, THEN LAUNCHED (owner P2 correction). `start()` takes a
+# reservation under the lock BEFORE its REST sync (`_ws_start_inflight`),
+# so a concurrent start is refused instead of racing; it launches -- the
+# thread is published AND started inside one critical section -- only if
+# no stop has been recorded meanwhile. The stop record is `_stop_event`,
+# which is NEVER cleared: a stop that wins at any point before the launch
+# leaves the tracker IDLE with no worker, and every later `start()` is
+# refused. At most one worker is ever launched per tracker instance.
+#
+#   IDLE --start() launch--> STARTING --admission--> RUNNING
+#                       ^   |                    |
+#                       |   |                    | SDK coroutine ends
+#                       |   |                    | (cancelled, failed,
+#                       +---|--------------------+  or returned)
+#                           |
+#                           +--> STOPPED   the worker's final statement:
+#                                stop seen before admission, SDK hook
+#                                missing, or reconnects exhausted
+#
+# ADMISSION IS ATOMIC. Inside the tracker-owned event loop the worker takes
+# the lock, refuses if a stop was requested, and otherwise publishes the
+# running loop and the task driving the SDK coroutine. A stop therefore
+# either precedes admission -- and no SDK run ever begins -- or finds a
+# running loop and a task it can cancel. There is no third interval.
+_WS_IDLE = "idle"
+_WS_STARTING = "starting"
+_WS_RUNNING = "running"
+_WS_STOPPED = "stopped"
+
+#: Default bound on `stop()` waiting for confirmed quiescence (seconds).
+_WS_STOP_TIMEOUT_SECONDS = 10.0
+#: Bound on the graceful websocket close after the SDK coroutine ends.
+_WS_CLOSE_TIMEOUT_SECONDS = 3.0
+
 
 @dataclass
 class Position:
@@ -213,6 +303,14 @@ class PositionTracker:
         self._ws_stream = None
         self._ws_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        # F12 S3 start/stop handshake (lifecycle diagram at module top).
+        self._ws_cond = threading.Condition(self._lock)
+        self._ws_state: str = _WS_IDLE
+        self._ws_loop = None   # tracker-owned loop of the ADMITTED run
+        self._ws_task = None   # task driving that run: the cancel target
+        #: A `start()` holds the reservation from before its REST sync until
+        #: it returns or raises; guarded by `_lock`.
+        self._ws_start_inflight: bool = False
 
     # ------------------------------------------------------------------
     # Startup / shutdown
@@ -220,9 +318,64 @@ class PositionTracker:
 
     def start(self) -> None:
         """
-        Perform initial REST sync then launch the WebSocket listener thread.
-        Safe to call multiple times (subsequent calls are no-ops if already running).
+        Required REST sync, then launch the WebSocket worker -- AT MOST ONCE
+        per tracker instance.
+
+        F12 S3 START CONTRACT (lifecycle notes at module top):
+          1. RESERVE under the lock, before any read. `TrackerStartError` if
+             a stop has been recorded (same-instance restart is refused;
+             construct a new tracker), if another `start()` is in progress,
+             or if a worker was already launched. Concurrent starts
+             therefore cannot create a second worker or overwrite the
+             worker reference.
+          2. REQUIRED `sync()`, outside the lock. If it raises
+             `PositionReadError` the exception propagates and nothing is
+             launched, so a failed read can never be followed by a running
+             stream over an empty or partial view.
+          3. Without API credentials the stream is not started (REST-only,
+             logged at warning) -- unchanged behaviour; see the evidence
+             package for this residual.
+          4. REQUIRED STREAM MECHANISM (owner P2): the SDK's `TradingStream`
+             must import and expose a coroutine `_run_forever`. Otherwise
+             `TrackerStartError`: startup refuses instead of reporting a
+             REST-only success.
+          5. LAUNCH under the lock: if a stop was recorded while steps 2-4
+             ran, nothing is launched and `TrackerStartError` is raised;
+             the stop is never erased. Otherwise the thread is published
+             and started in the SAME critical section, so `stop()` never
+             observes an unstarted thread. If `Thread.start()` raises, the
+             thread is unpublished and `TrackerStartError` is raised.
+        The reservation is released on every exit path.
+
+        Raises:
+            PositionReadError: the required initial read failed.
+            TrackerStartError: refused, or no worker could be launched.
         """
+        with self._lock:
+            if self._stop_event.is_set():
+                raise TrackerStartError(
+                    "refusing start: a stop has been recorded for this "
+                    "PositionTracker; same-instance restart is not supported "
+                    "(construct a new tracker)")
+            if self._ws_start_inflight:
+                raise TrackerStartError(
+                    "refusing start: another start() of this PositionTracker "
+                    "is in progress")
+            if self._ws_thread is not None:
+                raise TrackerStartError(
+                    "refusing start: the WebSocket worker of this "
+                    "PositionTracker was already launched")
+            self._ws_start_inflight = True
+            self._ws_cond.notify_all()
+        try:
+            self._start_reserved()
+        finally:
+            with self._lock:
+                self._ws_start_inflight = False
+                self._ws_cond.notify_all()
+
+    def _start_reserved(self) -> None:
+        """`start()` steps 2-5; runs only while the reservation is held."""
         self.sync()
 
         # Only start the WebSocket stream if credentials are present
@@ -234,26 +387,149 @@ class PositionTracker:
             )
             return
 
-        if self._ws_thread is not None and self._ws_thread.is_alive():
-            return
+        self._require_stream_mechanism()
+        thread = self._new_ws_thread()
+        with self._lock:
+            if self._stop_event.is_set():
+                raise TrackerStartError(
+                    "start abandoned: stop() was recorded while start() was "
+                    "in progress; no WebSocket worker was launched")
+            self._ws_thread = thread
+            self._ws_state = _WS_STARTING
+            try:
+                thread.start()
+            except Exception as exc:
+                # No thread exists: unpublish so nothing ever joins it.
+                self._ws_thread = None
+                self._ws_state = _WS_IDLE
+                self._ws_cond.notify_all()
+                raise TrackerStartError(
+                    "the WebSocket worker thread could not be started "
+                    "(%s: %s); no worker is running"
+                    % (type(exc).__name__, exc)) from exc
+            # A BaseException (an interrupt while `Thread.start` waits for
+            # the new thread) leaves the thread PUBLISHED: it may already be
+            # running, so confirming it stays `stop()`'s job.
+            self._ws_cond.notify_all()
+        self._logger.info("PositionTracker WebSocket thread started.")
 
-        self._stop_event.clear()
-        self._ws_thread = threading.Thread(
+    def _new_ws_thread(self) -> threading.Thread:
+        """The (unstarted) worker thread. Built outside the lock."""
+        return threading.Thread(
             target=self._run_ws_with_reconnect,
             name="position-tracker-ws",
             daemon=True,
         )
-        self._ws_thread.start()
-        self._logger.info("PositionTracker WebSocket thread started.")
 
-    def stop(self) -> None:
-        """Signal the WebSocket thread to stop and log a final snapshot."""
+    @staticmethod
+    def _require_stream_mechanism() -> None:
+        """
+        Owner P2: refuse startup unless the supported stream mechanism
+        exists. The worker drives `TradingStream._run_forever` (the
+        coroutine the SDK's `run()` wraps in alpaca-py 0.43.4) inside a
+        tracker-owned loop, because only then is admission atomic and a
+        stop deliverable. Checked on the CLASS here, before startup is
+        reported successful; the worker re-checks each instance.
+        """
+        try:
+            from alpaca.trading.stream import TradingStream
+        except ImportError as exc:
+            raise TrackerStartError(
+                "refusing start: alpaca TradingStream is not importable "
+                "(%s); ongoing position monitoring is unavailable and a "
+                "one-time REST sync does not substitute for it" % exc) from exc
+        if not inspect.iscoroutinefunction(
+                getattr(TradingStream, "_run_forever", None)):
+            raise TrackerStartError(
+                "refusing start: alpaca TradingStream has no coroutine "
+                "`_run_forever`, the only stream mechanism this tracker can "
+                "stop deterministically; ongoing position monitoring is "
+                "unavailable and a one-time REST sync does not substitute "
+                "for it")
+
+    def stop(self, timeout: Optional[float] = None) -> None:
+        """Stop the WebSocket worker, CONFIRM it is quiescent, then log a
+        final snapshot.
+
+        F12 S3 HANDSHAKE (lifecycle diagram at module top):
+          1. The stop event is set FIRST and is never cleared: it is the
+             tracker's stop record. From then on the worker can never be
+             admitted to an SDK run (admission re-checks it under the lock,
+             inside the tracker-owned loop), a `start()` still in progress
+             will not launch a worker (its launch re-checks it under the
+             lock), and every later `start()` is refused.
+          2. Under the lock, if a run is ADMITTED, its task is cancelled on
+             its own loop (`call_soon_threadsafe`, non-blocking). Admission
+             publishes the loop while it is running and unpublishes it,
+             under the same lock, before the loop can close -- so delivery
+             always targets a live loop. The SDK's own `TradingStream.stop()`
+             is NOT used: it dereferences a loop the SDK creates only inside
+             `run()`, and blocks on that loop without a bound.
+          3. Outside the lock, wait (bounded) for the worker's final STOPPED
+             transition, then join the thread with the remaining time.
+
+        Success means CONFIRMED: STOPPED reached and the thread no longer
+        alive. Otherwise `TrackerStopError` is raised -- a join timeout is
+        never treated as termination and a delivery failure is never
+        swallowed. Repeating `stop()` is safe and re-checks. A tracker with
+        no launched worker is confirmed immediately -- including while a
+        `start()` is in progress, because that start can no longer launch
+        one. `start()` publishes and starts the thread in one critical
+        section, so the thread seen here has been started (or an interrupt
+        hit `Thread.start` itself, in which case the join below is guarded
+        and confirmation fails honestly).
+
+        Args:
+            timeout: Seconds to wait for confirmation; default
+                     `_WS_STOP_TIMEOUT_SECONDS`.
+
+        Raises:
+            TrackerStopError: quiescence not confirmed within the bound, or
+                called from the worker thread itself (which cannot confirm
+                its own exit).
+        """
+        bound = _WS_STOP_TIMEOUT_SECONDS if timeout is None else float(timeout)
         self._stop_event.set()
-        if self._ws_stream is not None:
+        delivery_error = None
+        with self._lock:
+            thread = self._ws_thread
+            loop, task = self._ws_loop, self._ws_task
+            if loop is not None and task is not None:
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except Exception as exc:          # reported below, never swallowed
+                    delivery_error = exc
+            self._ws_cond.notify_all()
+
+        if thread is not None:
+            if thread is threading.current_thread():
+                raise TrackerStopError(
+                    "stop() was called from the WebSocket worker thread; "
+                    "its own quiescence cannot be confirmed from inside it")
+            deadline = time.monotonic() + bound
+            with self._ws_cond:                   # releases the lock while waiting
+                reached = self._ws_cond.wait_for(
+                    lambda: self._ws_state == _WS_STOPPED, bound)
             try:
-                self._ws_stream.stop()
-            except Exception as exc:
-                self._logger.warning("Error stopping WebSocket stream: %s", exc)
+                thread.join(max(0.0, deadline - time.monotonic()))
+            except RuntimeError:
+                pass        # never started (interrupted Thread.start): not confirmed below
+            if not reached or thread.is_alive():
+                raise TrackerStopError(
+                    "PositionTracker WebSocket worker not confirmed stopped "
+                    "within %.1fs (state=%s, thread_alive=%s%s)" % (
+                        bound, self._ws_state, thread.is_alive(),
+                        "" if delivery_error is None else
+                        ", stop delivery failed: %s: %s" % (
+                            type(delivery_error).__name__, delivery_error))
+                ) from delivery_error
+            if delivery_error is not None:
+                # Confirmed stopped anyway (the run had already ended); the
+                # failed delivery is still reported, not hidden.
+                self._logger.warning(
+                    "PositionTracker: stop delivery failed (%s: %s) but the "
+                    "worker is confirmed stopped",
+                    type(delivery_error).__name__, delivery_error)
 
         snap = self.snapshot()
         self._logger.info(
@@ -299,19 +575,32 @@ class PositionTracker:
         set, because `canonical_symbol_map` refuses an ambiguous one at
         construction. If one somehow does, the later position wins and a
         warning is emitted rather than silently merging two holdings.
+
+        F12 S3 -- AN UNUSABLE SYMBOL FAILS THE WHOLE READ. Every row is
+        validated (and canonicalized) BEFORE any row is used, and before
+        either caller takes the lock, so one bad row raises
+        `PositionReadError` and nothing is published, warned-once or
+        removed. Skipping it would silently erase a known holding (or make a
+        cold start look like an empty account). See `_usable_symbol`.
         """
+        resolved = []
+        for index, bp in enumerate(broker_positions):
+            raw = self._usable_symbol(bp, index)
+            try:
+                canonical = self._canonicalize(raw)
+            except Exception as exc:
+                raise PositionReadError(
+                    f"position row {index}: symbol {raw!r} could not be "
+                    f"canonicalized: {type(exc).__name__}: {exc}") from exc
+            if (not isinstance(canonical, str) or not canonical.strip()
+                    or canonical != canonical.strip()):
+                raise PositionReadError(
+                    f"position row {index}: symbol {raw!r} canonicalized to "
+                    f"unusable {canonical!r}")
+            resolved.append((bp, raw, canonical))
+
         view: dict = {}
-        for bp in broker_positions:
-            raw = getattr(bp, "symbol", None)
-            if not isinstance(raw, str) or not raw:
-                self._logger.warning(
-                    "PositionTracker: broker position with unusable symbol "
-                    "%r skipped", raw,
-                )
-                continue
-
-            canonical = self._canonicalize(raw)
-
+        for bp, raw, canonical in resolved:
             if canonical not in self._known_symbols and raw not in self._known_symbols:
                 if raw not in self._unmanaged_warned:
                     self._unmanaged_warned.add(raw)
@@ -334,36 +623,93 @@ class PositionTracker:
 
         return view
 
-    def sync(self) -> None:
+    @staticmethod
+    def _usable_symbol(bp, index: int) -> str:
         """
-        Pull latest account and position data from Alpaca and update cache.
-        Main entry point for periodic refresh; also called by start().
+        F12 S3: return the row's broker symbol, or raise `PositionReadError`.
+
+        USABLE is defined by the existing authorities, not a new mapper:
+          * `core.symbol_policy`: "a symbol that is not text cannot name an
+            instrument" and "a blank symbol cannot name an instrument";
+          * the SDK: `alpaca.trading.models.Position.symbol` is a required
+            `str`, and a real symbol never carries surrounding whitespace.
+        So a row is rejected when its `symbol` is missing, not a `str`
+        (None, bytes, numbers, ...), empty, whitespace-only, or padded with
+        whitespace. Padding is REJECTED, never stripped: stripping would
+        decide which instrument the row names, which is the guessing the
+        symbol policy forbids. A valid symbol is returned unchanged and then
+        canonicalized exactly as before.
         """
+        missing = object()
+        raw = getattr(bp, "symbol", missing)
+        if raw is missing:
+            raise PositionReadError(f"position row {index} has no symbol")
+        if not isinstance(raw, str):
+            raise PositionReadError(
+                f"position row {index}: symbol {raw!r} is "
+                f"{type(raw).__name__}, not a string")
+        if not raw.strip():
+            raise PositionReadError(
+                f"position row {index}: symbol {raw!r} is blank")
+        if raw != raw.strip():
+            raise PositionReadError(
+                f"position row {index}: symbol {raw!r} has surrounding "
+                f"whitespace")
+        return raw
+
+    def _read_account_required(self) -> dict:
+        """Read and validate the account figures the tracker publishes.
+        Raises PositionReadError; publishes nothing."""
         try:
             self._client._rate_limit()
             acct = self._client.get_account()
         except Exception as exc:
-            self._logger.error("PositionTracker.sync: account fetch failed: %s", exc)
-            return
+            raise PositionReadError(
+                f"account read failed: {type(exc).__name__}: {exc}") from exc
+        out = {}
+        for name in ("equity", "cash", "buying_power"):
+            value = getattr(acct, name, None)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                raise PositionReadError(
+                    f"account {name} is malformed: {value!r}")
+            out[name] = value
+        return out
 
-        with self._lock:
-            self._equity = acct.equity
-            self._cash = acct.cash
-            self._buying_power = acct.buying_power
-
-            # Initialise high-water marks on first sync or if equity improved
-            if self._peak_equity == 0.0 or self._equity > self._peak_equity:
-                self._peak_equity = self._equity
-                self._daily_start_equity = self._equity
-                self._weekly_start_equity = self._equity
-
+    def _read_positions_required(self) -> list:
+        """Read the broker positions. A genuine empty list is success;
+        a failed read or a non-list result raises PositionReadError."""
         try:
-            broker_positions = self._client.get_positions()
+            positions = self._client.get_positions()
         except Exception as exc:
-            self._logger.error(
-                "PositionTracker.sync: position fetch failed: %s", exc
-            )
-            return
+            raise PositionReadError(
+                f"position read failed: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(positions, list):
+            raise PositionReadError(
+                f"positions result is {type(positions).__name__}, not a list")
+        return positions
+
+    def sync(self) -> None:
+        """
+        Pull latest account and position data from Alpaca and update cache.
+        Main entry point for periodic refresh; also called by start().
+
+        F12 S3 CONTRACT -- STAGED, ALL-OR-NOTHING PUBLICATION.
+          * Success returns None. A genuine empty position list is success
+            and clears tracked holdings, as before.
+          * Failure raises PositionReadError: a failed or malformed account
+            read, a failed or non-list position read, or a row that cannot
+            be converted. NOTHING is published -- not the account figures,
+            not the high-water marks, not any position -- so previously
+            known state (or the empty cold-start state) is left exactly as
+            it was and the caller decides.
+          * Both reads complete BEFORE the lock is taken; the lock is held
+            only to build the staged view from the previous one and publish
+            it. Reads are sequential REST calls, NOT a broker-atomic
+            snapshot. No callbacks are invoked.
+        """
+        acct = self._read_account_required()
+        broker_positions = self._read_positions_required()
 
         # R2-B7: one canonical identity for the whole reconciliation. The
         # set below and the write key below MUST come from the same view, or
@@ -371,22 +717,36 @@ class PositionTracker:
         broker_view = self._canonical_broker_view(broker_positions)
 
         with self._lock:
-            broker_symbols = set(broker_view.keys())
+            try:
+                staged = {
+                    canonical: self._broker_pos_to_tracked(
+                        bp, self._positions.get(canonical),
+                        canonical_symbol=canonical, equity=acct["equity"])
+                    for canonical, bp in broker_view.items()
+                }
+            except Exception as exc:
+                raise PositionReadError(
+                    f"position row could not be converted: "
+                    f"{type(exc).__name__}: {exc}") from exc
 
-            # Update or create tracked positions
-            for canonical, bp in broker_view.items():
-                existing = self._positions.get(canonical)
-                self._positions[canonical] = self._broker_pos_to_tracked(
-                    bp, existing, canonical_symbol=canonical)
+            # ---- publish (no failure point below) ----
+            self._equity = acct["equity"]
+            self._cash = acct["cash"]
+            self._buying_power = acct["buying_power"]
+
+            # Initialise high-water marks on first sync or if equity improved
+            if self._peak_equity == 0.0 or self._equity > self._peak_equity:
+                self._peak_equity = self._equity
+                self._daily_start_equity = self._equity
+                self._weekly_start_equity = self._equity
 
             # Remove positions no longer held at the broker
-            stale = [sym for sym in list(self._positions.keys())
-                     if sym not in broker_symbols]
-            for sym in stale:
+            for sym in [s for s in self._positions if s not in staged]:
                 self._logger.debug(
                     "PositionTracker.sync: removing closed position %s", sym
                 )
-                del self._positions[sym]
+            self._positions.clear()
+            self._positions.update(staged)
 
         self._logger.debug(
             "PositionTracker.sync complete: equity=%.2f positions=%d",
@@ -399,17 +759,13 @@ class PositionTracker:
 
         Returns:
             Dict with keys: matched, missing_internal, missing_alpaca, qty_mismatches.
+
+        Raises:
+            PositionReadError: (F12 S3) the position read failed or was not a
+                list, or a missing position could not be converted. Nothing
+                is changed, and no success-shaped empty report is returned.
         """
-        try:
-            broker_positions = self._client.get_positions()
-        except Exception as exc:
-            self._logger.error("PositionTracker.reconcile: fetch failed: %s", exc)
-            return {
-                "matched": [],
-                "missing_internal": [],
-                "missing_alpaca": [],
-                "qty_mismatches": [],
-            }
+        broker_positions = self._read_positions_required()
 
         # R2-B7: canonical identity, exactly as in sync(), so the set
         # arithmetic below compares like with like.
@@ -427,7 +783,13 @@ class PositionTracker:
             for sym in matched:
                 internal_qty = self._positions[sym].qty
                 broker_qty = broker_map[sym].qty
-                if abs(internal_qty - broker_qty) > 1e-6:
+                try:
+                    differs = abs(internal_qty - broker_qty) > 1e-6
+                except Exception as exc:          # before any mutation (F12 S3)
+                    raise PositionReadError(
+                        f"position {sym} quantity is malformed: "
+                        f"{type(exc).__name__}: {exc}") from exc
+                if differs:
                     qty_mismatches.append({
                         "symbol": sym,
                         "internal_qty": internal_qty,
@@ -438,11 +800,21 @@ class PositionTracker:
                         sym, internal_qty, broker_qty,
                     )
 
+            # Stage conversions first so a bad row changes nothing (F12 S3).
+            try:
+                additions = {
+                    sym: self._broker_pos_to_tracked(
+                        broker_map[sym], existing=None, canonical_symbol=sym)
+                    for sym in missing_internal
+                }
+            except Exception as exc:
+                raise PositionReadError(
+                    f"position row could not be converted: "
+                    f"{type(exc).__name__}: {exc}") from exc
+
             # Add positions missing from internal tracker
             for sym in missing_internal:
-                bp = broker_map[sym]
-                self._positions[sym] = self._broker_pos_to_tracked(
-                    bp, existing=None, canonical_symbol=sym)
+                self._positions[sym] = additions[sym]
                 self._logger.warning(
                     "PositionTracker.reconcile: added missing internal position %s", sym
                 )
@@ -469,14 +841,33 @@ class PositionTracker:
         """
         Background thread target.  Starts the TradingStream and reconnects
         with exponential backoff on failure.  Stops when _stop_event is set.
+
+        F12 S3: whatever happens, the worker's LAST action is the STOPPED
+        transition under the lock (announced on `_ws_cond`), which is what
+        `stop()` waits for. The SDK run itself goes through
+        `_drive_stream`, whose admission is the only way into it.
         """
+        try:
+            self._ws_worker_body()
+        finally:
+            with self._lock:
+                self._ws_stream = None
+                self._ws_loop = None
+                self._ws_task = None
+                self._ws_state = _WS_STOPPED
+                self._ws_cond.notify_all()
+            self._logger.info("PositionTracker: WebSocket thread exiting.")
+
+    def _ws_worker_body(self) -> None:
         try:
             from alpaca.trading.stream import TradingStream
         except ImportError:
-            self._logger.error(
-                "PositionTracker: alpaca TradingStream not available — "
-                "running REST-only"
-            )
+            # `start()` refuses when it cannot import; reaching this means
+            # the SDK disappeared after startup.
+            self._logger.critical(
+                "PositionTracker: alpaca TradingStream not available — the "
+                "WebSocket worker exits; ongoing position monitoring has "
+                "STOPPED")
             return
 
         attempt = 0
@@ -488,14 +879,38 @@ class PositionTracker:
                     secret_key=self._client._secret_key,
                     paper=paper,
                 )
+                # SDK ASSUMPTION, checked rather than trusted: the tracker
+                # drives the SDK coroutine that `TradingStream.run()` wraps
+                # (`asyncio.run(self._run_forever())` in alpaca-py 0.43.4)
+                # inside its OWN loop, because only then can admission and
+                # loop publication be atomic. `start()` already refused
+                # startup without the hook (owner P2); this per-instance
+                # re-check refuses an instance lacking it -- never run
+                # unstoppably -- and the worker exits.
+                if not inspect.iscoroutinefunction(
+                        getattr(stream, "_run_forever", None)):
+                    self._logger.critical(
+                        "PositionTracker: TradingStream instance has no "
+                        "coroutine `_run_forever`; refusing to run a stream "
+                        "that could not be stopped deterministically. The "
+                        "WebSocket worker exits; ongoing position monitoring "
+                        "has STOPPED.")
+                    return
                 stream.subscribe_trade_updates(self._on_trade_update)
 
                 with self._lock:
                     self._ws_stream = stream
+                    stopping = self._stop_event.is_set()
+                if stopping:
+                    break
 
+                # Pre-admission interval: a stop landing here is honoured by
+                # the admission check inside the loop.
                 self._logger.info("PositionTracker: WebSocket stream connected.")
-                attempt = 0  # reset backoff on successful connect
-                stream.run()  # blocks until stream stops
+                admitted = asyncio.run(self._drive_stream(stream))
+                if not admitted:
+                    break
+                attempt = 0  # reset backoff after an admitted run
 
             except Exception as exc:
                 if self._stop_event.is_set():
@@ -516,7 +931,48 @@ class PositionTracker:
                     break
                 self._stop_event.wait(timeout=delay)
 
-        self._logger.info("PositionTracker: WebSocket thread exiting.")
+    async def _drive_stream(self, stream) -> bool:
+        """
+        F12 S3: ADMISSION, then the SDK run, in the tracker-owned loop.
+
+        Returns False when the run was REFUSED (stop already requested) --
+        the SDK coroutine was never entered. Returns True after an admitted
+        run ended (cancelled by `stop()`, or returned); an SDK exception
+        propagates to the reconnect loop.
+
+        No await separates the admission check from entering
+        `_run_forever`, and the loop/task are unpublished under the lock
+        while the loop is still running, so `stop()` never targets a closed
+        loop. The tracker lock is NEVER held across an await.
+        """
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        with self._lock:
+            if self._stop_event.is_set():
+                return False
+            self._ws_loop, self._ws_task = loop, task
+            self._ws_state = _WS_RUNNING
+            self._ws_cond.notify_all()
+        try:
+            try:
+                await stream._run_forever()
+            except asyncio.CancelledError:
+                pass                              # stop() delivered: contained
+        finally:
+            with self._lock:
+                self._ws_loop = self._ws_task = None
+                self._ws_state = _WS_STARTING
+                self._ws_cond.notify_all()
+            # Bounded, best-effort graceful websocket close. A cancel that
+            # was queued just before unpublication lands here and is
+            # absorbed: the run is already over.
+            try:
+                await asyncio.wait_for(stream.close(), _WS_CLOSE_TIMEOUT_SECONDS)
+            except (Exception, asyncio.CancelledError) as exc:
+                self._logger.warning(
+                    "PositionTracker: WebSocket close did not complete "
+                    "cleanly (%s: %s)", type(exc).__name__, exc)
+        return True
 
     # ------------------------------------------------------------------
     # WebSocket event handlers
@@ -965,6 +1421,7 @@ class PositionTracker:
         existing: Optional[TrackedPosition] = None,
         *,
         canonical_symbol: Optional[str] = None,
+        equity: Optional[float] = None,
     ) -> TrackedPosition:
         """
         Convert a BrokerPosition to a TrackedPosition, preserving context
@@ -1008,5 +1465,8 @@ class PositionTracker:
                 self._current_regime != regime and bool(regime)
             ),
             trade_id=trade_id,
-            weight=bp.market_value / max(self._equity, 1e-10),
+            # `equity` (F12 S3): the STAGED equity of the sync being
+            # published, so weights equal what in-place publication gave.
+            weight=bp.market_value / max(
+                self._equity if equity is None else equity, 1e-10),
         )

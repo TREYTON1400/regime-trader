@@ -815,13 +815,18 @@ class TestIsolation:
         assert J.JournalMode.PAPER.value == "paper"
         assert J.JournalMode.LIVE.value == "live"
 
-        # Exactly one production definition, and it is the record layer's.
+        # Exactly one production definition. Since F12 S3 (owner-authorised,
+        # D2) it lives in the standard-library leaf `journal_identity`, and
+        # the record layer re-exports that same object (asserted below).
         defs = []
         for f in sorted(pathlib.Path("core").glob("*.py")):
             for node in ast.walk(ast.parse(f.read_text())):
                 if isinstance(node, ast.ClassDef) and node.name == "JournalMode":
                     defs.append(f.name)
-        assert defs == ["mutation_journal_record.py"], defs
+        assert defs == ["journal_identity.py"], defs
+        import core.journal_identity as JI
+        assert R.JournalMode is JI.JournalMode
+        assert J.JournalMode is JI.JournalMode
 
         # The old public path still resolves, and to the same object.
         from core.mutation_journal import JournalMode as ViaStorage
