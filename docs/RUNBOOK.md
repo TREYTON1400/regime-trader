@@ -702,9 +702,9 @@ fingerprints, credentials or raw broker messages.
 |---|---|---|
 | 0 | No outstanding submissions, or all observed and recorded | Debt is still blocking. There is **no supported procedure** that resolves it yet; do not edit the journal (§8d) |
 | 2 | Refused before any order lookup (arguments, Ctrl-C precondition, config, LIVE, journal missing or locked or wrong account, broker client or identity, the obligation limit, or a recorder refusal) | Read the reason. Nothing was recorded |
-| 3 | Not recorded, or stopped after a **definite** recorded prefix, or the deadline was reached | The report says how many were recorded |
+| 3 | Not recorded, or stopped after a **definite** recorded prefix, or the deadline was reached. Includes `ownership_conflict`: a broker order id conflicts with a **reservation** made by an earlier recorded observation (another submission reserved that id, or this one reserved a different id) | The report says how many were recorded. With `ownership_conflict`, nothing was recorded |
 | 4 | One record's outcome is **UNCERTAIN** | Only a fresh journal replay decides. Start (or rerun) to replay; a damaged final record will be refused |
-| 5 | Observation aborted (for example a broker-id ownership conflict), an internal defect, or an unexpected failure | Investigate manually. Nothing was recorded |
+| 5 | Observation aborted (for example `broker_id_conflict`: a broker order id conflicts with one in the journal's submission records themselves, not an observation, or two submissions in this pass returned the same id), an internal defect, or an unexpected failure | Investigate manually. Nothing was recorded, unless the report says 'Reporting a returned pass failed' or reports an unrecognised status after a pass returned; in either case, the journal may hold this pass's records, and only a fresh verified replay decides. |
 | 6 | The pass result is shown, but **cleanup failed** | See below |
 
 **Cleanup never proves the lock was released.** The command attempts to close the journal
