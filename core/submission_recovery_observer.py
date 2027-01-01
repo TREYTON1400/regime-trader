@@ -17,7 +17,8 @@ WHAT THIS IS NOT -- and every line below depends on the distinction:
     imports no writer, no session and no record constructor, and takes no
     runtime, authority, lease, permit or boundary.
   * NOT A MUTATION PATH. The client is used through exactly three members --
-    `is_paper`, `account_identity()` and `lookup_order_by_client_order_id`.
+    `is_paper`, `account_identity()` and
+    `lookup_order_evidence_by_client_order_id`.
     Nothing is submitted, cancelled, replaced, liquidated or resent.
   * NOT AN ADMISSION INPUT. The report carries no admission-safe flag,
     clearance token or authority. Only a fresh replay decides admission,
@@ -33,9 +34,10 @@ blocking. A lookup failure is never ABSENT and never terminal.
 
 BOUNDS, STATED EXACTLY. The observer makes AT MOST ONE lookup INVOCATION per
 eligible obligation, in deterministic order, and adds no retry of its own.
-That invocation is the client's: `AlpacaClient.lookup_order_by_client_order_id`
-runs through `_with_retry`, so one invocation may issue several HTTP
-requests with backoff. No wall-clock deadline is enforced here, per lookup
+That invocation is the client's:
+`AlpacaClient.lookup_order_evidence_by_client_order_id` runs through
+`_with_retry`, so one invocation may issue several HTTP requests with
+backoff. No wall-clock deadline is enforced here, per lookup
 or per pass; a total startup bound is an unresolved policy decision.
 
 FIELD COMPARISON IS EXACT, AND UNKNOWN EQUIVALENCE IS INCONSISTENCY. The
@@ -53,6 +55,11 @@ UNKNOWN broker semantics and fail closed here.
 FILL PRICE. Whatever the status, a positive `filled_qty` requires a finite,
 positive `filled_avg_price`; a zero fill may report it absent (None) or
 exactly zero. A missing key or any other representation is inconsistent.
+
+UNREPORTED FILL. The shaped order turns an SDK `filled_qty` of None into 0.0,
+so its value alone cannot say "zero". The evidence read's
+`filled_qty_present` can: when it is False, `filled_qty` is a mismatched
+field whatever the status, and every other check still runs.
 
 OWNERSHIP. A canonical broker order id in a FOUND body -- whether or not the
 other fields are consistent -- that differs from the id the journal already
@@ -80,9 +87,9 @@ from enum import Enum
 from typing import Any, Optional, Tuple
 
 from core.alpaca_client import (
+    OrderEvidenceResult,
     OrderLookupIdentityError,
     OrderLookupOutcome,
-    OrderLookupResult,
 )
 from core.cancel_reconciler import _KNOWN_LIVE_STATUSES
 from core.mutation_journal import account_fingerprint
@@ -355,8 +362,11 @@ def classify_observation(*, client_order_id: str, starting_state: JournalState,
                                      starting_state=starting_state,
                                      kind=kind, **extra)
 
-    if not isinstance(result, OrderLookupResult):
-        # An unrecognised result shape is not evidence of anything.
+    if type(result) is not OrderEvidenceResult or (
+            result.outcome is OrderLookupOutcome.FOUND
+            and type(result.filled_qty_present) is not bool):
+        # An unrecognised result shape is not evidence of anything. The
+        # recorder refuses these before this function is reached.
         return _obs(ObservationKind.LOOKUP_INCONCLUSIVE), None
 
     facts = dict(http_status=_bounded_int(result.http_status),
@@ -406,7 +416,11 @@ def classify_observation(*, client_order_id: str, starting_state: JournalState,
     status_raw = order.get("status")
     status = status_raw.lower() if type(status_raw) is str else None
     filled = _finite_number(order.get("filled_qty"))
-    if filled is None or filled < 0 or (
+    if result.filled_qty_present is not True:
+        # NOT REPORTED. `filled` is then the client's 0.0 stand-in, never a
+        # venue fact, so no status may be recorded with it.
+        mismatched.append("filled_qty")
+    elif filled is None or filled < 0 or (
             prepared.qty is not None and filled > prepared.qty):
         mismatched.append("filled_qty")
     elif status in _FILLED_STATUSES and filled != prepared.qty:
@@ -584,8 +598,8 @@ def observe_submission_debt(*, replay: Any, client: Any
             never modified. Every field read is validated here, by exact
             type and by each PREPARED record's own identity check.
         client: an object exposing `is_paper`, `account_identity()` and
-            `lookup_order_by_client_order_id(client_order_id)`. No other
-            member is touched.
+            `lookup_order_evidence_by_client_order_id(client_order_id)`.
+            No other member is touched.
 
     Returns:
         SubmissionObservationReport: every observation, every one blocking.
@@ -608,7 +622,7 @@ def observe_submission_debt(*, replay: Any, client: Any
     observed_owner = {}
     observations = []
     lookups = 0
-    lookup = client.lookup_order_by_client_order_id
+    lookup = client.lookup_order_evidence_by_client_order_id
     for cid, intent in obligations:
         try:
             result = lookup(cid)

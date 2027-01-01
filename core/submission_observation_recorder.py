@@ -9,9 +9,9 @@ TWO DIFFERENT KINDS OF EFFECT, AND THEY MUST NOT BE CONFUSED.
 
   * TOWARD THE BROKER IT IS READ-ONLY. The client is used through exactly
     three members -- `is_paper`, `account_identity()` and
-    `lookup_order_by_client_order_id` -- and at most one lookup invocation
-    is made per obligation, in sorted `client_order_id` order. Nothing is
-    submitted, cancelled, replaced, liquidated or resent.
+    `lookup_order_evidence_by_client_order_id` -- and at most one lookup
+    invocation is made per obligation, in sorted `client_order_id` order.
+    Nothing is submitted, cancelled, replaced, liquidated or resent.
   * TOWARD THE JOURNAL IT WRITES. Each record is appended through the
     writer's one atomic observation API. Nothing else is appended.
 
@@ -41,8 +41,9 @@ never reserved.
 EXCEPTIONS. This module catches nothing around the client, the clock or
 the observer: an exception that reaches it propagates UNCHANGED, and
 nothing is fabricated in its place. WHERE THE CLIENT BOUNDARY LIES matters,
-because the genuine `AlpacaClient.lookup_order_by_client_order_id` itself
-converts some failures before they reach this module:
+because the genuine
+`AlpacaClient.lookup_order_evidence_by_client_order_id` itself converts
+some failures before they reach this module:
 
   * An ordinary `Exception` raised INSIDE its `_trading` call (SDK and
     transport errors, and anything else ordinary) is caught by the client
@@ -115,8 +116,8 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from core.alpaca_client import (
     ORDER_NOT_FOUND_BROKER_CODE,
+    OrderEvidenceResult,
     OrderLookupOutcome,
-    OrderLookupResult,
 )
 from core.mutation_journal import (
     JournalPoisonedError,
@@ -375,11 +376,13 @@ def _clock_value(value: Any) -> Optional[_datetime.datetime]:
 def _lookup_shape_ok(result: Any, client_order_id: str) -> bool:
     """
     True iff *result* has exactly a shape the genuine
-    `AlpacaClient.lookup_order_by_client_order_id` can return for
-    *client_order_id*. Exact types throughout: a subclass, a dict subclass
-    or an unconverted numeric field is not that shape.
+    `AlpacaClient.lookup_order_evidence_by_client_order_id` can return for
+    *client_order_id*. Exact types throughout: a subclass, a dict subclass,
+    an unconverted numeric field or a FOUND without a real boolean
+    `filled_qty_present` is not that shape. The lineage fields are checked
+    for shape only; nothing here records or interprets them.
     """
-    if type(result) is not OrderLookupResult:
+    if type(result) is not OrderEvidenceResult:
         return False
     outcome = result.outcome
     if type(outcome) is not OrderLookupOutcome:
@@ -397,8 +400,14 @@ def _lookup_shape_ok(result: Any, client_order_id: str) -> bool:
             value = order.get(key)
             if value is not None and type(value) is not float:
                 return False
-        return True
-    if order is not None:
+        if type(result.filled_qty_present) is not bool \
+                or type(result.legs_present) is not bool:
+            return False
+        return all(value is None or type(value) is str for value in (
+            result.order_class, result.replaces, result.replaced_by))
+    if order is not None or any(value is not None for value in (
+            result.filled_qty_present, result.order_class, result.replaces,
+            result.replaced_by, result.legs_present)):
         return False
     if exception_type is not None and type(exception_type) is not str:
         return False
@@ -461,7 +470,8 @@ class _LookupProxy:
     def owns(self, stop: _PassStop) -> bool:
         return stop.token is self._stop_token
 
-    def lookup_order_by_client_order_id(self, client_order_id: str) -> Any:
+    def lookup_order_evidence_by_client_order_id(
+            self, client_order_id: str) -> Any:
         intent = self._obligations.get(client_order_id) \
             if type(client_order_id) is str else None
         if intent is None or client_order_id in self._requested:
@@ -472,7 +482,8 @@ class _LookupProxy:
                 UnrecordedReason.PRIOR_APPEND_UNCERTAIN
                 if self._writer.durability_unresolved
                 else UnrecordedReason.WRITER_NOT_READY, None)
-        result = self._client.lookup_order_by_client_order_id(client_order_id)
+        result = self._client.lookup_order_evidence_by_client_order_id(
+            client_order_id)
         self.lookups += 1
         if not _lookup_shape_ok(result, client_order_id):
             raise self._stop(UnrecordedReason.MALFORMED_LOOKUP_RESULT,
@@ -617,7 +628,7 @@ def _require_entry(session: Any, client: Any) -> Tuple[Any, Any]:
     if writer.mode is not JournalMode.PAPER \
             or replay.mode is not JournalMode.PAPER \
             or type(client) is not _alpaca_client_type() \
-            or "lookup_order_by_client_order_id" in vars(client) \
+            or "lookup_order_evidence_by_client_order_id" in vars(client) \
             or "account_identity" in vars(client):
         raise SubmissionObservationRecordingRefused(
             RecordingRefusal.PROVENANCE_MISMATCH)

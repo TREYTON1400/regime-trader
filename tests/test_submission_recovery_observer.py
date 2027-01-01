@@ -20,6 +20,7 @@ import pytest
 
 import core.submission_recovery_observer as OBS
 from core.alpaca_client import (
+    OrderEvidenceResult,
     OrderLookupIdentityError,
     OrderLookupOutcome,
     OrderLookupResult,
@@ -90,6 +91,7 @@ def _trap_real_broker(monkeypatch):
     for name in ("cancel_all_orders", "cancel_order", "liquidate_all",
                  "_mutate_once", "_with_retry", "get_position",
                  "get_positions", "lookup_order_by_client_order_id",
+                 "lookup_order_evidence_by_client_order_id",
                  "lookup_order_by_broker_order_id"):
         if hasattr(AC.AlpacaClient, name):
             monkeypatch.setattr(AC.AlpacaClient, name, bomb("client." + name))
@@ -110,7 +112,7 @@ class FakeClient:
     """
 
     _ALLOWED = ("is_paper", "account_identity",
-                "lookup_order_by_client_order_id")
+                "lookup_order_evidence_by_client_order_id")
 
     def __init__(self, answers=None, *, is_paper=True, account=ACCOUNT):
         object.__setattr__(self, "_answers", dict(answers or {}))
@@ -133,7 +135,7 @@ class FakeClient:
     def account_identity(self):
         return object.__getattribute__(self, "_account")
 
-    def lookup_order_by_client_order_id(self, client_order_id):
+    def lookup_order_evidence_by_client_order_id(self, client_order_id):
         self.calls.append(client_order_id)
         answer = object.__getattribute__(self, "_answers").get(client_order_id)
         if isinstance(answer, BaseException):
@@ -141,8 +143,9 @@ class FakeClient:
         if callable(answer):
             return answer(client_order_id)
         if answer is None:
-            return OrderLookupResult(outcome=OrderLookupOutcome.INCONCLUSIVE,
-                                     client_order_id=client_order_id)
+            return OrderEvidenceResult(
+                outcome=OrderLookupOutcome.INCONCLUSIVE,
+                client_order_id=client_order_id)
         return answer
 
 
@@ -225,9 +228,21 @@ def _order(cid, **over):
     return order
 
 
-def _found(cid, **over):
-    return OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                             client_order_id=cid, order=_order(cid, **over))
+def _found(cid, *, present=None, **over):
+    """A FOUND evidence result. `filled_qty_present` follows the order's own
+    fill unless the test states it."""
+    order = _order(cid, **over)
+    return OrderEvidenceResult(
+        outcome=OrderLookupOutcome.FOUND, client_order_id=cid, order=order,
+        filled_qty_present=(order["filled_qty"] is not None
+                            if present is None else present),
+        legs_present=False)
+
+
+def _unreported(cid, **over):
+    """What the genuine client returns when the SDK's `filled_qty` is None:
+    the shaped order says 0.0 and only the presence fact tells."""
+    return _found(cid, present=False, filled_qty=0.0, **over)
 
 
 def _single(tmp_path, state=S.AMBIGUOUS, **kwargs):
@@ -282,7 +297,7 @@ class TestClassification:
     ], ids=lambda x: getattr(x, "value", x))
     def test_02_non_found_outcomes_from_every_state(self, tmp_path, state,
                                                     outcome, kind):
-        cid, obs = _observe_one(tmp_path, lambda c: OrderLookupResult(
+        cid, obs = _observe_one(tmp_path, lambda c: OrderEvidenceResult(
             outcome=outcome, client_order_id=c, http_status=404,
             broker_code=40410000, exception_type="APIError"), state)
         assert obs.kind is kind and obs.broker_order_id is None
@@ -389,8 +404,9 @@ class TestFieldComparison:
         assert obs.mismatched_fields == ("symbol",)
 
     def test_16_found_without_order_body(self, tmp_path):
-        _, obs = _observe_one(tmp_path, lambda c: OrderLookupResult(
-            outcome=OrderLookupOutcome.FOUND, client_order_id=c, order=None))
+        _, obs = _observe_one(tmp_path, lambda c: OrderEvidenceResult(
+            outcome=OrderLookupOutcome.FOUND, client_order_id=c,
+            order=["no body"], filled_qty_present=True))
         assert obs.kind is ObservationKind.INCONSISTENT_FIELDS
 
     def test_17_found_order_missing_its_own_identity(self, tmp_path):
@@ -398,6 +414,123 @@ class TestFieldComparison:
             c, client_order_id=None))
         assert obs.kind is ObservationKind.INCONSISTENT_FIELDS
         assert obs.mismatched_fields == ("client_order_id",)
+
+
+# ===========================================================================
+# 2b. G1: an unreported fill is not a zero fill
+# ===========================================================================
+
+class TestUnreportedFill:
+
+    @pytest.mark.parametrize("state", ELIGIBLE, ids=lambda s: s.value)
+    @pytest.mark.parametrize("status", DEAD_STATUSES + ["new", "mystery",
+                                                        "filled"])
+    def test_g1_unreported_fill_is_inconsistent_for_every_status(
+            self, tmp_path, status, state):
+        cid, obs = _observe_one(
+            tmp_path, lambda c: _unreported(c, status=status), state)
+        assert obs.kind is ObservationKind.INCONSISTENT_FIELDS
+        assert obs.mismatched_fields == ("filled_qty",)
+        assert obs.broker_order_id is None
+        assert obs.candidate_broker_order_id == str(
+            uuid.uuid5(uuid.NAMESPACE_URL, cid))
+        assert obs.status is None and obs.filled_quantity is None
+        assert obs.remains_blocking is True
+
+    @pytest.mark.parametrize("status,kind", [
+        ("canceled", ObservationKind.TERMINAL_DEAD),
+        ("new", ObservationKind.WORKING),
+        ("mystery", ObservationKind.UNKNOWN_STATUS)])
+    def test_g1_explicit_zero_keeps_its_classification(self, tmp_path,
+                                                       status, kind):
+        cid, obs = _observe_one(tmp_path, lambda c: _found(
+            c, status=status, filled_qty=0.0))
+        assert obs.kind is kind and obs.filled_quantity == 0.0
+        assert obs.broker_order_id == str(uuid.uuid5(uuid.NAMESPACE_URL, cid))
+        assert obs.candidate_broker_order_id is None
+
+    def test_g1_other_mismatches_are_still_reported(self, tmp_path):
+        """Validation continues: the fill is one mismatch among others, named
+        once, and a price on an unreported fill is still its own mismatch."""
+        _, obs = _observe_one(tmp_path, lambda c: _unreported(
+            c, symbol="QQQ", status="filled", filled_avg_price=100.0))
+        assert obs.mismatched_fields == ("symbol", "filled_qty",
+                                         "filled_avg_price")
+
+    def test_g1_no_canonical_id_means_no_candidate(self, tmp_path):
+        _, obs = _observe_one(tmp_path, lambda c: _unreported(
+            c, id="not-a-uuid"))
+        assert obs.mismatched_fields == ("id", "filled_qty")
+        assert obs.candidate_broker_order_id is None
+
+    @pytest.mark.parametrize("where", ["result", "order"])
+    def test_g1_a_wrong_identity_aborts_before_the_fill_is_read(
+            self, tmp_path, where):
+        cid, replay = _single(tmp_path)
+        if where == "order":
+            answer = _unreported(cid, client_order_id=cid + "-other")
+        else:
+            answer = OrderEvidenceResult(
+                outcome=OrderLookupOutcome.FOUND,
+                client_order_id=cid + "-other", order=_order(cid),
+                filled_qty_present=False)
+        with pytest.raises(SubmissionObservationAborted) as info:
+            observe_submission_debt(replay=replay,
+                                    client=FakeClient({cid: answer}))
+        assert info.value.reason is AbortReason.IDENTITY_MISMATCH
+
+    def test_g1_a_missing_identity_is_named_before_the_fill(self, tmp_path):
+        _, obs = _observe_one(tmp_path, lambda c: _unreported(
+            c, client_order_id=None))
+        assert obs.mismatched_fields == ("client_order_id",)
+
+    def test_g1_unreported_fill_never_hides_an_ownership_conflict(
+            self, tmp_path):
+        own, other = str(uuid.uuid4()), str(uuid.uuid4())
+        ids = _build(tmp_path, [(1, S.UNRESOLVED, {}, own),
+                                (2, S.ACKNOWLEDGED, {}, other),
+                                (3, S.AMBIGUOUS, {}, None),
+                                (4, S.AMBIGUOUS, {}, None)])
+        replay = _replay(tmp_path)
+        good = {ids[1]: _found(ids[1], id=own), ids[3]: _found(ids[3]),
+                ids[4]: _found(ids[4])}
+        shared = str(uuid.uuid4())
+        for answers in (
+                {ids[1]: _unreported(ids[1], id=str(uuid.uuid4()))},
+                {ids[3]: _unreported(ids[3], id=other)},
+                {ids[3]: _unreported(ids[3], id=shared),
+                 ids[4]: _unreported(ids[4], id=shared)}):
+            with pytest.raises(SubmissionObservationAborted) as info:
+                observe_submission_debt(
+                    replay=replay, client=FakeClient({**good, **answers}))
+            assert info.value.reason is AbortReason.BROKER_ID_CONFLICT
+
+    @pytest.mark.parametrize("present", ["omitted", 1, 0, "True"])
+    def test_g1_found_without_a_real_boolean_is_not_classified(
+            self, tmp_path, present):
+        """Not a shape the client can return, so not evidence of anything."""
+        def answer(c):
+            kw = {} if present == "omitted" else {"filled_qty_present": present}
+            return OrderEvidenceResult(outcome=OrderLookupOutcome.FOUND,
+                                       client_order_id=c, order=_order(c),
+                                       **kw)
+        _, obs = _observe_one(tmp_path, answer)
+        assert obs.kind is ObservationKind.LOOKUP_INCONCLUSIVE
+        assert obs.candidate_broker_order_id is None
+
+    def test_g1_only_the_exact_evidence_type_is_evidence(self, tmp_path):
+        class Sub(OrderEvidenceResult):
+            pass
+        for n, answer in enumerate((
+                lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
+                                            client_order_id=c,
+                                            order=_order(c)),
+                lambda c: Sub(outcome=OrderLookupOutcome.FOUND,
+                              client_order_id=c, order=_order(c),
+                              filled_qty_present=True))):
+            (tmp_path / str(n)).mkdir()
+            _, obs = _observe_one(tmp_path / str(n), answer)
+            assert obs.kind is ObservationKind.LOOKUP_INCONCLUSIVE
 
 
 # ===========================================================================
@@ -413,7 +546,7 @@ class TestAbsentAndFailures:
     def test_21_unrecognised_outcome_member_is_inconclusive(self, tmp_path):
         obs, found = classify_observation(
             client_order_id="x", starting_state=S.AMBIGUOUS, prepared=None,
-            result=OrderLookupResult(outcome="absent", client_order_id="x"))
+            result=OrderEvidenceResult(outcome="absent", client_order_id="x"))
         assert obs.kind is ObservationKind.LOOKUP_INCONCLUSIVE
         assert found is None
 
@@ -446,7 +579,7 @@ class TestAbsentAndFailures:
                                      "line\nbreak", "Foo\n",
                                      "X" * 64 + "\n"])
     def test_24_exception_type_is_bounded(self, tmp_path, bad):
-        _, obs = _observe_one(tmp_path, lambda c: OrderLookupResult(
+        _, obs = _observe_one(tmp_path, lambda c: OrderEvidenceResult(
             outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
             http_status="500", broker_code=1.5, exception_type=bad))
         assert obs.exception_type is None
@@ -471,7 +604,7 @@ class TestAbsentAndFailures:
         ids=["64", "65", "underscore", "dotted", "leading-digit", "empty",
              "63+newline"])
     def test_24b_exception_name_length_boundaries(self, tmp_path, name, kept):
-        _, obs = _observe_one(tmp_path, lambda c: OrderLookupResult(
+        _, obs = _observe_one(tmp_path, lambda c: OrderEvidenceResult(
             outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
             exception_type=name))
         assert obs.exception_type == (name if kept else None)
@@ -522,8 +655,9 @@ class TestAbsentAndFailures:
     @pytest.mark.parametrize("answer", [
         lambda c: _found(c, id="not-a-uuid"),
         lambda c: _found(c, id=str(uuid.uuid4()).upper()),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c, order=None),
+        lambda c: OrderEvidenceResult(
+            outcome=OrderLookupOutcome.FOUND, client_order_id=c,
+            order=["no body"], filled_qty_present=True),
     ], ids=["non-uuid", "non-canonical-uuid", "no-body"])
     def test_25c_inconsistent_without_a_canonical_id_has_no_candidate(
             self, tmp_path, answer):
@@ -538,14 +672,14 @@ class TestAbsentAndFailures:
         (lambda c: _found(c, status="canceled"), ObservationKind.TERMINAL_DEAD),
         (lambda c: _found(c, status="new"), ObservationKind.WORKING),
         (lambda c: _found(c, status="mystery"), ObservationKind.UNKNOWN_STATUS),
-        (lambda c: OrderLookupResult(
+        (lambda c: OrderEvidenceResult(
             outcome=OrderLookupOutcome.ABSENT, client_order_id=c,
             http_status=404, broker_code=40410000),
          ObservationKind.ABSENT),
-        (lambda c: OrderLookupResult(
+        (lambda c: OrderEvidenceResult(
             outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
             http_status=503), ObservationKind.LOOKUP_INCONCLUSIVE),
-        (lambda c: OrderLookupResult(
+        (lambda c: OrderEvidenceResult(
             outcome=OrderLookupOutcome.PERMANENT_FAILURE, client_order_id=c,
             http_status=403), ObservationKind.LOOKUP_PERMANENT_FAILURE),
     ], ids=lambda v: getattr(v, "value", "answer"))
@@ -694,9 +828,10 @@ class TestOwnership:
 
         def _answer(c):
             if where == "result":
-                return OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                         client_order_id=c + "-other",
-                                         order=_order(c))
+                return OrderEvidenceResult(
+                    outcome=OrderLookupOutcome.FOUND,
+                    client_order_id=c + "-other", order=_order(c),
+                    filled_qty_present=True)
             return _found(c, client_order_id=c + "-other")
         client = FakeClient({cid: _answer(cid)})
         with pytest.raises(SubmissionObservationAborted) as info:
@@ -1068,10 +1203,10 @@ class TestPassShape:
             c[2]: _found(c[2], status="partially_filled", filled_qty=0.3),
             c[3]: _found(c[3], status="mystery"),
             c[4]: _found(c[4], side="sell"),
-            c[5]: OrderLookupResult(outcome=OrderLookupOutcome.ABSENT,
-                                    client_order_id=c[5], http_status=404,
-                                    broker_code=40410000),
-            c[6]: OrderLookupResult(
+            c[5]: OrderEvidenceResult(
+                outcome=OrderLookupOutcome.ABSENT, client_order_id=c[5],
+                http_status=404, broker_code=40410000),
+            c[6]: OrderEvidenceResult(
                 outcome=OrderLookupOutcome.PERMANENT_FAILURE,
                 client_order_id=c[6], http_status=403),
         }
@@ -1297,4 +1432,4 @@ class TestCensus:
                 if isinstance(n, ast.Attribute)
                 and isinstance(n.value, ast.Name) and n.value.id == "client"}
         assert used == {"is_paper", "account_identity",
-                        "lookup_order_by_client_order_id"}, used
+                        "lookup_order_evidence_by_client_order_id"}, used

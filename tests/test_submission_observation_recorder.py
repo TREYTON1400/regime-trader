@@ -51,6 +51,7 @@ import core.submission_observation_recorder as REC
 import core.submission_recovery_observer as OBS
 from core.alpaca_client import (
     AlpacaClient,
+    OrderEvidenceResult,
     OrderLookupIdentityError,
     OrderLookupOutcome,
     OrderLookupResult,
@@ -367,6 +368,20 @@ def absent():
     return APIError(404, 40410000)
 
 
+def evidence(cid, *, absent=False, **over):
+    """An exact `OrderEvidenceResult`, valid unless *over* breaks it. Fields
+    are set past the constructor so impossible shapes can be built."""
+    made = OrderEvidenceResult(
+        outcome=OrderLookupOutcome.ABSENT, client_order_id=cid,
+        http_status=404, broker_code=40410000) if absent else \
+        OrderEvidenceResult(outcome=OrderLookupOutcome.FOUND,
+                            client_order_id=cid, order={},
+                            filled_qty_present=True, legs_present=False)
+    for name, value in over.items():
+        object.__setattr__(made, name, value)
+    return made
+
+
 # ===========================================================================
 # K. Committed behaviour the contract relies on
 # ===========================================================================
@@ -507,7 +522,7 @@ class TestCommittedBehaviour:
                           (dict(id=BadStr()), TypeError)):
             client = client_for(Trading({cid: found(**over)}))
             with pytest.raises(exc):
-                client.lookup_order_by_client_order_id(cid)
+                client.lookup_order_evidence_by_client_order_id(cid)
 
         class D(dict):
             client_order_id = cid
@@ -521,22 +536,24 @@ class TestCommittedBehaviour:
                 Trading({cid: lambda c: body})))
 
         client = client_for(Trading())
-        client.lookup_order_by_client_order_id = lambda c: object()
+        client.lookup_order_evidence_by_client_order_id = lambda c: object()
         report = observe_submission_debt(replay=replay, client=client)
         assert report.observations[0].kind is \
             ObservationKind.LOOKUP_INCONCLUSIVE
 
-        class Raising(OrderLookupResult):
+        class Raising(OrderEvidenceResult):
             @property
             def outcome(self):
                 raise LookupError("boom")
 
-        client.lookup_order_by_client_order_id = lambda c: Raising.__new__(
+        client.lookup_order_evidence_by_client_order_id = lambda c: Raising.__new__(
             Raising)
-        with pytest.raises(LookupError):
-            observe_submission_debt(replay=replay, client=client)
+        # Only the exact type is evidence; the subclass is never read.
+        report = observe_submission_debt(replay=replay, client=client)
+        assert report.observations[0].kind is \
+            ObservationKind.LOOKUP_INCONCLUSIVE
 
-        client.lookup_order_by_client_order_id = lambda c: OrderLookupResult(
+        client.lookup_order_evidence_by_client_order_id = lambda c: OrderEvidenceResult(
             outcome=OrderLookupOutcome.ABSENT, client_order_id=c)
         report = observe_submission_debt(replay=replay, client=client)
         assert report.observations[0].kind is ObservationKind.ABSENT
@@ -548,14 +565,14 @@ class TestCommittedBehaviour:
         cid = build(tmp_path, [(1, S.AMBIGUOUS, {}, None)])[1]
         for exc in (ValueError("v"), RuntimeError("r"), TypeError("t")):
             result = client_for(Trading({cid: exc})) \
-                .lookup_order_by_client_order_id(cid)
+                .lookup_order_evidence_by_client_order_id(cid)
             assert result.outcome is OrderLookupOutcome.INCONCLUSIVE
             assert result.exception_type == type(exc).__name__
             assert REC._lookup_shape_ok(result, cid)
         for exc in (KeyboardInterrupt(), SystemExit(2)):
             with pytest.raises(type(exc)):
                 client_for(Trading({cid: exc})) \
-                    .lookup_order_by_client_order_id(cid)
+                    .lookup_order_evidence_by_client_order_id(cid)
 
 
 # ---------------------------------------------------------------------------
@@ -978,11 +995,11 @@ class TestRecording:
             obligations=dict(s.replay.intents),
             previous=T0)
         first = sorted(ids.values())[0]
-        proxy.lookup_order_by_client_order_id(first)
+        proxy.lookup_order_evidence_by_client_order_id(first)
         with pytest.raises(SubmissionObservationRecorderDefect):
-            proxy.lookup_order_by_client_order_id(first)
+            proxy.lookup_order_evidence_by_client_order_id(first)
         with pytest.raises(SubmissionObservationRecorderDefect):
-            proxy.lookup_order_by_client_order_id("not-an-obligation")
+            proxy.lookup_order_evidence_by_client_order_id("not-an-obligation")
 
     def test_a23_no_obligations(self, tmp_path, sessions):
         build(tmp_path, [(1, S.ACKNOWLEDGED, {}, X),
@@ -1083,7 +1100,7 @@ class TestRefusals:
             def account_identity(self):
                 return ACCOUNT
 
-            def lookup_order_by_client_order_id(self, cid):
+            def lookup_order_evidence_by_client_order_id(self, cid):
                 raise AssertionError("duck reached")
 
         def overridden(name):
@@ -1099,7 +1116,7 @@ class TestRefusals:
             lambda t: run(s, client_for(t, account="   ")),
             lambda t: run(s, Duck()),
             lambda t: run(live, client_for(t)),
-            overridden("lookup_order_by_client_order_id"),
+            overridden("lookup_order_evidence_by_client_order_id"),
             overridden("account_identity"),
         ]
         for call in cases:
@@ -1390,57 +1407,54 @@ class TestConcurrency:
         assert result.lookups == 1 and _sha(tmp_path) == before
 
     @pytest.mark.parametrize("make", [
-        lambda c: OrderLookupResult.__new__(type(
-            "Sub", (OrderLookupResult,), {})),
-        lambda c: OrderLookupResult(outcome="found", client_order_id=c),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.ABSENT,
-                                    client_order_id=c.encode(),
-                                    http_status=404, broker_code=40410000),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.ABSENT,
-                                    client_order_id=c + "x",
-                                    http_status=404, broker_code=40410000),
+        lambda c: OrderEvidenceResult.__new__(type(
+            "Sub", (OrderEvidenceResult,), {})),
         lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c, order=[1]),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c,
-                                    order=type("D", (dict,), {})()),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c, order={"qty": 1}),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c, order={"qty": "1"}),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c,
-                                    order={"filled_qty": True}),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.FOUND,
-                                    client_order_id=c, order={},
-                                    http_status=200),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.ABSENT,
-                                    client_order_id=c),
-        lambda c: OrderLookupResult(outcome=OrderLookupOutcome.ABSENT,
-                                    client_order_id=c, http_status=404,
-                                    broker_code=True),
-        lambda c: OrderLookupResult(
-            outcome=OrderLookupOutcome.PERMANENT_FAILURE, client_order_id=c,
-            http_status=404, broker_code=40410000),
-        lambda c: OrderLookupResult(
-            outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
-            http_status=404, broker_code=40410000),
-        lambda c: OrderLookupResult(
-            outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
-            order={}),
-        lambda c: OrderLookupResult(
-            outcome=OrderLookupOutcome.INCONCLUSIVE, client_order_id=c,
-            exception_type=7),
-    ], ids=["subclass", "non-member", "bytes-id", "other-id", "list-order",
-            "dict-subclass", "int-qty", "str-qty", "bool-fill",
-            "found-with-status", "bare-absent", "bool-code",
+                                    client_order_id=c, order={}),
+        lambda c: evidence(c, outcome="found"),
+        lambda c: evidence(c.encode(), absent=True),
+        lambda c: evidence(c + "x", absent=True),
+        lambda c: evidence(c, order=[1]),
+        lambda c: evidence(c, order=type("D", (dict,), {})()),
+        lambda c: evidence(c, order={"qty": 1}),
+        lambda c: evidence(c, order={"qty": "1"}),
+        lambda c: evidence(c, order={"filled_qty": True}),
+        lambda c: evidence(c, http_status=200),
+        lambda c: evidence(c, absent=True, http_status=None,
+                           broker_code=None),
+        lambda c: evidence(c, absent=True, broker_code=True),
+        lambda c: evidence(c, absent=True,
+                           outcome=OrderLookupOutcome.PERMANENT_FAILURE),
+        lambda c: evidence(c, absent=True,
+                           outcome=OrderLookupOutcome.INCONCLUSIVE),
+        lambda c: evidence(c, absent=True, http_status=None,
+                           broker_code=None, order={},
+                           outcome=OrderLookupOutcome.INCONCLUSIVE),
+        lambda c: evidence(c, absent=True, http_status=None,
+                           broker_code=None, exception_type=7,
+                           outcome=OrderLookupOutcome.INCONCLUSIVE),
+        lambda c: evidence(c, filled_qty_present=None),
+        lambda c: evidence(c, filled_qty_present=1),
+        lambda c: evidence(c, filled_qty_present="False"),
+        lambda c: evidence(c, legs_present=None),
+        lambda c: evidence(c, order_class=7),
+        lambda c: evidence(c, replaces=uuid.uuid4()),
+        lambda c: evidence(c, replaced_by=b"x"),
+        lambda c: evidence(c, absent=True, filled_qty_present=False),
+        lambda c: evidence(c, absent=True, legs_present=False),
+    ], ids=["subclass", "old-result-type", "non-member", "bytes-id",
+            "other-id", "list-order", "dict-subclass", "int-qty", "str-qty",
+            "bool-fill", "found-with-status", "bare-absent", "bool-code",
             "permanent-404", "inconclusive-absent-shape",
-            "inconclusive-with-order", "int-exception-name"])
+            "inconclusive-with-order", "int-exception-name",
+            "presence-none", "presence-int", "presence-str", "legs-none",
+            "int-order-class", "uuid-replaces", "bytes-replaced-by",
+            "absent-with-presence", "absent-with-legs"])
     def test_a37_malformed_results_stop_before_classification(
             self, tmp_path, sessions, make):
         ids, s = journal(tmp_path, sessions, n=2)
         client = client_for(Trading())
-        real = client.lookup_order_by_client_order_id
+        real = client.lookup_order_evidence_by_client_order_id
         made = []
 
         # The shape check runs on what the genuine lookup returns; replace
@@ -1453,7 +1467,7 @@ class TestConcurrency:
 
         before = _sha(tmp_path)
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(AlpacaClient, "lookup_order_by_client_order_id",
+            mp.setattr(AlpacaClient, "lookup_order_evidence_by_client_order_id",
                        lookup)
             result = run(s, client)
         assert (result.status, result.unrecorded_reason,
@@ -1535,7 +1549,7 @@ class TestConcurrency:
         real = OBS.classify_observation
 
         def mutate_then_classify(**kw):
-            kw["result"].http_status = 999
+            object.__setattr__(kw["result"], "http_status", 999)
             return real(**kw)
 
         with pytest.MonkeyPatch.context() as mp:
@@ -1606,7 +1620,7 @@ class TestClientBoundary:
         client = client_for(Trading({cid: nested}))
         # The genuine lookup method, not an override.
         assert type(client) is AlpacaClient
-        assert "lookup_order_by_client_order_id" not in vars(client)
+        assert "lookup_order_evidence_by_client_order_id" not in vars(client)
         result = run(s, client)
 
         # Inner: refused before any lookup or append of its own.
@@ -1616,7 +1630,7 @@ class TestClientBoundary:
         assert inner_trading.calls == []
         # The client converted it through its genuine path: a returned,
         # exact, shape-valid INCONCLUSIVE naming the class, no codes.
-        assert seen == [(OrderLookupResult, OrderLookupOutcome.INCONCLUSIVE,
+        assert seen == [(OrderEvidenceResult, OrderLookupOutcome.INCONCLUSIVE,
                          None, None,
                          "SubmissionObservationRecordingRefused", True)]
         # Outer: exactly one durable LOOKUP_INCONCLUSIVE.
@@ -1683,6 +1697,135 @@ class TestClientBoundary:
             RecordingStatus.RECORDED
         s.close()
         assert admission_inputs(fresh_replay(tmp_path)) == before_inputs
+
+
+# ===========================================================================
+# G1. An unreported fill (SDK `filled_qty` None) is never recorded as zero
+# ===========================================================================
+
+class TestUnreportedFill:
+
+    def test_g1_valid_envelopes_pass_the_shape_check(self):
+        """The malformed table's base shapes are themselves accepted."""
+        assert REC._lookup_shape_ok(evidence("c"), "c")
+        assert REC._lookup_shape_ok(evidence("c", filled_qty_present=False),
+                                    "c")
+        assert REC._lookup_shape_ok(evidence("c", absent=True), "c")
+
+    @pytest.mark.parametrize("status", ["canceled", "expired", "new",
+                                        "mystery", "filled"])
+    def test_g1_recorded_as_a_check_only_candidate_and_debt_survives(
+            self, tmp_path, sessions, status):
+        (cid,), s = journal(tmp_path, sessions, n=1)
+        before, inputs = classify_replay_eligibility(s), \
+            admission_inputs(s.replay)
+        result = run(s, client_for(Trading({cid: found(
+            id=X, status=status, filled_qty=None)})))
+        assert result.status is RecordingStatus.RECORDED
+        assert result.obligations_remaining_blocking == (cid,)
+        assert_still_blocked(tmp_path, s, before, sessions)
+        replay = sessions[-1].replay
+        assert admission_inputs(replay) == inputs
+        state = replay.submission_observations
+        (record,) = state.latest
+        assert record.kind is K.INCONSISTENT_FIELDS
+        assert record.mismatched_fields == ("filled_qty",)
+        assert record.broker_order_id is None
+        assert record.candidate_broker_order_id == X
+        assert record.order_status is None and record.filled_quantity is None
+        assert dict(state.owners) == {} and dict(state.reservations) == {}
+        assert dict(state.candidates) == {X: frozenset({cid})}
+
+    def test_g1_explicit_zero_and_partial_fill_are_unchanged(
+            self, tmp_path, sessions):
+        ids, s = journal(tmp_path, sessions, n=2)
+        run(s, client_for(Trading({
+            ids[0]: found(id=X, status="canceled", filled_qty=0),
+            ids[1]: found(id=Y, status="canceled", filled_qty="0.4",
+                          filled_avg_price="100")})))
+        s.close()
+        state = fresh_replay(tmp_path).submission_observations
+        assert [(r.kind, r.broker_order_id, r.filled_quantity)
+                for r in state.latest] == [(K.TERMINAL_DEAD, X, 0.0),
+                                           (K.TERMINAL_DEAD, Y, 0.4)]
+        assert dict(state.owners) == {X: ids[0], Y: ids[1]}
+
+    def test_g1_a_candidate_reserves_nothing_against_another_intent(
+            self, tmp_path, sessions):
+        ids, s = journal(tmp_path, sessions, n=2)
+        a, b = ids
+        assert run(s, client_for(Trading({
+            a: found(id=X, filled_qty=None), b: absent()}))).status is \
+            RecordingStatus.RECORDED
+        assert run(s, client_for(Trading({
+            a: absent(), b: found(id=X)}))).status is RecordingStatus.RECORDED
+        s.close()
+        state = fresh_replay(tmp_path).submission_observations
+        assert dict(state.owners) == {X: b}
+        assert dict(state.candidates) == {X: frozenset({a})}
+
+    def test_g1_candidate_conflicts_write_nothing(self, tmp_path, sessions):
+        ids = build(tmp_path, [(1, S.AMBIGUOUS, {}, None),
+                               (2, S.UNRESOLVED, {}, X),
+                               (3, S.AMBIGUOUS, {}, None)])
+        s = open_session(tmp_path, sessions)
+        ok = {ids[1]: absent(), ids[2]: found(id=X), ids[3]: absent()}
+        # Held through a transition: the observer aborts.
+        before = _sha(tmp_path)
+        with pytest.raises(SubmissionObservationAborted) as info:
+            run(s, client_for(Trading({**ok, ids[1]: found(
+                id=X, filled_qty=None)})))
+        assert info.value.reason is AbortReason.BROKER_ID_CONFLICT
+        assert _sha(tmp_path) == before
+        # Reserved by an earlier observation: the preflight refuses.
+        assert run(s, client_for(Trading({**ok, ids[3]: found(id=Y)}))
+                   ).status is RecordingStatus.RECORDED
+        before = _sha(tmp_path)
+        result = run(s, client_for(Trading({**ok, ids[1]: found(
+            id=Y, filled_qty=None)})))
+        assert (result.status, result.unrecorded_reason,
+                result.unrecorded_client_order_id) == (
+            RecordingStatus.NOT_RECORDED, UnrecordedReason.OWNERSHIP_CONFLICT,
+            ids[1])
+        assert _sha(tmp_path) == before
+
+    def test_g1_a_wrong_identity_still_aborts(self, tmp_path, sessions):
+        (cid,), s = journal(tmp_path, sessions, n=1)
+        before = _sha(tmp_path)
+        with pytest.raises(SubmissionObservationAborted) as info:
+            run(s, client_for(Trading({cid: lambda c: sdk_order(
+                c + "-other", filled_qty=None)})))
+        assert info.value.reason is AbortReason.IDENTITY_MISMATCH
+        assert _sha(tmp_path) == before
+
+    def test_g1_absent_attribute_and_unconvertible_value_still_raise(
+            self, tmp_path, sessions):
+        """Existing fail-closed behaviour, not reclassified as missing."""
+        (cid,), s = journal(tmp_path, sessions, n=1)
+        before = _sha(tmp_path)
+
+        def no_attribute(c):
+            order = sdk_order(c)
+            del order.filled_qty
+            return order
+
+        for answer, exc in ((no_attribute, AttributeError),
+                            (found(filled_qty="abc"), ValueError)):
+            with pytest.raises(exc):
+                run(s, client_for(Trading({cid: answer})))
+        assert _sha(tmp_path) == before
+        assert s.writer.state is WriterState.READY
+
+    def test_g1_the_old_lookup_is_never_called(self, tmp_path, sessions,
+                                               monkeypatch):
+        def bomb(self, cid):
+            raise AssertionError("old lookup reached")
+        monkeypatch.setattr(AlpacaClient, "lookup_order_by_client_order_id",
+                            bomb)
+        ids, s = journal(tmp_path, sessions, n=2)
+        trading = Trading()
+        assert run(s, client_for(trading)).status is RecordingStatus.RECORDED
+        assert trading.calls == ids
 
 
 # ===========================================================================
@@ -2346,7 +2489,7 @@ class TestCensus:
         tree = _tree()
         assert _attrs_on(tree, "client", "_client") == {
             "is_paper", "account_identity",
-            "lookup_order_by_client_order_id"}
+            "lookup_order_evidence_by_client_order_id"}
         assert _attrs_on(tree, "writer", "_writer") == {
             "state", "mode", "fingerprint", "submission_observations",
             "append_submission_observation_at_next_seq",

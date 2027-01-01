@@ -714,6 +714,29 @@ class TestEvidenceOnly:
         assert BLOCKING in out and len(closes) == 1
         assert set(cids) - set(before)       # the ACKNOWLEDGED one is not debt
 
+    def test_b05_unreported_fill_is_recorded_inconsistent_and_blocks(
+            self, closes):
+        """G1: SDK `filled_qty` None on a dead order is not a zero fill."""
+        (cid,) = seed([S.AMBIGUOUS])
+        before, _ = fresh()
+        trading = Trading({cid: lambda c: sdk_order(
+            c, status="canceled", filled_qty=None)})
+        code, out = go(factory=Factory(client_for(trading)))
+        assert code == CMD.EXIT_COMPLETE, out
+        assert BLOCKING in out and rows() == 1 and len(closes) == 1
+        assert fresh() == (before, ReplayEligibility.RECONCILIATION_REQUIRED)
+        session = open_journal_session(mode=PAPER, account_id=ACCOUNT,
+                                       allow_create=False)
+        try:
+            state = session.replay.submission_observations
+        finally:
+            session.close()
+        (record,) = state.latest
+        assert record.kind.value == ObservationKind.INCONSISTENT_FIELDS.value
+        assert record.mismatched_fields == ("filled_qty",)
+        assert record.candidate_broker_order_id == sdk_order(cid).id
+        assert dict(state.owners) == {} and dict(state.reservations) == {}
+
     def test_b05_no_obligations(self, closes):
         seed([S.ACKNOWLEDGED])
         trading = Trading()
