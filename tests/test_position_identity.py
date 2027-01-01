@@ -1320,7 +1320,9 @@ class TestPreservation:
             monkeypatch.setattr(ex, "_crypto_quantity_refusal",
                                 lambda *a, **k: None)
             monkeypatch.setattr(ex, "_poll_for_fill", lambda *a, **k: "new")
-            decision = SimpleNamespace(approved=True)
+            from core.risk_manager import DecisionAction
+            decision = SimpleNamespace(approved=True,
+                                       action=DecisionAction.ENTRY)
 
             for n, canonical in enumerate(CRYPTO, start=1):
                 signal = SimpleNamespace(

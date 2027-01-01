@@ -227,7 +227,9 @@ class TestRefusal:
         for name in ("submit_order", "_protected_submit",
                      "_protected_initial_submit", "_protected_cancel",
                      "_submit_market_retry", "_poll_for_fill",
-                     "_finalize_fill", "close_all_positions"):
+                     "_finalize_fill", "close_all_positions",
+                     # F12 S4: nor the inactive reduction route.
+                     "submit_reduction"):
             monkeypatch.setattr(ex, name,
                                 lambda *a, _n=name, **k: rerouted.append(_n))
         leases = []

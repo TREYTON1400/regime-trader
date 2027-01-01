@@ -201,8 +201,10 @@ def _trade_signal(symbol="SPY", side="buy",
 
 
 def _decision(approved=True):
+    from core.risk_manager import DecisionAction
     d = MagicMock(name="RiskDecision")
     d.approved = approved
+    d.action = DecisionAction.ENTRY      # F12 S4: exact ENTRY is required
     d.adjusted_size = 10.0
     d.proposed_weight = 0.1
     d.reason = MagicMock()
@@ -1346,8 +1348,11 @@ class TestDryRunInteraction:
         # the ring -- it refuses unconditionally, before the gate or any
         # contact.
         # NINE SINCE FULL D8: `run_d8_attempt` carries its own gate.
-        assert len(gated) == 9, sorted(gated)
+        # TEN SINCE F12 S4: `submit_reduction` (inactive; no production
+        # caller) refuses dry-run first, before flow admission.
+        assert len(gated) == 10, sorted(gated)
         assert "run_d8_attempt" in gated, sorted(gated)
+        assert "submit_reduction" in gated, sorted(gated)
         assert "close_position" not in gated, sorted(gated)
         for retired in RETIRED_ENTRY_METHODS:
             assert retired not in gated, (retired, sorted(gated))
@@ -1481,3 +1486,115 @@ class TestBoundary:
     def test_batch_predict_still_deferred(self):
         from core.hmm_engine import HMMEngine
         assert "pd.Timestamp.now()" in inspect.getsource(HMMEngine.batch_predict)
+
+
+# ---------------------------------------------------------------------------
+# F12 S4 (A3)  Strict ENTRY action precedes freshness and every read
+# ---------------------------------------------------------------------------
+
+class _ForeignAction(__import__("enum").Enum):
+    ENTRY = "entry"
+
+
+def _malformed_actions():
+    from core.risk_manager import DecisionAction
+    return {
+        "reduce": DecisionAction.REDUCE,
+        "missing": _MISSING_ACTION,
+        "none": None,
+        "str_entry": "entry",
+        "str_reduce": "reduce",
+        "foreign_enum_entry": _ForeignAction.ENTRY,
+        "magicmock": MagicMock(name="action"),
+    }
+
+
+_MISSING_ACTION = object()
+
+
+def _decision_with(action, *, approved=True):
+    from types import SimpleNamespace
+    d = SimpleNamespace(approved=approved, adjusted_size=10.0,
+                        proposed_weight=0.1,
+                        reason=SimpleNamespace(value="approved"))
+    if action is not _MISSING_ACTION:
+        d.action = action
+    return d
+
+
+class _SpyClock:
+    def __init__(self, now=NOW):
+        self.calls = 0
+        self._now = now
+
+    def __call__(self):
+        self.calls += 1
+        return self._now
+
+
+class TestStrictActionPrecedesFreshness:
+    """A3: a stale BUY carrying anything but the exact ENTRY member is
+    refused for the ACTION, before the clock, the freshness backstop, the
+    quote, the client and the journal are touched."""
+
+    def _ex(self):
+        client = _broker_client()
+        log = MagicMock(name="TradeLogger")
+        quotes = []
+        ex = _executor(client, logger=log,
+                       quote_fetcher=lambda s: quotes.append(s))
+        clock = _SpyClock()
+        ex._now_fn = clock
+        journal = []
+        real_submit = ex._submission_boundary.submit
+
+        def submit(*a, **k):
+            journal.append(a)
+            return real_submit(*a, **k)
+        ex._submission_boundary.submit = submit
+        return ex, client, log, quotes, clock, journal
+
+    @pytest.mark.parametrize("stale", ["market_data", "regime"])
+    @pytest.mark.parametrize("case", sorted(_malformed_actions()))
+    def test_a3_malformed_action_refused_before_freshness(self, case, stale):
+        ex, client, log, quotes, clock, journal = self._ex()
+        sig = (_trade_signal(market_data_asof=STALE_EQUITY)
+               if stale == "market_data"
+               else _trade_signal(regime_asof=STALE_REGIME))
+        intent = entry_intent()
+        with pytest.raises(ValueError, match="DecisionAction.ENTRY"):
+            ex.submit_order(sig, _decision_with(_malformed_actions()[case]),
+                            intent=intent)
+        assert clock.calls == 0
+        assert not log.critical.called          # no STALE PROVENANCE record
+        assert quotes == []
+        assert _mutations(client) == []
+        assert client._trading.submit_order.call_count == 0
+        assert client.get_position.call_count == 0
+        assert journal == []
+
+    def test_a3_valid_entry_with_a_stale_buy_still_refuses_for_staleness(self):
+        from core.risk_manager import DecisionAction
+        ex, client, log, quotes, clock, _ = self._ex()
+        with pytest.raises(StaleMarketDataError):
+            ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
+                            _decision_with(DecisionAction.ENTRY),
+                            intent=entry_intent())
+        assert clock.calls >= 1 and log.critical.called
+        assert _mutations(client) == []
+
+    def test_a3_valid_entry_with_a_fresh_buy_reaches_the_send(self):
+        from core.risk_manager import DecisionAction
+        ex, client, *_ = self._ex()
+        ex._quote_fetcher = lambda sym: _b3b_quote(sym, now=NOW)
+        ex.submit_order(_trade_signal(), _decision_with(DecisionAction.ENTRY),
+                        intent=entry_intent())
+        assert client._trading.submit_order.call_count == 1
+
+    def test_a3_unapproved_stale_buy_is_not_approved(self):
+        ex, client, log, quotes, clock, _ = self._ex()
+        with pytest.raises(ValueError, match="not approved"):
+            ex.submit_order(_trade_signal(market_data_asof=STALE_EQUITY),
+                            _decision_with(_MISSING_ACTION, approved=False),
+                            intent=entry_intent())
+        assert clock.calls == 0 and _mutations(client) == []

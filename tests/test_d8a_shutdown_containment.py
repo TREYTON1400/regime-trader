@@ -499,7 +499,9 @@ class TestShutdownSendsNothing:
             # _d8_run_targets and every other executor use).
             assert not (attrs & {"submit_order", "_protected_cancel",
                                  "_protected_submit",
-                                 "_protected_initial_submit"}), (name, attrs)
+                                 "_protected_initial_submit",
+                                 # F12 S4: the inactive reduction route.
+                                 "submit_reduction"}), (name, attrs)
 
 
 # ===========================================================================

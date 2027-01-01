@@ -640,7 +640,8 @@ class TestUnwired:
 
     def test_exactly_one_production_module_calls_the_new_primitive(self):
         """
-        WAS "zero callers", then "exactly one, named". NOW EXACTLY TWO,
+        WAS "zero callers", then "exactly one, named", then two, then three
+        (L2-R2). NOW EXACTLY FOUR (F12 S4); the history below began at TWO,
         and they are the primitive's two reasons to exist. The adapter in
         `order_executor.py` turns a read into the verdict the cancellation
         boundary acts on BEFORE a DELETE. `cancel_reconciler.py` uses the
@@ -665,8 +666,11 @@ class TestUnwired:
         # Circuit-breaker L2-R2: the liquidation recovery reader is the THIRD
         # read-only consumer, reading attributed CLOSE orders after a bulk
         # liquidation. It reaches no mutation API through it.
+        # F12 S4: the in-lease inventory snapshot's conservative by-ID
+        # observation is the FOURTH read-only consumer. It reaches no
+        # mutation API through it.
         assert callers == ["cancel_reconciler.py", "liquidation_recovery.py",
-                           "order_executor.py"], callers
+                           "order_executor.py", "portfolio_snapshot.py"], callers
 
     def test_the_exact_lookup_is_used_only_by_the_cancel_adapter(self):
         """

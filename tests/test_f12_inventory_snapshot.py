@@ -28,7 +28,7 @@ from core.alpaca_client import (
     InventoryProvenanceError, InventoryReadError, PositionsReadError,
     RawOpenOrdersRead,
 )
-from core.journal_identity import fingerprint_digest
+from core.journal_identity import JournalProvenanceBinding, fingerprint_digest
 from core.mutation_journal import JournalMode, account_fingerprint
 from core.symbol_policy import canonical_symbol_map
 
@@ -122,11 +122,17 @@ def make_client(monkeypatch, trading, *, paper=True, account=ACCOUNT):
     return c
 
 
-def journal(fp=FP, replay_fp=None, mode=JournalMode.PAPER, replay_mode=JournalMode.PAPER):
-    writer = SimpleNamespace(mode=mode, fingerprint=fp)
-    replay = SimpleNamespace(mode=replay_mode,
-                             account_fingerprint=fp if replay_fp is None else replay_fp)
-    return writer, replay
+def binding(fp=FP, mode=JournalMode.PAPER):
+    """A REAL scalar binding (F12 S4). In production it is derived only by
+    `SubmissionBoundary.provenance_binding()`; these S3 unit tests build one
+    directly because they exercise the source, not the derivation path."""
+    return JournalProvenanceBinding(writer_mode=mode, writer_fingerprint=fp,
+                                    replay_mode=mode, replay_account_fingerprint=fp)
+
+
+def source(client, b=None, expected=FP):
+    return ps.ClientSnapshotSource(client, binding() if b is None else b,
+                                   expected_account_fingerprint=expected)
 
 
 def acct(equity=100_000.0, cash=50_000.0, trading_blocked=False, account_blocked=False):
@@ -618,32 +624,169 @@ class TestClientSource:
 
     def test_s01_positive_client_bound_bracket(self, monkeypatch):
         c, t = self._client(monkeypatch, ORDERS)
-        w, r = journal()
-        out = snap(ps.ClientSnapshotSource(c, w, r))
+        out = snap(source(c))
         assert out.is_accepted and out.attempts == 1 and len(t.calls) == 2
 
     def test_s02_default_policy_through_client_refuses(self, monkeypatch):
         c, t = self._client(monkeypatch, ORDERS)
-        out = ps.take_bracketed_snapshot(ps.ClientSnapshotSource(c, *journal()))
+        out = ps.take_bracketed_snapshot(source(c))
         assert out.refusal is R.INVENTORY_UNPROVEN and len(t.calls) == 4
 
-    @pytest.mark.parametrize("jkw,ckw", [
-        ({"fp": account_fingerprint(JournalMode.PAPER, OTHER_ACCOUNT)}, {}),
-        ({"replay_fp": "0" * 16}, {}),
-        ({"mode": JournalMode.LIVE}, {}),
-        ({"replay_mode": JournalMode.LIVE}, {}),
-        ({}, {"paper": False}),
-        ({}, {"account": OTHER_ACCOUNT}),
+    @pytest.mark.parametrize("bkw,ckw,expected", [
+        ({"fp": account_fingerprint(JournalMode.PAPER, OTHER_ACCOUNT)}, {}, FP),
+        ({"mode": JournalMode.LIVE, "fp": account_fingerprint(JournalMode.LIVE, ACCOUNT)},
+         {}, FP),
+        ({}, {"paper": False}, FP),
+        ({}, {"account": OTHER_ACCOUNT}, FP),
+        # F12 S4: the caller's cross-check can only refuse.
+        ({}, {}, account_fingerprint(JournalMode.PAPER, OTHER_ACCOUNT)),
+        ({}, {}, None),
     ])
-    def test_s03_provenance_mismatch_refuses_before_any_read(self, monkeypatch, jkw, ckw):
+    def test_s03_provenance_mismatch_refuses_before_any_read(self, monkeypatch, bkw, ckw,
+                                                             expected):
         c, t = self._client(monkeypatch, ORDERS, **ckw)
-        out = snap(ps.ClientSnapshotSource(c, *journal(**jkw)))
+        out = snap(source(c, binding(**bkw), expected=expected))
         assert out.refusal is R.PROVENANCE_MISMATCH and out.attempts == 1
         assert t.calls == []
 
     def test_s04_verify_inventory_provenance_positive(self, monkeypatch):
         c, _ = self._client(monkeypatch, [])
-        assert ps.verify_inventory_provenance(*journal(), c) is None
+        assert ps.verify_inventory_provenance(
+            binding(), c, expected_account_fingerprint=FP) is None
+
+    # -- F12 S4: binding-only provenance -------------------------------
+    @pytest.mark.parametrize("bad", [
+        None, (JournalMode.PAPER, FP),
+        SimpleNamespace(writer_mode=JournalMode.PAPER, writer_fingerprint=FP,
+                        replay_mode=JournalMode.PAPER, replay_account_fingerprint=FP),
+    ])
+    def test_s05_only_an_exact_binding_is_accepted(self, monkeypatch, bad):
+        c, t = self._client(monkeypatch, ORDERS)
+        with pytest.raises(ps.SnapshotProvenanceMismatch, match="binding unsupported"):
+            ps.verify_inventory_provenance(bad, c, expected_account_fingerprint=FP)
+        with pytest.raises(TypeError, match="JournalProvenanceBinding"):
+            ps.ClientSnapshotSource(c, bad, expected_account_fingerprint=FP)
+        assert t.calls == []
+
+    def test_s06_writer_and_replay_objects_are_no_longer_accepted(self, monkeypatch):
+        """The S3 (client, writer, replay) shape is gone: a writer/replay pair
+        cannot stand in for a binding."""
+        c, t = self._client(monkeypatch, ORDERS)
+        writer = SimpleNamespace(mode=JournalMode.PAPER, fingerprint=FP)
+        replay = SimpleNamespace(mode=JournalMode.PAPER, account_fingerprint=FP)
+        with pytest.raises(TypeError):
+            ps.ClientSnapshotSource(c, writer, replay)
+        with pytest.raises(TypeError):
+            ps.ClientSnapshotSource(c, writer, expected_account_fingerprint=FP)
+        assert t.calls == []
+
+    @pytest.mark.parametrize("kw", [
+        {"replay_account_fingerprint": "0" * 16},
+        {"replay_mode": JournalMode.LIVE},
+    ])
+    def test_s07_disagreeing_writer_and_replay_cannot_form_a_binding(self, kw):
+        base = dict(writer_mode=JournalMode.PAPER, writer_fingerprint=FP,
+                    replay_mode=JournalMode.PAPER, replay_account_fingerprint=FP)
+        base.update(kw)
+        with pytest.raises(ValueError):
+            JournalProvenanceBinding(**base)
+
+    @pytest.mark.parametrize("flip_at,reads_before", [
+        ("P", ["I"]), ("A", ["I", "P"]), ("I2", ["I", "P", "A"])])
+    def test_s08_every_read_reverifies_provenance(self, monkeypatch, flip_at,
+                                                  reads_before):
+        """A client whose account changes mid-bracket is refused at the NEXT
+        read, never trusted for the rest of the bracket."""
+        c, t = self._client(monkeypatch, ORDERS)
+        reads = []
+        monkeypatch.setattr(c, "get_positions",
+                            lambda: reads.append("P") or [pos()], raising=False)
+        monkeypatch.setattr(c, "get_account",
+                            lambda: reads.append("A") or acct(), raising=False)
+        src = source(c)
+        real_verify = src._verify
+        flip_on = {"P": 2, "A": 3, "I2": 4}[flip_at]     # I1, P, A, I2
+        n = {"verify": 0}
+
+        def verify():
+            n["verify"] += 1
+            if n["verify"] == 1 and t.calls:
+                raise AssertionError("an inventory read preceded verification")
+            if n["verify"] == flip_on:
+                c._account_id = OTHER_ACCOUNT
+            real_verify()
+
+        monkeypatch.setattr(src, "_verify", verify)
+        out = snap(src)
+        assert out.refusal is R.PROVENANCE_MISMATCH
+        assert len(t.calls) == 1, "the refused read must not reach the venue"
+        assert ["I"] + reads == reads_before
+
+    def test_s09_by_id_read_verifies_first_and_interprets_nothing(self, monkeypatch):
+        c, t = self._client(monkeypatch, ORDERS)
+        seen = []
+        sentinel = object()
+        monkeypatch.setattr(c, "lookup_order_by_broker_order_id",
+                            lambda oid: seen.append(oid) or sentinel, raising=False)
+        src = source(c)
+        assert src.read_order_by_broker_id("b-9") is sentinel and seen == ["b-9"]
+        c._account_id = OTHER_ACCOUNT
+        with pytest.raises(ps.SnapshotProvenanceMismatch):
+            src.read_order_by_broker_id("b-9")
+        assert seen == ["b-9"]
+
+    # -- F12 S4 correction: explicit writer-LIVE / replay-PAPER coverage ---
+    def test_s10_writer_live_replay_paper_cannot_form_a_binding(self, monkeypatch):
+        """The S3 malformed pair `journal(mode=LIVE)`: the writer says LIVE
+        while the replay says PAPER (s07[kw1] covers only the inverse pair).
+
+        Every field is individually valid -- both modes are JournalMode
+        members and both fingerprints are the same well-formed FP, as in the
+        S3 case -- and each consistent pair forms a binding, so the ONLY
+        possible refusal is the constructor's mode-disagreement check. The
+        refusal happens before any snapshot source exists, so no client
+        read can occur."""
+        c, t = self._client(monkeypatch, ORDERS)
+        same_fp = dict(writer_fingerprint=FP, replay_account_fingerprint=FP)
+        for mode in (JournalMode.LIVE, JournalMode.PAPER):
+            JournalProvenanceBinding(writer_mode=mode, replay_mode=mode, **same_fp)
+        with pytest.raises(ValueError,
+                           match=r"^writer and replay disagree on journal mode$"):
+            JournalProvenanceBinding(writer_mode=JournalMode.LIVE,
+                                     replay_mode=JournalMode.PAPER, **same_fp)
+        assert t.calls == []
+
+    # -- F12 S4 correction: explicit writer/replay fingerprint disagreement ---
+    def test_s11_writer_and_replay_fingerprint_disagreement_cannot_form_a_binding(
+            self, monkeypatch):
+        """The S3 case `journal(replay_fp=...)`: writer and replay disagree on
+        the account fingerprint (s07[kw0] uses a malformed 16-character value,
+        which the format check rejects first; it is kept unchanged).
+
+        Both fingerprints here are real, distinct, well-formed fingerprints
+        (32 lowercase hex, from account_fingerprint) and both modes are PAPER.
+        Each fingerprint forms a binding when paired with itself, so neither
+        is invalid input; the format and mode checks run before the
+        fingerprint comparison, so the ONLY possible refusal of a mixed pair
+        is the constructor's fingerprint-disagreement check. The refusal
+        happens before any snapshot source exists, so no client read can
+        occur."""
+        c, t = self._client(monkeypatch, ORDERS)
+        other_fp = account_fingerprint(JournalMode.PAPER, OTHER_ACCOUNT)
+        assert other_fp != FP
+        for fp in (FP, other_fp):
+            JournalProvenanceBinding(writer_mode=JournalMode.PAPER, writer_fingerprint=fp,
+                                     replay_mode=JournalMode.PAPER,
+                                     replay_account_fingerprint=fp)
+        for wfp, rfp in ((FP, other_fp), (other_fp, FP)):
+            with pytest.raises(
+                    ValueError,
+                    match=r"^writer and replay disagree on account fingerprint$"):
+                JournalProvenanceBinding(writer_mode=JournalMode.PAPER,
+                                         writer_fingerprint=wfp,
+                                         replay_mode=JournalMode.PAPER,
+                                         replay_account_fingerprint=rfp)
+        assert t.calls == []
 
 
 # ===========================================================================
@@ -820,7 +963,9 @@ class TestBoundaries:
                     and isinstance(n.func.value, ast.Attribute) \
                     and n.func.value.attr == "_client":
                 calls.add(n.func.attr)
-        assert calls == {"get_open_orders_complete", "get_positions", "get_account"}
+        # F12 S4: plus the by-id observation, still a read.
+        assert calls == {"get_open_orders_complete", "get_positions", "get_account",
+                         "lookup_order_by_broker_order_id"}
 
     def test_x03_no_mutation_authority_or_debt_vocabulary(self):
         tree = ast.parse(self.SRC.read_text())
@@ -832,12 +977,20 @@ class TestBoundaries:
                      "discharge", "RESOLVED"}
         assert names & forbidden == set(), names & forbidden
 
+    #: F12 S4: the executor's in-lease reduction factory is the ONE user --
+    #: its import, its single source construction and its single bracket.
+    #: No other module, and no `get_open_orders_complete` outside the module.
+    #: (Order is the detector's `ast.walk` order, breadth-first.)
+    EXECUTOR_HITS = [("core/order_executor.py", "import"),
+                     ("core/order_executor.py", "take_bracketed_snapshot"),
+                     ("core/order_executor.py", "ClientSnapshotSource")]
+
     def test_x04_no_production_caller(self):
         """AST, not text: a docstring naming the module is not a caller."""
         sources = {str(p.relative_to(ROOT)): p.read_text()
                    for p in list((ROOT / "core").rglob("*.py")) + [ROOT / "main.py"]
                    if p.name != "portfolio_snapshot.py"}
-        assert _production_callers(sources) == []
+        assert _production_callers(sources) == self.EXECUTOR_HITS
 
     @pytest.mark.parametrize("probe,expected", [
         ("from core import portfolio_snapshot as ps\n", [("probe.py", "import")]),
@@ -857,7 +1010,7 @@ class TestBoundaries:
                    for p in list((ROOT / "core").rglob("*.py")) + [ROOT / "main.py"]
                    if p.name != "portfolio_snapshot.py"}
         sources["probe.py"] = probe
-        assert _production_callers(sources) == expected
+        assert _production_callers(sources) == self.EXECUTOR_HITS + expected
 
     def test_x05_merge_result_carries_no_authority(self):
         m = ps.merge_with_ledger(accepted(ORDERS), [view()])
@@ -944,7 +1097,7 @@ class TestClientTransport:
                             raising=False)
         monkeypatch.setattr(c, "get_account", lambda: side.append("A") or acct(),
                             raising=False)
-        out = snap(ps.ClientSnapshotSource(c, *journal()))
+        out = snap(source(c))
         assert out.refusal is R.INVENTORY_READ_FAILED and out.attempts == 1
         assert len(t.calls) == 3 and side == []                  # 3 transport attempts, 1 observation
 
@@ -953,7 +1106,7 @@ class TestClientTransport:
         c, t = self._c(monkeypatch, [[raw()]] * 4)
         monkeypatch.setattr(c, "get_positions", lambda: [pos()], raising=False)
         monkeypatch.setattr(c, "get_account", lambda: acct(), raising=False)
-        out = ps.take_bracketed_snapshot(ps.ClientSnapshotSource(c, *journal()))
+        out = ps.take_bracketed_snapshot(source(c))
         assert out.refusal is R.INVENTORY_UNPROVEN and len(t.calls) == 4
 
     def test_t06_provenance_then_rate_limit_then_get(self, monkeypatch):
@@ -1104,7 +1257,7 @@ class TestClientPositionsCollection:
         c = make_client(monkeypatch, t)
         c._trading = _Combined(t, PositionsTrading(None))
         monkeypatch.setattr(c, "get_account", lambda: acct(), raising=False)
-        out = snap(ps.ClientSnapshotSource(c, *journal()))
+        out = snap(source(c))
         assert out.refusal is R.POSITIONS_READ_FAILED and not out.is_accepted
         assert "PositionsReadError" in out.detail
 

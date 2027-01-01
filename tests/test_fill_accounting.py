@@ -575,7 +575,11 @@ def test_r2_a19_real_trade_logger_swallows_ordinary_failures():
 def test_r2_a20_structural_call_sites():
     src = inspect.getsource(oe.OrderExecutor)
     sites = re.findall(r"self\._finalize_fill\((.*?)\)\n", src, re.S)
-    assert len(sites) == 4
+    # SIX SINCE F12 S4 (owner-authorised census correction): the two
+    # completion branches of the inactive reduction route's ORIGINAL `rb/1`
+    # LIMIT. Their owning method and branches are pinned exactly in
+    # `test_r2_a20b_finalize_fill_ownership_is_exact`.
+    assert len(sites) == 6
     for s in sites:
         assert "client_order_id=outcome.client_order_id" in s
         assert "submitted_qty=" in s
@@ -585,12 +589,138 @@ def test_r2_a20_structural_call_sites():
         assert "REVOKE_REASON_RETRY_UNPROVEN" in s
         assert "prior_avg_price=prior_avg_price" in s
     initial = [s for s in sites if "prior_filled" not in s]
-    assert len(initial) == 2
-    for s in initial:
-        assert "submitted_qty=order_req.qty" in s
+    assert len(initial) == 4
+    # The two ENTRY initial sites are unchanged ...
+    entry_initial = [s for s in initial if "submitted_qty=order_req.qty" in s]
+    assert len(entry_initial) == 2
+    # ... and the two reduction sites report the clamped quantity that was
+    # put on the wire (`LimitOrderRequest(qty=float(send))`), never a
+    # prior fill and never a retry revoke reason.
+    reduction_initial = [s for s in initial
+                         if "submitted_qty=float(sent_qty)" in s]
+    assert len(reduction_initial) == 2
+    for s in reduction_initial:
+        assert "reduction limit order filled" in s
+        assert "revoke_reason" not in s
+        assert "prior_avg_price" not in s
     assert sum("submitted_qty=order_req.qty" in s for s in sites) == 3
     assert sum("submitted_qty=sent_qty[0]" in s for s in sites) == 1
+    assert sum("submitted_qty=float(sent_qty)" in s for s in sites) == 2
     assert "sent_qty[0] = _sent.qty" in src
+
+
+#: F12 S4: every `self._finalize_fill(` call site, by owning method.
+EXPECTED_FINALIZE_OWNERS = {
+    "submit_order": 2,
+    "submit_reduction": 2,
+    "_submit_bounded_retry": 1,
+    "_submit_market_retry": 1,
+}
+
+
+def _finalize_calls(fn):
+    return [n for n in ast.walk(fn) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "_finalize_fill"]
+
+
+def _executor_methods():
+    tree = ast.parse(textwrap.dedent(inspect.getsource(oe.OrderExecutor)))
+    cls = tree.body[0]
+    return {f.name: f for f in cls.body if isinstance(f, ast.FunctionDef)}
+
+
+def test_r2_a20b_finalize_fill_ownership_is_exact():
+    """
+    F12 S4. The six sites are owned exactly as below, and the two new ones
+    cannot finalize the same fill twice or finalize a refusal:
+
+      * `submit_reduction` finalizes only its ORIGINAL LIMIT, once per
+        completion branch -- `final_status == OrderStatus.FILLED` and
+        `plan.already_filled` -- and each branch returns its result on the
+        very next statement, so at most one of them runs and neither can be
+        followed by the retry;
+      * both precede the one `_submit_market_retry` call, and nothing in
+        `submit_reduction` finalizes after it: the retry's fill is finalized
+        only by `_submit_market_retry`'s existing site, which carries the
+        original's fill as `prior_filled` instead of re-finalizing it;
+      * no branch of `_submit_market_retry` that reports a reduction
+        NO-SEND contains a finalization.
+    """
+    methods = _executor_methods()
+    owners = {name: len(_finalize_calls(fn)) for name, fn in methods.items()
+              if _finalize_calls(fn)}
+    assert owners == EXPECTED_FINALIZE_OWNERS, owners
+
+    red = methods["submit_reduction"]
+    retry_calls = [n for n in ast.walk(red) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "_submit_market_retry"]
+    assert len(retry_calls) == 1
+    parents = {}
+    for node in ast.walk(red):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    guards = []
+    for call in _finalize_calls(red):
+        kws = {k.arg: ast.unparse(k.value) for k in call.keywords}
+        assert kws["success"] == "True"
+        assert kws["client_order_id"] == "outcome.client_order_id"
+        assert kws["submitted_qty"] == "float(sent_qty)"
+        assert not {"prior_filled", "prior_avg_price",
+                    "revoke_reason"} & set(kws), kws
+        assert call.lineno < retry_calls[0].lineno
+        # `fill = self._finalize_fill(...)`, then `return ...` next.
+        assign = parents[call]
+        assert isinstance(assign, ast.Assign)
+        branch = parents[assign]
+        assert isinstance(branch, ast.If)
+        body = branch.body
+        idx = body.index(assign)
+        assert isinstance(body[idx + 1], ast.Return)
+        guards.append(ast.unparse(branch.test))
+    assert guards == ["final_status == OrderStatus.FILLED",
+                      "plan.already_filled"], guards
+
+    mr = methods["_submit_market_retry"]
+    no_send_branches = 0
+    for node in ast.walk(mr):
+        if isinstance(node, (ast.If, ast.ExceptHandler)):
+            no_send = [n for n in ast.walk(node) if isinstance(n, ast.Call)
+                       and isinstance(n.func, ast.Attribute)
+                       and n.func.attr == "no_send"]
+            if no_send and isinstance(node, ast.If) and \
+                    ast.unparse(node.test) == "reduction is not None":
+                continue
+            if no_send:
+                no_send_branches += 1
+                assert not _finalize_calls(node), ast.unparse(node)[:200]
+    # Exactly the four reduction NO-SEND reports (two pre-submit refusals,
+    # closed admission, factory refusal) were inspected: not vacuous.
+    assert no_send_branches == 4, no_send_branches
+
+
+def test_r2_a20c_ownership_census_is_not_vacuous():
+    """Moving a reduction finalization after the retry, or adding one to a
+    no-send branch, is detected."""
+    src = textwrap.dedent(inspect.getsource(oe.OrderExecutor))
+    tree = ast.parse(src)
+    cls = tree.body[0]
+    methods = {f.name: f for f in cls.body if isinstance(f, ast.FunctionDef)}
+    owners = {n: len(_finalize_calls(f)) for n, f in methods.items()
+              if _finalize_calls(f)}
+    assert owners == EXPECTED_FINALIZE_OWNERS
+    anchor = ("            retry = self._reduction_retry_attempt("
+              "retry_intent, hook, fill)\n")
+    assert src.count(anchor) == 1
+    mutated = src.replace(anchor, anchor + (
+        "            fill = self._finalize_fill(record, alpaca_id, "
+        "success=True, message='x', client_order_id=outcome."
+        "client_order_id, submitted_qty=float(sent_qty))\n"))
+    cls2 = ast.parse(mutated).body[0]
+    red2 = next(f for f in cls2.body if isinstance(f, ast.FunctionDef)
+                and f.name == "submit_reduction")
+    assert len(_finalize_calls(red2)) == 3
 
 
 # ===========================================================================

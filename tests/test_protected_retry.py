@@ -1526,6 +1526,9 @@ class TestDelegatingBoundariesKeepTheirOwnGate:
         "_submit_bounded_retry",
         "_submit_market_retry",
         "submit_order",
+        # F12 S4: the inactive reduction route, gated by its own first
+        # statement and delegating only to `_protected_submit`.
+        "submit_reduction",
     }
 
     @classmethod
@@ -2699,8 +2702,11 @@ class TestCancelArchitectureIsPinned:
         # Circuit-breaker L2-R2: the liquidation recovery reader is a third,
         # read-only module user outside `OrderExecutor`; the in-executor
         # assertion below is unchanged.
+        # F12 S4: the in-lease inventory snapshot's by-ID observation is a
+        # fourth read-only module user, outside `OrderExecutor`; the
+        # in-executor assertion below is unchanged.
         assert users == ["cancel_reconciler.py", "liquidation_recovery.py",
-                         "order_executor.py"], users
+                         "order_executor.py", "portfolio_snapshot.py"], users
         assert _callers_of("lookup_order_by_broker_order_id") == [
             "_cancel_target_lookup"]
 
@@ -2892,7 +2898,14 @@ class TestCancelArchitectureIsPinned:
                         and isinstance(n.func, ast.Attribute)
                         and n.func.attr == "_reconcile_for_retry"):
                     sites.append(f.name)
-        assert sites == ["order_executor.py"], sites
+        # F12 S4: exactly two call sites, one per send route, each in its
+        # own method and each invoked once per initial order.
+        assert sites == ["order_executor.py", "order_executor.py"], sites
+        assert _callers_of("_reconcile_for_retry") == [
+            "submit_order", "submit_reduction"]
+        for caller in ("submit_order", "submit_reduction"):
+            assert _attr_calls(_method(caller)).count(
+                "_reconcile_for_retry") == 1, caller
         src = pathlib.Path("core/order_executor.py").read_text()
         assert 'order_type in ("market", "limit_retry")' in src, (
             "the one-retry cap is what stops a retry being retried, and it "

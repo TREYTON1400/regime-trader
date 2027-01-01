@@ -1232,10 +1232,121 @@ class TestOwnership:
                     "instance" % item.lineno)
 
     def test_58_replay_is_never_read(self):
+        """
+        F12 S4 NARROWED, NOT REMOVED. The boundary may now describe its own
+        session (`provenance_binding`), which reads exactly two scalar facts
+        of the verified replay: `mode` and `account_fingerprint`. Nothing
+        else of the replay is read anywhere, and nothing replay-shaped is
+        imported or named: no `ReplayResult`, no `IntentReplayState`, no
+        `reconciliation`, no `intents`, no `next_seq`.
+        """
         referenced = _referenced()
-        for forbidden in ("replay", "ReplayResult", "IntentReplayState",
-                          "reconciliation"):
+        for forbidden in ("ReplayResult", "IntentReplayState",
+                          "reconciliation", "intents", "next_seq"):
             assert forbidden not in referenced, forbidden
+        assert _replay_read_violations(
+            _source("core/submission_boundary.py")) == []
+
+    #: Each probe injects ONE forbidden replay read into an otherwise
+    #: unchanged module; the detector must name it.
+    _REPLAY_PROBES = (
+        ("intents read in provenance_binding",
+         "        writer = session.writer\n",
+         "        writer = session.writer\n        _ = replay.intents\n",
+         "replay.intents"),
+        ("next_seq read in provenance_binding",
+         "        writer = session.writer\n",
+         "        writer = session.writer\n        _ = replay.next_seq\n",
+         "replay.next_seq"),
+        ("replay passed on whole",
+         "        writer = session.writer\n",
+         "        writer = session.writer\n        print(replay)\n",
+         "bare replay"),
+        ("replay read outside provenance_binding",
+         "    def _log(self, level: str, message: str, *args: object) -> None:\n",
+         "    def _log(self, level: str, message: str, *args: object) -> None:\n"
+         "        _ = self._session.replay\n",
+         "replay outside provenance_binding: _log"),
+    )
+
+    @pytest.mark.parametrize("label,anchor,injected,expected",
+                             _REPLAY_PROBES,
+                             ids=[p[0] for p in _REPLAY_PROBES])
+    def test_58b_replay_read_detector_is_not_vacuous(
+            self, label, anchor, injected, expected):
+        src = _source("core/submission_boundary.py")
+        assert src.count(anchor) == 1, label
+        mutated = src.replace(anchor, injected)
+        assert mutated != src
+        violations = _replay_read_violations(mutated)
+        assert any(expected in v for v in violations), (label, violations)
+
+    def test_58c_injected_replay_result_name_is_caught(self):
+        src = _source("core/submission_boundary.py")
+        anchor = "        writer = session.writer\n"
+        assert src.count(anchor) == 1
+        tree = ast.parse(src.replace(
+            anchor, anchor + "        _ = ReplayResult\n"))
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        assert "ReplayResult" in names
+
+
+#: F12 S4: the only replay attributes the boundary may read.
+_REPLAY_ALLOWED_ATTRS = frozenset({"mode", "account_fingerprint"})
+
+
+def _replay_read_violations(src):
+    """
+    Every read of a journal replay in `src`, other than the two scalar reads
+    `provenance_binding` is allowed. `session.replay` may be taken only
+    inside `SubmissionBoundary.provenance_binding`; there, the local `replay`
+    may only be compared with `None` or have `mode` / `account_fingerprint`
+    read from it.
+    """
+    tree = ast.parse(src)
+    parent = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+
+    def owner(node):
+        chain = []
+        while node in parent:
+            node = parent[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                chain.append(node.name)
+            elif isinstance(node, ast.ClassDef):
+                chain.append(node.name)
+        return ".".join(reversed(chain))
+
+    allowed_owner = "SubmissionBoundary.provenance_binding"
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "replay":
+            where = owner(node)
+            if where != allowed_owner:
+                out.append("replay outside provenance_binding: %s"
+                           % where.split(".")[-1])
+        if isinstance(node, ast.Name) and node.id == "replay":
+            where = owner(node)
+            if where != allowed_owner:
+                out.append("replay outside provenance_binding: %s"
+                           % where.split(".")[-1])
+                continue
+            if isinstance(node.ctx, ast.Store):
+                continue
+            up = parent[node]
+            if isinstance(up, ast.Attribute) and up.value is node:
+                if up.attr not in _REPLAY_ALLOWED_ATTRS:
+                    out.append("replay.%s" % up.attr)
+                continue
+            if (isinstance(up, ast.Compare) and up.left is node
+                    and len(up.ops) == 1 and isinstance(up.ops[0], ast.Is)
+                    and isinstance(up.comparators[0], ast.Constant)
+                    and up.comparators[0].value is None):
+                continue
+            out.append("bare replay at line %d" % node.lineno)
+    return out
 
 
 # ===========================================================================

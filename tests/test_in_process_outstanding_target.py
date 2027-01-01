@@ -908,15 +908,20 @@ class TestSubmitChokepoint:
                     and n.func.attr == "_protected_submit"
                     for n in ast.walk(fn)):
                 owners.add(fn.name)
+        # F12 S4: `submit_reduction` is the fourth owner. It is inactive
+        # (no production caller) and is NOT reachable from the ENTRY path.
         assert owners == {"_protected_initial_submit", "_submit_bounded_retry",
-                          "_submit_market_retry"}
+                          "_submit_market_retry", "submit_reduction"}
+        entry_owners = owners - {"submit_reduction"}
         submit = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
                       and f.name == "submit_order")
         called = {n.func.attr for n in ast.walk(submit)
                   if isinstance(n, ast.Call)
                   and isinstance(n.func, ast.Attribute)}
-        assert owners <= called, (
-            "submit_order must reach every protected entry point")
+        assert entry_owners <= called, (
+            "submit_order must reach every ENTRY protected entry point")
+        assert "submit_reduction" not in called, (
+            "the ENTRY path must never reach the reduction route")
 
     def test_both_bar_handlers_submit_only_through_the_executor(self):
         """
@@ -1259,8 +1264,10 @@ class TestUnprovenSubmissionContainment:
             symbol="SPY", side="buy", entry_price=100.0, stop_loss=95.0,
             regime_name="low_vol", confidence=0.8,
             market_data_asof=pd.Timestamp(NOW), regime_asof=pd.Timestamp(NOW))
-        return ex.submit_order(signal, SimpleNamespace(approved=True),
-                               intent=entry_intent())
+        from core.risk_manager import DecisionAction
+        return ex.submit_order(
+            signal, SimpleNamespace(approved=True, action=DecisionAction.ENTRY),
+            intent=entry_intent())
 
     # -- R-1 triggers ------------------------------------------------------
 
@@ -1474,7 +1481,7 @@ class TestUnprovenSubmissionContainment:
         # starts with the helper and re-raises; each retry's statement after
         # its guarded poll is the helper.
         for name in ("submit_order", "_submit_bounded_retry",
-                     "_submit_market_retry"):
+                     "_submit_market_retry", "submit_reduction"):
             guards = [h for n in ast.walk(fns[name])
                       if isinstance(n, ast.Try) for h in n.handlers
                       if isinstance(h.type, ast.Name)

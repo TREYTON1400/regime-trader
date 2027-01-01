@@ -89,6 +89,10 @@ MUTATION_BOUNDARIES = (
     # its own dry-run gate; it names the client DELETE only inside the nested
     # `mutate`, under the attempt lease.
     "run_d8_attempt",
+    # F12 S4: the inactive reduction route. Its first statement is its own
+    # dry-run gate, before flow admission and validation; its send goes
+    # through `_protected_submit`, so it delegates like `submit_order`.
+    "submit_reduction",
     # `cancel_order` AND `cancel_order_by_id` LEFT THIS INVENTORY IN F17
     # RAW-CANCEL CONTAINMENT, for the reason `close_all_positions` did: they
     # no longer cause a broker mutation in ANY mode -- each refuses with
@@ -253,8 +257,10 @@ def _fresh_provenance():
 
 
 def _decision(approved=True):
+    from core.risk_manager import DecisionAction
     dec = MagicMock(name="RiskDecision")
     dec.approved = approved
+    dec.action = DecisionAction.ENTRY    # F12 S4: exact ENTRY is required
     dec.adjusted_size = 10.0
     dec.proposed_weight = 0.1
     dec.reason = MagicMock()
@@ -348,6 +354,12 @@ def _invoke(executor, name):
                   request_factory=lambda: (_ for _ in ()).throw(
                       AssertionError("request factory ran under dry-run")),
                   where="_protected_submit", symbol="SPY")
+    if name == "submit_reduction":
+        # F12 S4. Dry-run is refused FIRST, before flow admission and before
+        # any argument is examined, so placeholders suffice; in live mode
+        # these inputs are refused by pure validation before anything
+        # stateful.
+        return fn(_signal(), _decision(), intent=entry_intent(), clamp=None)
     if name == "submit_bracket_order":
         return fn(_signal(), _decision())
     if name == "_submit_market_retry":
@@ -1206,11 +1218,14 @@ class TestSurfaceIsComplete:
         # happens inside `_protected_cancel`, so it no longer NAMES a
         # mutator while still causing one and still carrying its own gate.
         delegating = sorted(set(MUTATION_BOUNDARIES) - derived)
+        # SIX SINCE F12 S4: `submit_reduction` sends only through
+        # `_protected_submit` (and reconciles through `_reconcile_for_retry`).
         assert delegating == ["_protected_initial_submit",
                               "_reconcile_for_retry",
                               "_submit_bounded_retry",
                               "_submit_market_retry",
-                              "submit_order"], (
+                              "submit_order",
+                              "submit_reduction"], (
             f"a declared boundary stopped naming a broker mutator: "
             f"{delegating}"
         )
@@ -1233,7 +1248,7 @@ class TestSurfaceIsComplete:
         # F17-7: and each protected sender must reach the shared core, so a
         # retry cannot quietly regain a broker call of its own.
         for sender in ("_protected_initial_submit", "_submit_bounded_retry",
-                       "_submit_market_retry"):
+                       "_submit_market_retry", "submit_reduction"):
             sfn = next(f for f in klass.body
                        if isinstance(f, _ast.FunctionDef) and f.name == sender)
             reached = {node.func.attr for node in _ast.walk(sfn)

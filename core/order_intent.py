@@ -165,6 +165,10 @@ class IntentKind(Enum):
     #: One leg of a rebalance batch -- `execute_rebalance`. Legs are
     #: distinguished by ORDINAL; the caller owns deriving a deterministic
     #: leg index (this module imposes no ordering).
+    #: F12 S4: also the initial attempt of a bounded reduction --
+    #: `OrderExecutor.submit_reduction` accepts exactly ordinal 1 (`rb/1`); its
+    #: one possible retry is `MARKET_RETRY/1` under the same trade_id. The
+    #: token, value and encoding are unchanged.
     REBALANCE_LEG = "rb"
 
 

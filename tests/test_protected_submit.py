@@ -810,7 +810,10 @@ class TestPublicSubmitOrder:
         monkeypatch.setattr(ex, "_poll_for_fill", lambda *a, **k: "filled")
 
         from unittest.mock import MagicMock
+
+        from core.risk_manager import DecisionAction
         decision = MagicMock(); decision.approved = True
+        decision.action = DecisionAction.ENTRY
 
         ex.submit_order(self._signal(), decision, intent=_intent())
 
@@ -1138,8 +1141,11 @@ class TestInitialOutcomeFirewall:
 
     def _submit(self, ex):
         from unittest.mock import MagicMock
+
+        from core.risk_manager import DecisionAction
         decision = MagicMock()
         decision.approved = True
+        decision.action = DecisionAction.ENTRY
         return ex.submit_order(self._signal(), decision, intent=_intent())
 
     # -- RI1 ---------------------------------------------------------------

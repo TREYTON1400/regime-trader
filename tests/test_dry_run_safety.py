@@ -58,6 +58,10 @@ MUTATING_METHODS = [
     # dry-run gate as its first statement (refusal exercised in
     # tests/test_order_executor_dry_run.py and test_d8_cancel_boundary).
     "run_d8_attempt",
+    # F12 S4: the inactive reduction route. It carries its own dry-run gate
+    # as its first statement and sends through `_protected_submit`; no
+    # orchestrator flow calls it, and a dry-run caller must never do so.
+    "submit_reduction",
 ]
 
 

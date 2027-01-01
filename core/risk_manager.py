@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, NamedTuple, Optional
 import numpy as np
 import pandas as pd
 
+from core import portfolio_decision as pdc
 from core.data_freshness import (
     InvalidQuoteError,
     NaiveTimestampError,
@@ -91,6 +92,25 @@ class RejectionReason(Enum):
     SECTOR_EXPOSURE         = "sector_exposure"
     LEVERAGE_EXCEEDED       = "leverage_exceeded"
     OVERNIGHT_GAP_RISK      = "overnight_gap_risk"
+    # F12 S4: a reduction whose PortfolioDecision does not describe a SELL of
+    # the signal's own symbol on the sell side. Distinct from every ENTRY
+    # reason so a malformed reduction is never mistaken for a sizing refusal.
+    REDUCTION_INVALID       = "reduction_invalid"
+
+
+class DecisionAction(Enum):
+    """What an approved RiskDecision authorises (F12 S4).
+
+    ENTRY  -- the existing exposure-increasing (or ENTRY-side SELL) route,
+              `OrderExecutor.submit_order`. The default, so every existing
+              producer keeps its meaning without edits.
+    REDUCE -- a bounded reduction produced only by `validate_reduction` and
+              accepted only by `OrderExecutor.submit_reduction`.
+
+    Each boundary accepts EXACTLY its own member, by identity: a string, a
+    foreign enum with an equal value, or an absent field is refused there."""
+    ENTRY = "entry"
+    REDUCE = "reduce"
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +164,15 @@ class RiskDecision:
     adjusted_size: Optional[float] = None   # shares, if sized by position_size calc
     cb_status: CircuitBreakerStatus = CircuitBreakerStatus.CLEAR
     message: str = ""
+    #: F12 S4. Sixth field, appended so positional construction of the five
+    #: existing fields is unchanged. Exact type only: a str such as "entry",
+    #: None, or a foreign enum is a TypeError at construction.
+    action: DecisionAction = DecisionAction.ENTRY
+
+    def __post_init__(self):
+        if type(self.action) is not DecisionAction:
+            raise TypeError("RiskDecision.action must be a DecisionAction, "
+                            "got %s" % type(self.action).__name__)
 
 
 # Backward-compatibility alias used by core/__init__.py
@@ -778,6 +807,103 @@ class RiskManager:
         self._record_signal(signal)
         return decision
 
+    def validate_reduction(
+        self,
+        signal: TradeSignal,
+        reduction: "pdc.PortfolioDecision",
+    ) -> RiskDecision:
+        """
+        F12 S4: validate one bounded REDUCTION. Every return path -- approval
+        and each rejection -- carries `action=DecisionAction.REDUCE`, so the
+        result can only ever be accepted by `OrderExecutor.submit_reduction`
+        and is refused by `submit_order`.
+
+        The quantity is the pure decision core's (`reduction.quantity`); this
+        method never re-sizes it. Exposure, sector, leverage, correlation,
+        quote and buying-power checks do not apply: a SELL of held shares
+        sheds exposure (see step 5 of `validate_signal`). The executor's
+        in-lease clamp is what bounds the quantity against fresh holdings.
+
+        Check order (first failure wins):
+          1. lock file                      LOCK_FILE_EXISTS
+          2. circuit-breaker halt           CIRCUIT_BREAKER_HALTED
+          3. validity: SELL action, same
+             symbol, signal side "sell"     REDUCTION_INVALID
+          4. duplicate                      DUPLICATE_SIGNAL
+          5. max daily trades               MAX_DAILY_TRADES
+          6. quantity > 0                   POSITION_SIZE_ZERO
+
+        NO PRODUCTION CALLER (S4). Activation is a later, separately
+        authorised slice.
+
+        Raises:
+            TypeError: `reduction` is not exactly a PortfolioDecision, or
+                `signal` lacks `symbol`/`side`.
+        """
+        if type(reduction) is not pdc.PortfolioDecision:
+            raise TypeError("validate_reduction requires a PortfolioDecision, "
+                            "got %s" % type(reduction).__name__)
+        if not hasattr(signal, "symbol") or not hasattr(signal, "side"):
+            raise TypeError("validate_reduction requires a signal with "
+                            "`symbol` and `side`")
+        cb = self.circuit_breaker
+        reduce_ = DecisionAction.REDUCE
+
+        # 1. Lock file
+        if cb.lock_file_exists():
+            return self._reject(RejectionReason.LOCK_FILE_EXISTS, cb.status,
+                                "trading_halted.lock exists — manual deletion required",
+                                action=reduce_)
+
+        # 2. Circuit breaker halt
+        if cb.is_halted():
+            return self._reject(RejectionReason.CIRCUIT_BREAKER_HALTED, cb.status,
+                                f"CB status={cb.status.value}", action=reduce_)
+
+        # 3. Validity
+        if reduction.action is not pdc.PortfolioAction.SELL:
+            return self._reject(RejectionReason.REDUCTION_INVALID, cb.status,
+                                f"reduction action={reduction.action.value}",
+                                action=reduce_)
+        if reduction.symbol != signal.symbol:
+            return self._reject(RejectionReason.REDUCTION_INVALID, cb.status,
+                                f"reduction symbol {reduction.symbol!r} != "
+                                f"signal symbol {signal.symbol!r}", action=reduce_)
+        if signal.side != "sell":
+            return self._reject(RejectionReason.REDUCTION_INVALID, cb.status,
+                                f"reduction requires side 'sell', got {signal.side!r}",
+                                action=reduce_)
+
+        # 4. Duplicate
+        if self.is_duplicate(signal):
+            return self._reject(RejectionReason.DUPLICATE_SIGNAL, cb.status,
+                                f"duplicate within {self._dup_window_sec}s",
+                                action=reduce_)
+
+        # 5. Max daily trades
+        if self._trades_today >= self._max_daily_trades:
+            return self._reject(RejectionReason.MAX_DAILY_TRADES, cb.status,
+                                f"trades_today={self._trades_today} >= {self._max_daily_trades}",
+                                action=reduce_)
+
+        # 6. Quantity
+        if not reduction.quantity > 0:
+            return self._reject(RejectionReason.POSITION_SIZE_ZERO, cb.status,
+                                f"reduction quantity={reduction.quantity}",
+                                action=reduce_)
+
+        decision = RiskDecision(
+            approved=True,
+            reason=RejectionReason.APPROVED,
+            adjusted_size=float(reduction.quantity),
+            cb_status=cb.status,
+            message="reduction checks passed",
+            action=reduce_,
+        )
+        self._log_decision(signal, decision)
+        self._record_signal(signal)
+        return decision
+
     def validate_all(
         self,
         signals: list[TradeSignal],
@@ -1388,6 +1514,7 @@ class RiskManager:
                     "symbol": signal.symbol,
                     "side": signal.side,
                     "approved": decision.approved,
+                    "action": decision.action.value,
                     "cb_status": decision.cb_status.value,
                     "adjusted_size": decision.adjusted_size,
                     "message": decision.message,
@@ -1408,6 +1535,8 @@ class RiskManager:
         reason: RejectionReason,
         cb_status: CircuitBreakerStatus,
         message: str = "",
+        *,
+        action: DecisionAction = DecisionAction.ENTRY,
     ) -> RiskDecision:
         logger.info("RiskManager REJECT: %s — %s", reason.value, message)
         return RiskDecision(
@@ -1415,6 +1544,7 @@ class RiskManager:
             reason=reason,
             cb_status=cb_status,
             message=message,
+            action=action,
         )
 
     def get_risk_summary(self) -> dict:

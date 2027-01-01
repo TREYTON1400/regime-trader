@@ -149,28 +149,51 @@ class SnapshotProvenanceMismatch(RuntimeError):
     """Journal/client mode or account binding mismatch; nothing is read."""
 
 
-def verify_inventory_provenance(writer: Any, replay: Any, client: Any) -> None:
-    """PAPER writer and replay, `client.is_paper is True`, and the fingerprint
-    of the client's VERIFIED account identity equal to the writer's and the
-    replay's. Raises SnapshotProvenanceMismatch otherwise.
+def verify_inventory_provenance(binding: Any, client: Any, *,
+                                expected_account_fingerprint: Any) -> None:
+    """Raise SnapshotProvenanceMismatch unless ALL of the following hold, in
+    this order; nothing is read from the broker on any failure:
+
+      1. `binding` is exactly a `JournalProvenanceBinding` (F12 S4: the
+         scalar identity of the journal session, derived by the submission
+         boundary -- never a writer, replay or session object);
+      2. its writer mode and replay mode are both PAPER;
+      3. `client.is_paper is True` (any error reading it is a mismatch);
+      4. the fingerprint of the client's VERIFIED account identity equals the
+         binding's writer fingerprint and its replay account fingerprint;
+      5. `expected_account_fingerprint` is a str equal to the binding's
+         writer fingerprint. This is a CROSS-CHECK ONLY: it can refuse, but
+         it can never establish provenance, because 1-4 must pass first.
 
     Uses the standard-library leaf `core.journal_identity` (the derivation
     the journal delegates to) so this module never reaches the journal
-    writer, record or order-intent layers. `JournalMode` is the same object
-    the journal re-exports, so the identity checks below are unchanged."""
-    from core.journal_identity import JournalMode, fingerprint_digest
+    writer, record or order-intent layers."""
+    from core.journal_identity import (JournalMode, JournalProvenanceBinding,
+                                       fingerprint_digest)
 
-    if getattr(writer, "mode", None) is not JournalMode.PAPER \
-            or getattr(replay, "mode", None) is not JournalMode.PAPER \
-            or getattr(client, "is_paper", None) is not True:
+    if type(binding) is not JournalProvenanceBinding:
+        raise SnapshotProvenanceMismatch("binding unsupported")
+    if binding.writer_mode is not JournalMode.PAPER \
+            or binding.replay_mode is not JournalMode.PAPER:
         raise SnapshotProvenanceMismatch("mode mismatch")
-    account_id = client.account_identity()
+    try:
+        paper = client.is_paper
+    except Exception:
+        raise SnapshotProvenanceMismatch("mode mismatch")
+    if paper is not True:
+        raise SnapshotProvenanceMismatch("mode mismatch")
+    try:
+        account_id = client.account_identity()
+    except Exception:
+        raise SnapshotProvenanceMismatch("account fingerprint mismatch")
     if type(account_id) is not str or not account_id.strip() \
             or fingerprint_digest(JournalMode.PAPER, account_id) \
-            != getattr(writer, "fingerprint", None) \
-            or getattr(replay, "account_fingerprint", None) \
-            != getattr(writer, "fingerprint", None):
+            != binding.writer_fingerprint \
+            or binding.replay_account_fingerprint != binding.writer_fingerprint:
         raise SnapshotProvenanceMismatch("account fingerprint mismatch")
+    if type(expected_account_fingerprint) is not str \
+            or expected_account_fingerprint != binding.writer_fingerprint:
+        raise SnapshotProvenanceMismatch("baseline account cross-check failed")
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +483,8 @@ def _observe_inventory(source, completeness_policy, symbol_map) -> InventoryObse
 def _observe_positions(source, symbol_map) -> Dict[str, Decimal]:
     try:
         rows = source.read_positions()
+    except SnapshotProvenanceMismatch as exc:
+        raise _Refused(SnapshotRefusal.PROVENANCE_MISMATCH, str(exc))
     except Exception as exc:
         raise _Refused(SnapshotRefusal.POSITIONS_READ_FAILED, f"{type(exc).__name__}: {exc}")
     # Interface shape: a `list` of position rows (`AlpacaClient.get_positions`
@@ -492,6 +517,8 @@ def _observe_positions(source, symbol_map) -> Dict[str, Decimal]:
 def _observe_account(source) -> Tuple[Decimal, Decimal]:
     try:
         acct = source.read_account()
+    except SnapshotProvenanceMismatch as exc:
+        raise _Refused(SnapshotRefusal.PROVENANCE_MISMATCH, str(exc))
     except Exception as exc:
         raise _Refused(SnapshotRefusal.ACCOUNT_READ_FAILED, f"{type(exc).__name__}: {exc}")
     try:
@@ -560,30 +587,56 @@ def inventory_complete_evidence(outcome: SnapshotOutcome) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Client adapter (no production caller in S3)
+# Client adapter (constructed only by the S4 reduction factory)
 # ---------------------------------------------------------------------------
 
 class ClientSnapshotSource:
-    """Binds the bracket to an AlpacaClient-like object. Each inventory read
-    re-verifies the full provenance pattern against the journal writer and
-    replay, then calls the client's provenance-bound raw read with the
-    writer's fingerprint. No production code constructs this in S3."""
+    """Binds the bracket to ONE AlpacaClient-like object and ONE journal
+    provenance binding. EVERY read -- inventory, positions, account and the
+    by-id order lookup -- first re-runs `verify_inventory_provenance` against
+    the binding, so a client whose mode or account changes between reads is
+    refused at the next read rather than trusted for the rest of the bracket.
 
-    def __init__(self, client: Any, writer: Any, replay: Any):
+    Holds the client, the immutable binding and the caller's cross-check
+    fingerprint only. F12 S4: constructed only by the executor's reduction
+    factory, inside the mutation lease, with the executor's own client and a
+    binding derived from its own submission boundary."""
+
+    def __init__(self, client: Any, binding: Any, *,
+                 expected_account_fingerprint: Any):
+        from core.journal_identity import JournalProvenanceBinding
+        if type(binding) is not JournalProvenanceBinding:
+            raise TypeError("ClientSnapshotSource requires a "
+                            "JournalProvenanceBinding, got %s"
+                            % type(binding).__name__)
         self._client = client
-        self._writer = writer
-        self._replay = replay
+        self._binding = binding
+        self._expected = expected_account_fingerprint
+
+    def _verify(self) -> None:
+        verify_inventory_provenance(
+            self._binding, self._client,
+            expected_account_fingerprint=self._expected)
 
     def read_inventory(self):
-        verify_inventory_provenance(self._writer, self._replay, self._client)
+        self._verify()
         return self._client.get_open_orders_complete(
-            expected_account_fingerprint=self._writer.fingerprint)
+            expected_account_fingerprint=self._binding.writer_fingerprint)
 
     def read_positions(self):
+        self._verify()
         return self._client.get_positions()
 
     def read_account(self):
+        self._verify()
         return self._client.get_account()
+
+    def read_order_by_broker_id(self, broker_order_id: str):
+        """One by-id observation, after provenance. Returns the client's raw
+        lookup result and interprets NOTHING: classification, conservatism
+        and the refusal to treat absence as completion are the caller's."""
+        self._verify()
+        return self._client.lookup_order_by_broker_order_id(broker_order_id)
 
 
 # ---------------------------------------------------------------------------

@@ -242,6 +242,47 @@ def _decision_sites():
 # 1-4  THE PRIMARY ENTRY IDENTITY
 # ===========================================================================
 
+_LIMIT_SHAPE = ("limit_price", "qty", "side", "symbol", "time_in_force")
+_MARKET_SHAPE = ("qty", "side", "symbol", "time_in_force")
+
+#: F12 S4 (CORRECTED-CLAUSES C1): every request constructor in
+#: `core/order_executor.py`, by enclosing `OrderExecutor` method.
+EXPECTED_REQUEST_SITES = sorted([
+    ("_reduction_clamp_quantity", ("LimitOrderRequest", _LIMIT_SHAPE)),
+    ("_submit_bounded_retry", ("LimitOrderRequest", _LIMIT_SHAPE)),
+    ("_submit_market_retry", ("MarketOrderRequest", _MARKET_SHAPE)),
+    ("submit_order", ("LimitOrderRequest", _LIMIT_SHAPE)),
+])
+
+
+def _request_site_map(src):
+    """Sorted `(enclosing method, (constructor, sorted keywords))` for every
+    `LimitOrderRequest(` / `MarketOrderRequest(` call. The enclosing method is
+    the outermost `FunctionDef` directly in `class OrderExecutor`'s body; a
+    site anywhere else is `<outside OrderExecutor>`. A `**kwargs` keyword or
+    any positional argument makes the shape `<invalid>`."""
+    tree = ast.parse(src)
+    owner = {}
+    for klass in tree.body:
+        if isinstance(klass, ast.ClassDef) and klass.name == "OrderExecutor":
+            for fn in klass.body:
+                if isinstance(fn, ast.FunctionDef):
+                    for n in ast.walk(fn):
+                        owner.setdefault(id(n), fn.name)
+    out = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ("LimitOrderRequest",
+                                     "MarketOrderRequest")):
+            if node.args or any(k.arg is None for k in node.keywords):
+                shape = "<invalid>"
+            else:
+                shape = tuple(sorted(k.arg for k in node.keywords))
+            out.append((owner.get(id(node), "<outside OrderExecutor>"),
+                        (node.func.id, shape)))
+    return sorted(out)
+
+
 class TestPrimaryEntryIdentity:
     """
     Both production decision paths mint one ENTRY identity and hand it down.
@@ -994,18 +1035,13 @@ class TestNoPrematureWiring:
 
     def test_32_the_request_field_census_is_unchanged(self):
         """
-        Pins the exact keyword set of every submission request, so a field
-        added or dropped anywhere fails here -- not only `client_order_id`.
+        Pins every submission request BY NAMED SITE: the exact enclosing
+        `OrderExecutor` method and the exact keyword shape of each
+        constructor, so a field added or dropped anywhere fails here -- not
+        only `client_order_id` -- and so does a constructor added, removed,
+        moved to another method or substituted for another.
         """
-        tree = ast.parse(_source("core/order_executor.py"))
-        census = {}
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in ("LimitOrderRequest",
-                                         "MarketOrderRequest")):
-                census[node.lineno] = tuple(sorted(
-                    k.arg for k in node.keywords))
-        shapes = sorted(set(census.values()))
+        sites = _request_site_map(_source("core/order_executor.py"))
         # FOUR SITES, TWO SHAPES SINCE F17 LEGACY-SUBMISSION CONTAINMENT. The
         # bracket shape (order_class/take_profit/stop_loss) and the notional
         # rebalance shape left with their retired routes, as did the
@@ -1014,12 +1050,91 @@ class TestNoPrematureWiring:
         # THREE SINCE F17 CLOSE-POSITION CONTAINMENT: the per-position
         # close's MarketOrderRequest left with its retired route. Both
         # shapes remain (the protected relay builds both); a restored close
-        # request shows up here as four.
+        # request shows up here.
+        # FOUR, BY NAME, SINCE F12 S4: the inactive reduction route's
+        # initial SELL LIMIT is built inside `_reduction_clamp_quantity`
+        # (initial attempt only). Its retry reuses `_submit_market_retry`'s
+        # existing MARKET constructor; no other site may exist.
+        assert sites == EXPECTED_REQUEST_SITES, sites
+        shapes = sorted({shape for _, (_, shape) in sites})
         assert shapes == [
             ("limit_price", "qty", "side", "symbol", "time_in_force"),
             ("qty", "side", "symbol", "time_in_force"),
         ], shapes
-        assert len(census) == 3, "submission request census moved: %d" % len(census)
+
+    def test_32b_the_market_site_is_the_retry_s_request_factory(self):
+        tree = ast.parse(_source("core/order_executor.py"))
+        klass = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                     and n.name == "OrderExecutor")
+        method = next(f for f in klass.body if isinstance(f, ast.FunctionDef)
+                      and f.name == "_submit_market_retry")
+        nested = [f for f in ast.walk(method) if isinstance(f, ast.FunctionDef)
+                  and f is not method and any(
+                      isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                      and c.func.id == "MarketOrderRequest"
+                      for c in ast.walk(f))]
+        assert [f.name for f in nested] == ["_revalidated_market_request"]
+        assert any(
+            isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+            and c.func.attr == "_protected_submit"
+            and any(k.arg == "request_factory"
+                    and isinstance(k.value, ast.Name)
+                    and k.value.id == "_revalidated_market_request"
+                    for k in c.keywords)
+            for c in ast.walk(method))
+
+    @pytest.mark.parametrize("mutation", [
+        "moved", "fifth_site", "substituted", "outside_class", "extra_kw",
+        "kwargs", "positional"])
+    def test_32c_the_named_site_map_detects_every_drift(self, mutation):
+        """Positive controls: each drift of the real source fails the map."""
+        src = original = _source("core/order_executor.py")
+        limit_in_clamp = (
+            "        return _ClampedReduction(send, evidence, "
+            "LimitOrderRequest(\n")
+        assert src.count(limit_in_clamp) == 1
+        if mutation == "moved":
+            # The reduction's LIMIT constructor relocated to submit_reduction.
+            src = src.replace(limit_in_clamp,
+                              "        return _ClampedReduction(send, "
+                              "evidence, dict(\n", 1)
+            src = src.replace(
+                "            initial = {}\n",
+                "            initial = {}\n"
+                "            _moved = LimitOrderRequest(symbol=1, qty=1, side=1, "
+                "time_in_force=1, limit_price=1)\n", 1)
+        elif mutation == "fifth_site":
+            src = src.replace(
+                "            initial = {}\n",
+                "            initial = {}\n"
+                "            _extra = MarketOrderRequest(symbol=1, qty=1, side=1, "
+                "time_in_force=1)\n", 1)
+        elif mutation == "substituted":
+            src = src.replace(limit_in_clamp,
+                              "        return _ClampedReduction(send, "
+                              "evidence, MarketOrderRequest(\n", 1)
+            src = src.replace(
+                "            limit_price=self._compute_limit_price("
+                "signal.entry_price, \"sell\"),\n", "", 1)
+        elif mutation == "outside_class":
+            src += ("\n_STRAY = LimitOrderRequest(symbol=1, qty=1, side=1, "
+                    "time_in_force=1, limit_price=1)\n")
+        elif mutation == "extra_kw":
+            src = src.replace(limit_in_clamp, limit_in_clamp +
+                              "            extended_hours=True,\n", 1)
+        elif mutation == "kwargs":
+            src = src.replace(limit_in_clamp, limit_in_clamp +
+                              "            **{},\n", 1)
+        else:
+            src = src.replace(limit_in_clamp,
+                              "        return _ClampedReduction(send, "
+                              "evidence, LimitOrderRequest(None,\n", 1)
+        assert src != original, "the control did not mutate anything"
+        assert _request_site_map(src) != EXPECTED_REQUEST_SITES
+
+    def test_32d_negative_control_the_real_source_matches(self):
+        assert _request_site_map(_source("core/order_executor.py")) == \
+            EXPECTED_REQUEST_SITES
 
     @pytest.mark.parametrize("path", PRODUCTION)
     def test_33_no_encoding_and_no_journal_and_no_permit(self, path):
@@ -1198,3 +1313,61 @@ class TestRetrySafetyCheckpointPreserved:
         ex, trading = _exec()
         ex.submit_order(_signal(), _decision(), intent=entry_intent())
         assert len(trading.submitted) == 1
+
+
+
+# ---------------------------------------------------------------------------
+# F12 S4 (A2)  The real `submit_order` boundary accepts EXACTLY ENTRY
+# ---------------------------------------------------------------------------
+
+class _ForeignAction(__import__("enum").Enum):
+    ENTRY = "entry"
+
+
+_NO_ACTION_FIELD = object()
+
+
+def _action_decision(action):
+    from types import SimpleNamespace
+    d = SimpleNamespace(approved=True, reason=RejectionReason.APPROVED,
+                        adjusted_size=10.0,
+                        cb_status=CircuitBreakerStatus.CLEAR)
+    if action is not _NO_ACTION_FIELD:
+        d.action = action
+    return d
+
+
+class TestStrictEntryAction:
+    @pytest.mark.parametrize("label", [
+        "reduce", "missing", "none", "str_entry", "str_reduce",
+        "foreign_enum_entry", "magicmock"])
+    def test_a2_submit_order_refuses_anything_but_exact_entry(self, label):
+        from core.risk_manager import DecisionAction
+        action = {
+            "reduce": DecisionAction.REDUCE, "missing": _NO_ACTION_FIELD,
+            "none": None, "str_entry": "entry", "str_reduce": "reduce",
+            "foreign_enum_entry": _ForeignAction.ENTRY,
+            "magicmock": MagicMock(name="action"),
+        }[label]
+        ex, trading = _exec()
+        with pytest.raises(ValueError, match="DecisionAction.ENTRY"):
+            ex.submit_order(_signal(), _action_decision(action),
+                            intent=entry_intent())
+        assert trading.submitted == []
+
+    def test_a2_a_real_default_risk_decision_is_entry_and_sends(self):
+        ex, trading = _exec()
+        result = ex.submit_order(_signal(), _decision(), intent=entry_intent())
+        assert len(trading.submitted) == 1
+        assert result.order_record.alpaca_order_id is not None
+
+    def test_a2_a_reduce_decision_from_validate_reduction_is_refused(self):
+        from core.risk_manager import DecisionAction
+        decision = RiskDecision(approved=True, reason=RejectionReason.APPROVED,
+                                adjusted_size=10.0,
+                                action=DecisionAction.REDUCE)
+        ex, trading = _exec()
+        with pytest.raises(ValueError, match="DecisionAction.ENTRY"):
+            ex.submit_order(_signal(side="sell"), decision,
+                            intent=entry_intent())
+        assert trading.submitted == []

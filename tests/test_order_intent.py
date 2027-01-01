@@ -895,6 +895,35 @@ class TestNotWired:
                 assert layer not in reach, (
                     "%s reaches %s via %s" % (module, layer, sorted(reach)))
 
+    def test_49b_the_request_site_census_is_not_vacuous(self):
+        """Each mutation of the executor source moves the named-site map."""
+        src = (_repo_root() / "core" / "order_executor.py").read_text()
+        requests = {"LimitOrderRequest", "MarketOrderRequest"}
+        assert _request_sites_by_method(ast.parse(src), requests) == \
+            EXPECTED_REQUEST_SITES_BY_METHOD
+        clamp_anchor = ("        return _ClampedReduction(send, evidence, "
+                        "LimitOrderRequest(\n")
+        probes = {
+            # the reduction LIMIT substituted by a MARKET request
+            "substituted": (clamp_anchor, clamp_anchor.replace(
+                "LimitOrderRequest(", "MarketOrderRequest(")),
+            # an identity keyword added to the reduction LIMIT
+            "identity": ("            symbol=symbol,\n            qty=float(send),\n",
+                         "            symbol=symbol,\n            qty=float(send),\n"
+                         "            client_order_id=None,\n"),
+            # a fifth site in an existing method
+            "fifth": ("    def _lease_authority_state_value(self) -> Optional[str]:\n",
+                      "    def _lease_authority_state_value(self) -> Optional[str]:\n"
+                      "        LimitOrderRequest(symbol=1, qty=1, side=1, "
+                      "time_in_force=1, limit_price=1)\n"),
+        }
+        for label, (anchor, replacement) in probes.items():
+            assert src.count(anchor) == 1, label
+            mutated = src.replace(anchor, replacement)
+            assert mutated != src, label
+            assert _request_sites_by_method(ast.parse(mutated), requests) != \
+                EXPECTED_REQUEST_SITES_BY_METHOD, label
+
     def test_49_order_executor_still_sends_no_client_order_id(self):
         """
         NARROWED BY F17-5. The `"order_intent" not in src` half retired: the
@@ -923,13 +952,28 @@ class TestNotWired:
                     assert kw.arg not in ("client_order_id", "trade_id"), (
                         "%s at line %d carries %s"
                         % (node.func.id, node.lineno, kw.arg))
+                # No identity can arrive unnamed either: no `**kwargs`
+                # splat and no positional argument on any request.
+                assert all(kw.arg is not None for kw in node.keywords), (
+                    "%s at line %d splats keywords" % (node.func.id,
+                                                       node.lineno))
+                assert not node.args, ("%s at line %d has positional "
+                                       "arguments" % (node.func.id,
+                                                      node.lineno))
         # FOUR SINCE F17 LEGACY-SUBMISSION CONTAINMENT (bracket TakeProfit/
         # StopLoss/parent and the compat and rebalance requests retired).
         # Exact, so the census can neither lose its subjects nor gain an
         # unreviewed one.
         # THREE SINCE F17 CLOSE-POSITION CONTAINMENT: the retired
         # per-position close no longer builds a MarketOrderRequest.
-        assert built == 3, "request census moved (%d)" % built
+        # FOUR SINCE F12 S4 (owner-authorised census correction): the
+        # reviewed reduction LIMIT built inside the lease by
+        # `_reduction_clamp_quantity`. Exact, and pinned by OWNING METHOD and
+        # keyword shape below, so a moved, substituted or fifth site fails
+        # here even when the total still reads four.
+        assert built == 4, "request census moved (%d)" % built
+        assert _request_sites_by_method(tree, requests) == \
+            EXPECTED_REQUEST_SITES_BY_METHOD
 
     def test_50_journal_writer_exists_reconciler_does_not(self):
         """
@@ -1027,3 +1071,52 @@ class TestNotWired:
         """
         src = (_repo_root() / "core" / "alpaca_client.py").read_text()
         assert "F17 remains OPEN" in src
+
+
+# ---------------------------------------------------------------------------
+# F12 S4 (owner-authorised census correction): the broker request sites of
+# `core/order_executor.py`, by OWNING OrderExecutor method and exact keyword
+# shape. Mirrors the named-site D8 census in tests/test_intent_ownership.py
+# (test_32 to test_32d), which remains the governing pin; this copy keeps
+# test_49's own count honest.
+# ---------------------------------------------------------------------------
+
+_LIMIT_KW = ("symbol", "qty", "side", "time_in_force", "limit_price")
+_MARKET_KW = ("symbol", "qty", "side", "time_in_force")
+
+#: Exactly one constructor per method, four methods.
+EXPECTED_REQUEST_SITES_BY_METHOD = {
+    "submit_order": [("LimitOrderRequest", _LIMIT_KW)],
+    "_submit_bounded_retry": [("LimitOrderRequest", _LIMIT_KW)],
+    # the nested `_revalidated_market_request` factory
+    "_submit_market_retry": [("MarketOrderRequest", _MARKET_KW)],
+    # F12 S4: the reviewed reduction LIMIT, built inside the lease
+    "_reduction_clamp_quantity": [("LimitOrderRequest", _LIMIT_KW)],
+}
+
+
+def _request_sites_by_method(tree, requests):
+    """{outermost OrderExecutor method: [(constructor, keyword tuple)]}.
+    A site outside `OrderExecutor` is keyed `<outside OrderExecutor>`."""
+    sites = {}
+    owned = set()
+    for cls in tree.body:
+        if not (isinstance(cls, ast.ClassDef) and cls.name == "OrderExecutor"):
+            continue
+        for fn in cls.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(fn):
+                if (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id in requests):
+                    owned.add(id(node))
+                    sites.setdefault(fn.name, []).append(
+                        (node.func.id,
+                         tuple(kw.arg for kw in node.keywords)))
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in requests and id(node) not in owned):
+            sites.setdefault("<outside OrderExecutor>", []).append(
+                (node.func.id, tuple(kw.arg for kw in node.keywords)))
+    return sites

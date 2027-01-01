@@ -195,7 +195,11 @@ class TestAllowlistPin:
         import core.journal_identity as JI
         leaf_types = {v for v in vars(JI).values()
                       if isinstance(v, type) and v.__module__ == JI.__name__}
-        assert leaf_types == {JI.JournalMode}, leaf_types
+        # F12 S4: the reviewed scalar `JournalProvenanceBinding` joins the
+        # leaf; it is neither an enum nor a writer-input record, so it is
+        # pinned here by name rather than added to the allowlist.
+        assert leaf_types == {JI.JournalMode,
+                              JI.JournalProvenanceBinding}, leaf_types
         assert R.JournalMode is JI.JournalMode
         for module in (R, O, JI):
             for value in list(vars(module).values()):

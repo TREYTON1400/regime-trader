@@ -68,6 +68,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, NamedTuple, Optional
 
+from core.journal_identity import JournalProvenanceBinding
 from core.mutation_journal_record import (
     SEQ_UNASSIGNED,
     JournalOrderType,
@@ -473,6 +474,49 @@ class SubmissionBoundary:
     def registry(self) -> SubmissionPermitRegistry:
         """The exact registry given, never a copy."""
         return self._registry
+
+    def provenance_binding(self) -> JournalProvenanceBinding:
+        """
+        The identity of THIS boundary's journal session, as four scalars.
+
+        F12 S4. The reduction route needs to prove that the inventory it
+        reads belongs to the account this journal records, and it must get
+        that proof from the SAME boundary that will write its PREPARED
+        record -- never from a caller. So the boundary describes its own
+        session, and describes nothing else:
+
+          * `session.validate()` re-checks the origin/replay/writer pairing;
+          * a CREATED session (no replay) has nothing verified to describe,
+            so it refuses rather than inventing a description;
+          * the ONLY facts read are the writer's `mode` and `fingerprint`
+            and the verified replay's `mode` and `account_fingerprint`.
+
+        A METHOD, NOT A PROPERTY, and nothing is cached: each call derives a
+        fresh, immutable `JournalProvenanceBinding`. No session, writer or
+        replay is returned or retained, nothing is appended, no lock is
+        taken, and the result grants no authority of any kind.
+
+        Raises:
+            MutationJournalError: the session's pairing is invalid.
+            SubmissionBoundaryError: the session carries no verified replay.
+            TypeError / ValueError: the identity facts are malformed or the
+                writer and replay disagree.
+        """
+        session = self._session
+        session.validate()
+        replay = session.replay
+        if replay is None:
+            raise SubmissionBoundaryError(
+                "no provenance binding: this journal session carries no "
+                "verified replay (a session created by this process has "
+                "nothing replayed to describe)")
+        writer = session.writer
+        return JournalProvenanceBinding(
+            writer_mode=writer.mode,
+            writer_fingerprint=writer.fingerprint,
+            replay_mode=replay.mode,
+            replay_account_fingerprint=replay.account_fingerprint,
+        )
 
     # -- internals -------------------------------------------------------
 

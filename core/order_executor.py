@@ -14,8 +14,9 @@ import threading
 import decimal
 from decimal import Decimal
 import time
+import types
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Callable, NamedTuple, Optional
@@ -66,10 +67,17 @@ from core.order_intent import (
     OrderIntentError,
     new_intent,
 )
+# F12 S4: the pure decision core (Decimal arithmetic, held bounds) and the
+# S3 bracketed-observation module. The executor builds ONE snapshot source,
+# inside its reduction factory, from its own client and a binding derived
+# from its own submission boundary.
+from core import portfolio_decision as pdc
+from core import portfolio_snapshot as _f12_snapshot
 from core.quantity_policy import (
     QuantityPolicyError,
     assess_quantity,
 )
+from core.risk_manager import DecisionAction
 from core.spread_policy import SpreadPolicyError
 from core.symbol_policy import (
     SymbolPolicyError,
@@ -874,6 +882,368 @@ def is_shutdown_not_submitted(result) -> bool:
             and record.error == D7_NOT_SUBMITTED_ERROR)
 
 
+# ---------------------------------------------------------------------------
+# F12 S4: bounded REDUCTION route -- types (no production caller)
+# ---------------------------------------------------------------------------
+#
+# WHAT THIS IS. The result and input types of `OrderExecutor.submit_reduction`,
+# an inactive, protected SELL route whose quantity is clamped INSIDE the
+# mutation lease against a FRESH bracketed broker observation. Nothing in
+# production constructs any of these or calls the route; activation is a
+# later, separately authorised slice (F12/F13 OPEN, D2 UNPROVEN).
+
+#: Module-private absence marker for `RiskDecision.action`. Never ENTRY, so a
+#: decision object that predates the field is refused, not defaulted.
+_NO_ACTION = object()
+
+
+class AttemptDisposition(Enum):
+    """What the protected boundary durably established for ONE attempt."""
+    NO_SEND_PROVEN = "no_send_proven"   # positive evidence: no PREPARED, broker never entered
+    REJECTED = "rejected"               # durable REJECTED outcome
+    ACKNOWLEDGED = "acknowledged"       # durable ACKNOWLEDGED outcome
+    AMBIGUOUS = "ambiguous"             # durable AMBIGUOUS outcome; authority revoked
+
+
+class NoSendStage(Enum):
+    """WHERE a NO_SEND_PROVEN attempt was stopped. Each is before PREPARED."""
+    ADMISSION_CLOSED = "admission_closed"        # ordinary admission closed (flow or lease body)
+    FACTORY_REFUSED = "factory_refused"          # RetryPreflightRefusal from the in-lease factory
+    PRE_SUBMIT_REFUSED = "pre_submit_refused"    # retry refused before `_protected_submit`
+
+
+class AttemptTerminal(Enum):
+    """The CURRENT terminality classification of one attempt's order."""
+    FILLED = "filled"                  # full fill proven by poll or reconciliation
+    DEAD_PROVEN = "dead_proven"        # positive read in _TERMINAL_DEAD_STATUSES
+    NOT_PROVEN = "not_proven"          # open, unreadable, unconfirmed, contradicted or unproven
+    NOT_APPLICABLE = "not_applicable"  # NO_SEND_PROVEN or REJECTED
+
+
+def _is_canonical_uuid_text(value: object) -> bool:
+    """True only for a str that is already canonical (lower-case) uuid text."""
+    if type(value) is not str:
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _exact_decimal(value: object, name: str, *, allow_none: bool = False):
+    if value is None and allow_none:
+        return None
+    if type(value) is not Decimal or not value.is_finite() or value < 0:
+        raise ValueError(f"{name} must be a finite, non-negative Decimal, "
+                         f"got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class ClampEvidence:
+    """What the in-lease clamp computed for one attempt. Evidence only."""
+    bracket_attempts: int
+    current_held: Decimal
+    held_lower: Decimal
+    other_open_sell_remaining: Decimal
+    available: Decimal
+    cap: Decimal
+    send_qty: Decimal
+    resolved_ids: tuple
+    unresolved_ids: tuple
+    bracket_refusal: Optional[str] = None
+    contradiction: bool = False
+
+
+@dataclass(frozen=True)
+class ReductionAttempt:
+    """ONE broker order attempt of a reduction chain (`rb/1` or `mr/1`).
+
+    NO_SEND_PROVEN and terminality are SEPARATE fields: "nothing was sent"
+    is never encoded as a terminal state, and a sent order can never be
+    labelled NO_SEND_PROVEN (the biconditionals below make it
+    unconstructible)."""
+    intent: OrderIntent
+    disposition: AttemptDisposition
+    no_send_stage: Optional[NoSendStage]
+    client_order_id: Optional[str]
+    broker_order_id: Optional[str]
+    sent_qty: Optional[Decimal]
+    filled_qty: Optional[Decimal]
+    terminal: AttemptTerminal
+    clamp: Optional[ClampEvidence]
+    reason: str
+
+    def __post_init__(self):
+        if type(self.disposition) is not AttemptDisposition:
+            raise TypeError("disposition must be an AttemptDisposition")
+        if type(self.terminal) is not AttemptTerminal:
+            raise TypeError("terminal must be an AttemptTerminal")
+        no_send = self.disposition is AttemptDisposition.NO_SEND_PROVEN
+        if (self.no_send_stage is not None) != no_send:
+            raise ValueError("no_send_stage is set exactly when the attempt "
+                             "is NO_SEND_PROVEN")
+        if no_send and type(self.no_send_stage) is not NoSendStage:
+            raise TypeError("no_send_stage must be a NoSendStage")
+        if (self.client_order_id is None) != no_send:
+            raise ValueError("client_order_id is None exactly when the "
+                             "attempt is NO_SEND_PROVEN")
+        if (self.sent_qty is None) != no_send:
+            raise ValueError("sent_qty is None exactly when the attempt is "
+                             "NO_SEND_PROVEN")
+        if self.client_order_id is not None and (
+                type(self.client_order_id) is not str
+                or not self.client_order_id):
+            raise ValueError("client_order_id must be a non-empty str")
+        if self.broker_order_id is not None and (
+                self.disposition is not AttemptDisposition.ACKNOWLEDGED
+                or not _is_canonical_uuid_text(self.broker_order_id)):
+            raise ValueError("broker_order_id is canonical uuid text and "
+                             "only on an ACKNOWLEDGED attempt")
+        _exact_decimal(self.sent_qty, "sent_qty", allow_none=True)
+        _exact_decimal(self.filled_qty, "filled_qty", allow_none=True)
+        if (self.sent_qty is not None and self.filled_qty is not None
+                and self.filled_qty > self.sent_qty):
+            raise ValueError("filled_qty exceeds sent_qty")
+        not_applicable = self.disposition in (
+            AttemptDisposition.NO_SEND_PROVEN, AttemptDisposition.REJECTED)
+        if (self.terminal is AttemptTerminal.NOT_APPLICABLE) != not_applicable:
+            raise ValueError("terminal is NOT_APPLICABLE exactly for "
+                             "NO_SEND_PROVEN and REJECTED attempts")
+        if (self.terminal in (AttemptTerminal.FILLED,
+                              AttemptTerminal.DEAD_PROVEN)
+                and self.disposition is not AttemptDisposition.ACKNOWLEDGED):
+            raise ValueError("only an ACKNOWLEDGED attempt can be FILLED or "
+                             "DEAD_PROVEN")
+        if self.clamp is not None and type(self.clamp) is not ClampEvidence:
+            raise TypeError("clamp must be ClampEvidence or None")
+        if type(self.reason) is not str:
+            raise TypeError("reason must be a str")
+
+
+#: The reason carried by the one result built BEFORE pure validation: the
+#: flow was refused at admission, so no input was examined (preflight §4.1
+#: step 2 / O2). It is the only result whose intent and quantity are the
+#: caller's unvalidated values.
+REDUCTION_REFUSED_AT_FLOW = "ordinary_mutation_closed_at_flow"
+
+
+@dataclass(frozen=True)
+class ReductionResult:
+    """The chain of at most two attempts (`rb/1`, then `mr/1`) for one
+    approved reduction. `fill` is the legacy record and message (None only
+    for the pre-validation flow refusal). `authority_state` is informational:
+    the authority state value read after the chain returned."""
+    trade_id: Optional[str]
+    symbol: Optional[str]
+    approved_qty: Optional[Decimal]
+    attempts: tuple
+    fill: Optional[FillResult]
+    authority_state: Optional[str]
+
+    def __post_init__(self):
+        if type(self.attempts) is not tuple or not 1 <= len(self.attempts) <= 2:
+            raise ValueError("a reduction has one or two attempts")
+        for a in self.attempts:
+            if type(a) is not ReductionAttempt:
+                raise TypeError("attempts must be ReductionAttempt")
+        first = self.attempts[0]
+        refused_at_flow = (
+            len(self.attempts) == 1
+            and first.disposition is AttemptDisposition.NO_SEND_PROVEN
+            and first.no_send_stage is NoSendStage.ADMISSION_CLOSED
+            and first.reason == REDUCTION_REFUSED_AT_FLOW
+            and first.clamp is None)
+        if refused_at_flow:
+            if self.approved_qty is not None or self.fill is not None:
+                raise ValueError("a flow refusal examined no input")
+            return
+        if self.fill is not None and type(self.fill) is not FillResult:
+            raise TypeError("fill must be a FillResult")
+        approved = _exact_decimal(self.approved_qty, "approved_qty")
+        if approved <= 0:
+            raise ValueError("approved_qty must be > 0")
+        expected = ((IntentKind.REBALANCE_LEG, 1), (IntentKind.MARKET_RETRY, 1))
+        for a, (kind, ordinal) in zip(self.attempts, expected):
+            if (not isinstance(a.intent, OrderIntent)
+                    or a.intent.kind is not kind
+                    or a.intent.ordinal != ordinal
+                    or a.intent.trade_id != self.trade_id):
+                raise ValueError("attempts must be rb/1 then mr/1 under "
+                                 "one trade_id")
+        chain = self.chain_filled_qty
+        if chain is not None and chain > approved:
+            raise ValueError("chain fills %s exceed the approved %s"
+                             % (chain, approved))
+
+    @property
+    def chain_filled_qty(self) -> Optional[Decimal]:
+        total = Decimal(0)
+        for a in self.attempts:
+            if a.filled_qty is None:
+                return None
+            total += a.filled_qty
+        return total
+
+    @property
+    def all_attempts_settled(self) -> bool:
+        return all(
+            a.disposition in (AttemptDisposition.NO_SEND_PROVEN,
+                              AttemptDisposition.REJECTED)
+            or a.terminal in (AttemptTerminal.FILLED,
+                              AttemptTerminal.DEAD_PROVEN)
+            for a in self.attempts)
+
+
+@dataclass(frozen=True)
+class ReductionClampInputs:
+    """Caller-supplied FACTS for the in-lease clamp. Deliberately no writer,
+    replay, session, source, binding, completeness, position or inventory
+    field: a caller cannot supply provenance authority or a current read."""
+    symbol: str
+    account_fingerprint: str
+    baseline_held: Decimal
+    baseline_reconciled: bool
+    baseline_listed_ids: frozenset
+    baseline_fills: object
+    ledger: tuple
+    mark: Decimal
+    rule: object
+
+    def __post_init__(self):
+        if type(self.symbol) is not str or not self.symbol \
+                or self.symbol != self.symbol.strip():
+            raise ValueError("symbol must be a non-empty canonical str")
+        if type(self.account_fingerprint) is not str \
+                or not self.account_fingerprint:
+            raise ValueError("account_fingerprint must be a non-empty str")
+        object.__setattr__(self, "baseline_held", pdc.to_decimal(
+            self.baseline_held, "baseline_held", minimum=Decimal(0)))
+        if type(self.baseline_reconciled) is not bool:
+            raise TypeError("baseline_reconciled must be a bool")
+        if type(self.baseline_listed_ids) is not frozenset or any(
+                type(i) is not str or not i for i in self.baseline_listed_ids):
+            raise TypeError("baseline_listed_ids must be a frozenset of "
+                            "non-empty str")
+        if not hasattr(self.baseline_fills, "items"):
+            raise TypeError("baseline_fills must be a mapping")
+        fills = {}
+        for key, value in self.baseline_fills.items():
+            if key not in self.baseline_listed_ids:
+                raise ValueError(f"baseline fill for unlisted id {key!r}")
+            fills[key] = pdc.to_decimal(value, f"baseline_fills[{key}]",
+                                        minimum=Decimal(0))
+        object.__setattr__(self, "baseline_fills",
+                           types.MappingProxyType(fills))
+        if type(self.ledger) is not tuple:
+            raise TypeError("ledger must be a tuple")
+        seen = set()
+        for entry in self.ledger:
+            if type(entry) is not _f12_snapshot.LedgerOrderView:
+                raise TypeError("ledger entries must be LedgerOrderView")
+            if entry.symbol != self.symbol:
+                raise ValueError(f"ledger entry {entry.client_order_id!r} is "
+                                 f"for {entry.symbol!r}, not {self.symbol!r}")
+            if entry.client_order_id in seen:
+                raise ValueError(f"duplicate ledger client_order_id "
+                                 f"{entry.client_order_id!r}")
+            seen.add(entry.client_order_id)
+            if entry.broker_id is not None \
+                    and not _is_canonical_uuid_text(entry.broker_id):
+                raise ValueError(f"ledger broker_id {entry.broker_id!r} is "
+                                 f"not canonical uuid text")
+        mark = pdc.to_decimal(self.mark, "mark", minimum=Decimal(0))
+        if mark <= 0:
+            raise ValueError("mark must be > 0")
+        object.__setattr__(self, "mark", mark)
+        if type(self.rule) is not pdc.QuantityRule:
+            raise TypeError("rule must be a QuantityRule")
+
+
+@dataclass(frozen=True)
+class TerminalOriginalEvidence:
+    """The executor's own proof that the `rb/1` order is DEAD: built only by
+    `submit_reduction`, only from the original ACK outcome and only after
+    `_reconcile_for_retry` returned `allowed` (a positive read in
+    `_TERMINAL_DEAD_STATUSES`). Consumed only by the retry's in-lease clamp,
+    where a FRESH LISTING OF THE SAME ORDER OUTRANKS IT."""
+    client_order_id: str
+    broker_order_id: str
+    symbol: str
+    side: str
+    original_qty: Decimal
+    final_filled_qty: Decimal
+
+    def __post_init__(self):
+        if type(self.client_order_id) is not str or not self.client_order_id:
+            raise ValueError("client_order_id must be a non-empty str")
+        if not _is_canonical_uuid_text(self.broker_order_id):
+            raise ValueError("broker_order_id must be canonical uuid text")
+        if type(self.symbol) is not str or not self.symbol:
+            raise ValueError("symbol must be a non-empty str")
+        if self.side != "sell":
+            raise ValueError("terminal evidence is for a SELL only")
+        q = _exact_decimal(self.original_qty, "original_qty")
+        f = _exact_decimal(self.final_filled_qty, "final_filled_qty")
+        if q <= 0 or f > q:
+            raise ValueError("need 0 <= final_filled_qty <= original_qty > 0")
+
+
+#: Returned by the by-id classifier when a read reports LESS fill than the
+#: ledger's last confirmed fill: a contradiction that refuses the clamp.
+_BY_ID_REGRESSION = object()
+
+
+class _ClampedReduction(NamedTuple):
+    send_qty: Decimal
+    evidence: ClampEvidence
+    #: The initial attempt's SELL LimitOrderRequest; None on the retry, whose
+    #: MarketOrderRequest is built by `_submit_market_retry`'s own factory.
+    request: object
+
+
+class _ReductionRetryHook:
+    """Carries the reduction's in-lease clamp into `_submit_market_retry` and
+    records what that method established for the `mr/1` attempt. It holds
+    no capability: it can only ask the executor's own clamp for a quantity.
+    `contradicted` is local evidence and cannot reopen admission."""
+
+    def __init__(self, executor, clamp_inputs, terminal_original, retry_cap):
+        self._executor = executor
+        self._clamp_inputs = clamp_inputs
+        self._terminal_original = terminal_original
+        self._retry_cap = retry_cap
+        self.contradicted = False
+        self.contradiction_ids = None
+        self.clamp_evidence = None
+        self.sent_qty = None
+        self.no_send_stage = None
+        self.no_send_reason = None
+        self.outcome_state = None
+        self.retry_cid = None
+        self.retry_broker_id = None
+
+    def clamp(self, *, cap: float) -> float:
+        bound = min(self._retry_cap,
+                    pdc.to_decimal(cap, "retry cap", minimum=Decimal(0)))
+        clamped = self._executor._reduction_clamp_quantity(
+            self._clamp_inputs, bound,
+            terminal_original=self._terminal_original, hook=self)
+        self.clamp_evidence = clamped.evidence
+        self.sent_qty = clamped.send_qty
+        return float(clamped.send_qty)
+
+    def no_send(self, stage: NoSendStage, reason: str) -> None:
+        self.no_send_stage = stage
+        self.no_send_reason = reason
+
+    def outcome(self, outcome) -> None:
+        self.outcome_state = outcome.state
+        self.retry_cid = outcome.client_order_id
+        if outcome.state is JournalState.ACKNOWLEDGED:
+            self.retry_broker_id = str(outcome.broker_order.id)
+
+
 class OrderExecutor:
     """
     Submits, tracks, and cancels orders via AlpacaClient.
@@ -1135,6 +1505,13 @@ class OrderExecutor:
 
         # Internal order log keyed by trade_id
         self._order_log: dict[str, OrderRecord] = {}
+
+        # F12 S4: the inventory-completeness policy of the reduction route's
+        # in-lease bracket. FIXED to the production policy, which never
+        # answers PROVEN while D2 is unresolved, so every reduction refuses
+        # before PREPARED. There is deliberately no constructor argument,
+        # config key or public setter for it.
+        self._reduction_completeness = _f12_snapshot.PRODUCTION_COMPLETENESS
 
     # ------------------------------------------------------------------
     # Dry-run backstop
@@ -2180,6 +2557,25 @@ class OrderExecutor:
         # dry-run refusal above stays FIRST (PS-7).
         with self._ordinary_admission.enter_flow() as flow_ticket:
 
+            # Approval and the EXACT action, before freshness and before any
+            # read (F12 S4). Both are pure checks of the decision object.
+            if not risk_decision.approved:
+                raise ValueError(
+                    f"Cannot submit order for {signal.symbol}: "
+                    f"risk_decision not approved ({risk_decision.reason.value})"
+                )
+            # F12 S4: this boundary accepts EXACTLY DecisionAction.ENTRY, by
+            # identity. A missing field reads as the private `_NO_ACTION`
+            # sentinel -- never as ENTRY -- and a str, a foreign enum with an
+            # equal value or REDUCE is refused. A reduction goes only through
+            # `submit_reduction`.
+            action = getattr(risk_decision, "action", _NO_ACTION)
+            if type(action) is not DecisionAction \
+                    or action is not DecisionAction.ENTRY:
+                raise ValueError(
+                    f"Cannot submit order for {signal.symbol}: submit_order "
+                    f"accepts only DecisionAction.ENTRY, got {action!r}")
+
             # Freshness backstop (R2-A3), BUY side only. A "sell" TradeSignal
             # reduces exposure -- the crypto path emits Direction.FLAT -> "sell"
             # -- and stale data must never trap the bot in a position.
@@ -2188,12 +2584,6 @@ class OrderExecutor:
                     "submit_order", signal.symbol,
                     getattr(signal, "market_data_asof", None),
                     getattr(signal, "regime_asof", None),
-                )
-
-            if not risk_decision.approved:
-                raise ValueError(
-                    f"Cannot submit order for {signal.symbol}: "
-                    f"risk_decision not approved ({risk_decision.reason.value})"
                 )
 
             # IDENTITY IS THE CALLER'S (audit F17-5). The trade is NAMED by the
@@ -2589,6 +2979,619 @@ class OrderExecutor:
                 message="limit order not filled within timeout; market retry disabled",
             )
 
+    # ------------------------------------------------------------------
+    # F12 S4: bounded reduction route (inactive; no production caller)
+    # ------------------------------------------------------------------
+
+    def submit_reduction(self, signal, risk_decision, *, intent,
+                         clamp) -> ReductionResult:
+        """
+        Submit ONE bounded, protected SELL reduction (F12 S4). NO PRODUCTION
+        CALLER: activation is a later, separately authorised slice.
+
+        ORDER (preflight cc1aa1e7 §4.1), and nothing stateful before step 4:
+          1. dry-run refusal, first;
+          2. ordinary flow admission (closed -> NO_SEND_PROVEN(ADMISSION_
+             CLOSED), returned with no input examined);
+          3. pure validation: exact `DecisionAction.REDUCE`, approved, SELL,
+             `rb/1` intent, finite positive quantity, exact
+             `ReductionClampInputs` for the signal's symbol;
+          4. `_protected_submit`: lease -> admission -> the in-lease factory
+             (binding from this executor's own submission boundary, a fresh
+             bracketed observation through this executor's own client, the
+             clamp) -> PREPARED -> one SELL LIMIT send.
+
+        After an ACKNOWLEDGED initial order: poll; FILLED, or reconcile
+        (`_reconcile_for_retry`, the same one-protected-cancel path ENTRY
+        uses); at most ONE `mr/1` market retry, only on positive terminal
+        proof, capped by the authoritative remainder, the approved quantity
+        less the chain's fills and -- inside the retry's own lease -- the
+        fresh conservative sellable quantity. Any exception in that region
+        revokes authority and re-raises.
+
+        A fresh listing of the original after its terminal proof is a
+        CONTRADICTION: the retry clamp revokes authority inside the retry's
+        lease, before refusing (§2.1). Here only the original's CURRENT
+        terminality is downgraded locally; no durable fact is rewritten.
+
+        Returns:
+            ReductionResult. Any exception escaping this method is NOT
+            NO_SEND evidence (S6 obligation C4).
+        """
+        self._refuse_if_dry_run("submit_reduction",
+                                str(getattr(signal, "symbol", "")))
+        with contextlib.ExitStack() as flow_scope:
+            try:
+                flow_ticket = flow_scope.enter_context(
+                    self._ordinary_admission.enter_flow())
+            except OrdinaryMutationClosedError:
+                return ReductionResult(
+                    trade_id=getattr(intent, "trade_id", None),
+                    symbol=getattr(signal, "symbol", None),
+                    approved_qty=None,
+                    attempts=(ReductionAttempt(
+                        intent=intent,
+                        disposition=AttemptDisposition.NO_SEND_PROVEN,
+                        no_send_stage=NoSendStage.ADMISSION_CLOSED,
+                        client_order_id=None, broker_order_id=None,
+                        sent_qty=None, filled_qty=Decimal(0),
+                        terminal=AttemptTerminal.NOT_APPLICABLE, clamp=None,
+                        reason=REDUCTION_REFUSED_AT_FLOW),),
+                    fill=None,
+                    authority_state=self._lease_authority_state_value())
+
+            # 3. PURE VALIDATION. No read, clock, client, quote, journal or
+            #    lease is touched before every check below has passed.
+            action = getattr(risk_decision, "action", _NO_ACTION)
+            if type(action) is not DecisionAction \
+                    or action is not DecisionAction.REDUCE:
+                raise ValueError(
+                    f"submit_reduction accepts only DecisionAction.REDUCE, "
+                    f"got {action!r}")
+            if getattr(risk_decision, "approved", None) is not True:
+                raise ValueError("submit_reduction requires an approved "
+                                 "risk decision")
+            if str(getattr(signal, "side", "")).lower() != "sell":
+                raise ValueError("submit_reduction is SELL-only")
+            if not isinstance(intent, OrderIntent):
+                raise OrderIntentError(
+                    f"submit_reduction requires an OrderIntent, got "
+                    f"{type(intent).__name__}")
+            if intent.kind is not IntentKind.REBALANCE_LEG \
+                    or intent.ordinal != 1:
+                raise OrderIntentError(
+                    f"submit_reduction requires a REBALANCE_LEG intent with "
+                    f"ordinal 1, got {intent.kind!r}/{intent.ordinal!r}")
+            try:
+                approved_qty = pdc.to_decimal(
+                    getattr(risk_decision, "adjusted_size", None),
+                    "adjusted_size", minimum=Decimal(0))
+            except pdc.DecisionInputError as exc:
+                raise ValueError(f"submit_reduction: {exc}") from None
+            if not approved_qty > 0:
+                raise ValueError("submit_reduction requires a positive "
+                                 "approved quantity")
+            if type(clamp) is not ReductionClampInputs:
+                raise TypeError(
+                    f"submit_reduction requires ReductionClampInputs, got "
+                    f"{type(clamp).__name__}")
+            if clamp.symbol != signal.symbol:
+                raise ValueError(
+                    f"clamp inputs are for {clamp.symbol!r}, signal is for "
+                    f"{signal.symbol!r}")
+
+            trade_id = intent.trade_id
+            symbol = signal.symbol
+            initial = {}
+
+            def _reduction_initial_request():
+                """In-lease factory: fresh bracket, clamp, SELL LIMIT."""
+                clamped = self._reduction_clamp_quantity(
+                    clamp, approved_qty, signal=signal)
+                initial["clamp"] = clamped.evidence
+                initial["sent_qty"] = clamped.send_qty
+                return clamped.request
+
+            def _not_submitted_record(error):
+                return OrderRecord(
+                    trade_id=trade_id, symbol=symbol, side="sell",
+                    order_type="limit", qty=float(approved_qty),
+                    limit_price=None,
+                    stop_loss=getattr(signal, "stop_loss", 0.0),
+                    take_profit=None, submitted_at=datetime.utcnow(),
+                    filled_at=None, filled_qty=0.0, filled_avg_price=0.0,
+                    status=OrderStatus.FAILED, alpaca_order_id=None,
+                    regime_at_entry=getattr(signal, "regime_name", ""),
+                    confidence_at_entry=getattr(signal, "confidence", 0.0),
+                    risk_decision_id=str(id(risk_decision)), error=error)
+
+            def _result(attempts, fill):
+                return ReductionResult(
+                    trade_id=trade_id, symbol=symbol,
+                    approved_qty=approved_qty, attempts=tuple(attempts),
+                    fill=fill, authority_state=self._lease_authority_state_value())
+
+            # 4. THE FIRST STATEFUL STEP: the protected send.
+            try:
+                outcome = self._protected_submit(
+                    intent=intent,
+                    request_factory=_reduction_initial_request,
+                    where="submit_reduction", symbol=symbol)
+            except OrdinaryMutationClosedError as closed:
+                record = _not_submitted_record(D7_NOT_SUBMITTED_ERROR)
+                self._order_log[trade_id] = record
+                return _result([ReductionAttempt(
+                    intent=intent,
+                    disposition=AttemptDisposition.NO_SEND_PROVEN,
+                    no_send_stage=NoSendStage.ADMISSION_CLOSED,
+                    client_order_id=None, broker_order_id=None,
+                    sent_qty=None, filled_qty=Decimal(0),
+                    terminal=AttemptTerminal.NOT_APPLICABLE, clamp=None,
+                    reason=closed.reason)],
+                    FillResult(trade_id=trade_id, order_record=record,
+                               success=False,
+                               message=D7_NOT_SUBMITTED_MESSAGE))
+            except RetryPreflightRefusal as refusal:
+                record = _not_submitted_record(
+                    f"reduction refused: {refusal.reason}")
+                self._order_log[trade_id] = record
+                return _result([ReductionAttempt(
+                    intent=intent,
+                    disposition=AttemptDisposition.NO_SEND_PROVEN,
+                    no_send_stage=NoSendStage.FACTORY_REFUSED,
+                    client_order_id=None, broker_order_id=None,
+                    sent_qty=None, filled_qty=Decimal(0),
+                    terminal=AttemptTerminal.NOT_APPLICABLE, clamp=None,
+                    reason=refusal.reason)],
+                    FillResult(trade_id=trade_id, order_record=record,
+                               success=False,
+                               message=f"reduction not submitted "
+                                       f"({refusal.reason})"))
+
+            sent_qty = initial["sent_qty"]
+            clamp_evidence = initial["clamp"]
+
+            if outcome.state is not JournalState.ACKNOWLEDGED:
+                # REJECTED leaves authority ALLOWED; AMBIGUOUS was revoked
+                # inside the lease by the core. Neither is retried, and
+                # nothing is looked up or resent.
+                rejected = outcome.state is JournalState.REJECTED
+                record = _not_submitted_record(
+                    f"reduction {outcome.state.value} "
+                    f"({outcome.client_order_id})")
+                self._order_log[trade_id] = record
+                return _result([ReductionAttempt(
+                    intent=intent,
+                    disposition=(AttemptDisposition.REJECTED if rejected
+                                 else AttemptDisposition.AMBIGUOUS),
+                    no_send_stage=None,
+                    client_order_id=outcome.client_order_id,
+                    broker_order_id=None, sent_qty=sent_qty,
+                    filled_qty=Decimal(0) if rejected else None,
+                    terminal=(AttemptTerminal.NOT_APPLICABLE if rejected
+                              else AttemptTerminal.NOT_PROVEN),
+                    clamp=clamp_evidence,
+                    reason=f"initial_{outcome.state.value}")],
+                    FillResult(trade_id=trade_id, order_record=record,
+                               success=False,
+                               message=f"reduction {outcome.state.value}"))
+
+            alpaca_id = str(outcome.broker_order.id)
+            record = OrderRecord(
+                trade_id=trade_id, symbol=symbol, side="sell",
+                order_type="limit", qty=float(sent_qty),
+                limit_price=None,
+                stop_loss=getattr(signal, "stop_loss", 0.0),
+                take_profit=None, submitted_at=datetime.utcnow(),
+                filled_at=None, filled_qty=0.0, filled_avg_price=0.0,
+                status=OrderStatus.SUBMITTED, alpaca_order_id=alpaca_id,
+                regime_at_entry=getattr(signal, "regime_name", ""),
+                confidence_at_entry=getattr(signal, "confidence", 0.0),
+                risk_decision_id=str(id(risk_decision)))
+            self._order_log[trade_id] = record
+
+            def _original(terminal, filled, reason):
+                return ReductionAttempt(
+                    intent=intent,
+                    disposition=AttemptDisposition.ACKNOWLEDGED,
+                    no_send_stage=None,
+                    client_order_id=outcome.client_order_id,
+                    broker_order_id=alpaca_id, sent_qty=sent_qty,
+                    filled_qty=filled, terminal=terminal,
+                    clamp=clamp_evidence, reason=reason)
+
+            # THE REDUCTION POST-ACKNOWLEDGEMENT REGION. The original is
+            # working at the venue from here on, so ANY exception -- in the
+            # poll, reconciliation, its protected cancel, finalization or the
+            # one retry -- leaves its disposition unproven: revoke through
+            # the single-call helper, then re-raise unchanged.
+            try:
+                final_status = self._poll_for_fill(alpaca_id, self._timeout)
+                if final_status == OrderStatus.FILLED:
+                    fill = self._finalize_fill(
+                        record, alpaca_id, success=True,
+                        message="reduction limit order filled",
+                        client_order_id=outcome.client_order_id,
+                        submitted_qty=float(sent_qty))
+                    return _result([self._reduction_filled_attempt(
+                        _original, fill, sent_qty)], fill)
+
+                plan = self._reconcile_for_retry(
+                    alpaca_id, record, float(sent_qty),
+                    client_order_id=outcome.client_order_id,
+                    flow_ticket=flow_ticket)
+                self._order_log[trade_id] = record
+
+                if plan.already_filled:
+                    fill = self._finalize_fill(
+                        record, alpaca_id, success=True,
+                        message=f"reduction limit order filled "
+                                f"({plan.reason})",
+                        client_order_id=outcome.client_order_id,
+                        submitted_qty=float(sent_qty))
+                    return _result([self._reduction_filled_attempt(
+                        _original, fill, sent_qty)], fill)
+
+                if not plan.allowed:
+                    message = (f"reduction limit order not filled within "
+                               f"timeout; no retry submitted ({plan.reason})")
+                    if plan.unproven:
+                        message = f"{message}; {record.error}"
+                    if (plan.reason == "nothing_remaining"
+                            and record.status is OrderStatus.CANCELLED):
+                        original = _original(
+                            AttemptTerminal.DEAD_PROVEN,
+                            Decimal(repr(plan.filled_qty)),
+                            f"original_{plan.reason}")
+                    else:
+                        original = _original(AttemptTerminal.NOT_PROVEN,
+                                             None, f"original_{plan.reason}")
+                    return _result([original], FillResult(
+                        trade_id=trade_id, order_record=record,
+                        success=False, message=message))
+
+                # plan.allowed: a positive post-cancel read proved the
+                # original DEAD with `plan.qty` still owed.
+                filled_original = Decimal(repr(plan.filled_qty))
+                original = _original(AttemptTerminal.DEAD_PROVEN,
+                                     filled_original, "original_dead_proven")
+                retry_cap = min(Decimal(repr(plan.qty)),
+                                approved_qty - filled_original)
+                if not self._retry_as_market or retry_cap <= 0:
+                    reason = ("retry disabled by config"
+                              if not self._retry_as_market
+                              else "approved quantity already filled")
+                    return _result([original], FillResult(
+                        trade_id=trade_id, order_record=record,
+                        success=False,
+                        message=f"reduction limit order not filled within "
+                                f"timeout; no retry submitted ({reason})"))
+
+                evidence = TerminalOriginalEvidence(
+                    client_order_id=outcome.client_order_id,
+                    broker_order_id=alpaca_id, symbol=symbol, side="sell",
+                    original_qty=sent_qty, final_filled_qty=filled_original)
+                hook = _ReductionRetryHook(self, clamp, evidence, retry_cap)
+                retry_intent = new_intent(
+                    intent.trade_id, IntentKind.MARKET_RETRY, 1)
+                fill = self._submit_market_retry(
+                    signal, record, float(retry_cap), alpaca_OrderSide.SELL,
+                    trade_id, intent=retry_intent, reduction=hook)
+            except BaseException:
+                self._revoke_for_unproven_submission(
+                    REVOKE_REASON_SUBMISSION_UNPROVEN,
+                    outcome.client_order_id)
+                raise
+
+            retry = self._reduction_retry_attempt(retry_intent, hook, fill)
+            if hook.contradicted:
+                # §5: ONLY the original's current terminality and its
+                # classification evidence change. Disposition, identities,
+                # sent and filled quantities and the clamp are kept exactly;
+                # nothing durable is written and nothing is revoked here --
+                # the clamp already revoked, inside the retry's lease.
+                original = _dc_replace(
+                    original, terminal=AttemptTerminal.NOT_PROVEN,
+                    reason="terminal_contradicted_by_fresh_listing")
+            return _result([original, retry], fill)
+
+    def _lease_authority_state_value(self) -> Optional[str]:
+        """Informational only: the authority state's value, or None."""
+        state = getattr(getattr(self._mutation_lease_manager, "authority",
+                                None), "state", None)
+        return getattr(state, "value", None)
+
+    @staticmethod
+    def _reduction_filled_attempt(original, fill, sent_qty):
+        """FILLED only when finalization succeeded and the record is FILLED;
+        anything else is NOT_PROVEN with an unknown fill."""
+        record = fill.order_record
+        if fill.success is True and record.status is OrderStatus.FILLED:
+            return original(AttemptTerminal.FILLED,
+                            Decimal(repr(record.filled_qty)), "original_filled")
+        return original(AttemptTerminal.NOT_PROVEN, None,
+                        "original_fill_unproven")
+
+    @staticmethod
+    def _reduction_retry_attempt(retry_intent, hook, fill):
+        """The `mr/1` attempt, from what `_submit_market_retry` reported to
+        the hook. NO_SEND_PROVEN only with positive stage evidence."""
+        if hook.no_send_stage is not None:
+            return ReductionAttempt(
+                intent=retry_intent,
+                disposition=AttemptDisposition.NO_SEND_PROVEN,
+                no_send_stage=hook.no_send_stage, client_order_id=None,
+                broker_order_id=None, sent_qty=None, filled_qty=Decimal(0),
+                terminal=AttemptTerminal.NOT_APPLICABLE,
+                clamp=hook.clamp_evidence, reason=hook.no_send_reason)
+        state = hook.outcome_state
+        if state is JournalState.REJECTED:
+            return ReductionAttempt(
+                intent=retry_intent, disposition=AttemptDisposition.REJECTED,
+                no_send_stage=None, client_order_id=hook.retry_cid,
+                broker_order_id=None, sent_qty=hook.sent_qty,
+                filled_qty=Decimal(0),
+                terminal=AttemptTerminal.NOT_APPLICABLE,
+                clamp=hook.clamp_evidence, reason="retry_rejected")
+        if state is JournalState.ACKNOWLEDGED:
+            filled = (fill.success is True
+                      and fill.order_record.status is OrderStatus.FILLED)
+            return ReductionAttempt(
+                intent=retry_intent,
+                disposition=AttemptDisposition.ACKNOWLEDGED,
+                no_send_stage=None, client_order_id=hook.retry_cid,
+                broker_order_id=hook.retry_broker_id,
+                sent_qty=hook.sent_qty,
+                filled_qty=hook.sent_qty if filled else None,
+                terminal=(AttemptTerminal.FILLED if filled
+                          else AttemptTerminal.NOT_PROVEN),
+                clamp=hook.clamp_evidence,
+                reason="retry_filled" if filled else "retry_unproven")
+        # AMBIGUOUS (authority revoked by the core). The unreachable
+        # unrecognised state raises inside `_protected_submit`.
+        return ReductionAttempt(
+            intent=retry_intent, disposition=AttemptDisposition.AMBIGUOUS,
+            no_send_stage=None, client_order_id=hook.retry_cid,
+            broker_order_id=None, sent_qty=hook.sent_qty, filled_qty=None,
+            terminal=AttemptTerminal.NOT_PROVEN, clamp=hook.clamp_evidence,
+            reason="retry_ambiguous")
+
+    def _reduction_clamp_quantity(self, clamp, cap, *, signal=None,
+                                  terminal_original=None, hook=None):
+        """
+        THE IN-LEASE REDUCTION CLAMP (F12 S4). Called only from inside a
+        request factory, i.e. after `require_mutation_open` and before
+        PREPARED, while this thread holds the mutation lease. Every refusal
+        is `RetryPreflightRefusal`: no PREPARED, no permit, no send.
+
+        1. Binding: derived NOW from this executor's own submission boundary
+           (never cached, never caller-supplied).
+        2. Source: the one production `ClientSnapshotSource`, over this
+           executor's own client; every read re-verifies provenance.
+        3. Bracket: O1 -> positions -> account -> O2, at most one re-read,
+           under the FIXED completeness policy (UNPROVEN in production).
+        4. Retry only (`terminal_original`): rule 1 refuses a caller ledger
+           holding a chain order; rule 2 -- a FRESH LISTING of the original
+           -- REVOKES AUTHORITY FIRST, under this lease, then refuses; rule 3
+           merges the executor's terminal evidence as a resolved ledger view;
+           rule 4 applies it to exactly one absent entry.
+        5. By-id: each other absent order on the symbol is read once through
+           the verified source and resolved only on positive evidence.
+        6-9. Conservative held bound minus other open SELL remainders,
+           floored to the increment, capped, minimum enforced.
+
+        Returns:
+            `_ClampedReduction`. On the initial attempt `request` is the SELL
+            `LimitOrderRequest`; on the retry it is None.
+        """
+        symbol = clamp.symbol
+
+        def refuse(reason, detail):
+            raise RetryPreflightRefusal(
+                reason,
+                f"reduction for {symbol} refused before anything was "
+                f"recorded or sent ({reason}): {detail}")
+
+        if terminal_original is not None and hook is None:
+            raise ProtectedSubmissionError(
+                "a reduction retry clamp requires its retry hook")
+
+        # 1. Binding.
+        try:
+            binding = self._submission_boundary.provenance_binding()
+        except Exception as exc:
+            refuse("provenance_binding_unavailable", type(exc).__name__)
+        # 2. Source.
+        try:
+            source = _f12_snapshot.ClientSnapshotSource(
+                self._client, binding,
+                expected_account_fingerprint=clamp.account_fingerprint)
+        except TypeError as exc:
+            refuse("provenance_binding_unsupported", type(exc).__name__)
+        # 3. Bracket.
+        out = _f12_snapshot.take_bracketed_snapshot(
+            source, completeness_policy=self._reduction_completeness,
+            symbol_map=self._symbol_map, max_attempts=2)
+        if not out.is_accepted:
+            refuse(out.refusal.value, out.detail)
+        accepted = out.accepted
+
+        ev = terminal_original
+        ledger = clamp.ledger
+        if ev is not None:
+            # Rule 1: a caller error, never a contradiction; no revoke.
+            if any(entry.client_order_id == ev.client_order_id
+                   or (entry.broker_id is not None
+                       and _same_uuid(entry.broker_id, ev.broker_order_id))
+                   for entry in clamp.ledger):
+                refuse("ledger_contains_chain_order",
+                       "the caller ledger holds an order of this chain")
+            # Rule 2: fresh accepted inventory outranks terminal evidence.
+            if any(_same_uuid(o.projection.id, ev.broker_order_id)
+                   or o.projection.client_order_id == ev.client_order_id
+                   for o in accepted.orders):
+                self._revoke_for_unproven_submission(
+                    REVOKE_REASON_SUBMISSION_UNPROVEN, ev.client_order_id)
+                hook.contradicted = True
+                hook.contradiction_ids = (ev.broker_order_id,
+                                          ev.client_order_id)
+                raise RetryPreflightRefusal(
+                    "retry_original_listed_after_terminal",
+                    f"the original reduction order {ev.broker_order_id} "
+                    f"(client {ev.client_order_id}) is listed by a fresh "
+                    f"accepted observation after its terminal proof; "
+                    f"mutation authority was revoked and nothing was "
+                    f"recorded or sent for the retry")
+            # Rule 3: the executor's terminal evidence as a resolved view.
+            ledger = clamp.ledger + (_f12_snapshot.LedgerOrderView(
+                client_order_id=ev.client_order_id,
+                broker_id=ev.broker_order_id, symbol=ev.symbol, side="sell",
+                filled_qty=ev.final_filled_qty, remaining_qty=Decimal(0)),)
+
+        merged = _f12_snapshot.merge_with_ledger(accepted, ledger)
+        if not merged.ok:
+            refuse("merge_" + merged.refusal.value, merged.detail)
+        on_symbol = [m for m in merged.orders if m.symbol == symbol]
+
+        resolved = {}
+        if ev is not None:
+            # Rule 4: exactly one absent entry carries the terminal evidence.
+            matches = [i for i, m in enumerate(on_symbol)
+                       if m.client_order_id == ev.client_order_id]
+            if (len(matches) != 1 or ev.symbol != symbol
+                    or on_symbol[matches[0]].state
+                    is not _f12_snapshot.ObservationState.ABSENT_UNRESOLVED
+                    or on_symbol[matches[0]].broker_id is None
+                    or not _same_uuid(on_symbol[matches[0]].broker_id,
+                                      ev.broker_order_id)):
+                refuse("terminal_evidence_unmatched",
+                       "the terminal evidence matches no single absent entry")
+            resolved[matches[0]] = ev.final_filled_qty
+
+        # 5. By-id resolution of every OTHER absent order on the symbol.
+        listed_successors = {
+            o.projection.replaces for o in accepted.orders
+            if isinstance(o.projection.replaces, str)}
+        unresolved_ids = []
+        for i, m in enumerate(on_symbol):
+            if (m.state is not _f12_snapshot.ObservationState.ABSENT_UNRESOLVED
+                    or i in resolved):
+                continue
+            if m.broker_id is None:
+                unresolved_ids.append(m.client_order_id)
+                continue
+            try:
+                read = source.read_order_by_broker_id(m.broker_id)
+            except _f12_snapshot.SnapshotProvenanceMismatch as exc:
+                refuse("provenance_mismatch", str(exc))
+            except ValueError as exc:
+                refuse("by_id_malformed_id", type(exc).__name__)
+            except Exception:
+                unresolved_ids.append(m.broker_id)
+                continue
+            final = self._reduction_by_id_final_fill(
+                read, m, listed_successors)
+            if final is _BY_ID_REGRESSION:
+                refuse("by_id_fill_regression",
+                       f"order {m.broker_id} reported a fill below the "
+                       f"ledger's last confirmed fill")
+            if final is None:
+                unresolved_ids.append(m.broker_id)
+            else:
+                resolved[i] = final
+
+        # 6. Tracked orders.
+        tracked = []
+        try:
+            for i, m in enumerate(on_symbol):
+                oid = m.broker_id or m.client_order_id
+                t = _f12_snapshot.to_tracked_order(
+                    m, baseline_class=_f12_snapshot.baseline_class_for(
+                        oid, clamp.baseline_listed_ids,
+                        clamp.baseline_reconciled),
+                    baseline_fill=clamp.baseline_fills.get(oid, Decimal(0)))
+                if i in resolved:
+                    t = _dc_replace(t, state=pdc.OrderState.RESOLVED,
+                                    filled_qty=resolved[i],
+                                    remaining_qty=Decimal(0))
+                tracked.append(t)
+            # 7. Conservative held bound.
+            current_held = accepted.positions.get(symbol, Decimal(0))
+            held_lower = pdc.held_bounds(pdc.SymbolPosition(
+                symbol, clamp.baseline_held, current_held, clamp.mark,
+                tuple(tracked))).lower
+        except ValueError as exc:
+            refuse("tracked_orders_invalid", str(exc))
+        # 8. Every OTHER open SELL remainder, each counted once.
+        other_open_sell = sum(
+            (m.remaining_qty for m in on_symbol
+             if m.side == "sell" and m.state in (
+                 _f12_snapshot.ObservationState.LISTED,
+                 _f12_snapshot.ObservationState.UNTRACKED_OBSERVED)),
+            Decimal(0))
+        # 9. Quantity.
+        available = held_lower - other_open_sell
+        send = pdc.floor_increment(min(cap, available), clamp.rule.increment)
+        if send <= 0:
+            refuse("reduction_nothing_sellable",
+                   f"cap {cap}, available {available}")
+        if send < clamp.rule.min_order_qty:
+            refuse("reduction_below_minimum",
+                   f"send {send} < minimum {clamp.rule.min_order_qty}")
+        evidence = ClampEvidence(
+            bracket_attempts=out.attempts, current_held=current_held,
+            held_lower=held_lower, other_open_sell_remaining=other_open_sell,
+            available=available, cap=cap, send_qty=send,
+            resolved_ids=tuple(sorted(
+                (on_symbol[i].broker_id or on_symbol[i].client_order_id)
+                for i in resolved)),
+            unresolved_ids=tuple(sorted(unresolved_ids)))
+        if terminal_original is not None:
+            return _ClampedReduction(send, evidence, None)
+        return _ClampedReduction(send, evidence, LimitOrderRequest(
+            symbol=symbol,
+            qty=float(send),
+            side=alpaca_OrderSide.SELL,
+            time_in_force=self._time_in_force_for(symbol),
+            limit_price=self._compute_limit_price(signal.entry_price, "sell"),
+        ))
+
+    @staticmethod
+    def _reduction_by_id_final_fill(read, merged, listed_successors):
+        """Classify ONE by-id observation of an absent order (preflight
+        629170bc §4.2 step 5). Returns the final fill when RESOLVED, None
+        when it stays unresolved, or `_BY_ID_REGRESSION`. Absence,
+        inconclusive and permanent-failure reads never resolve anything."""
+        if getattr(read, "outcome", None) is not OrderLookupOutcome.FOUND:
+            return None
+        order = getattr(read, "order", None)
+        if not isinstance(order, dict):
+            return None
+        try:
+            qty = pdc.to_decimal(order.get("qty"), "qty", minimum=Decimal(0))
+            filled = pdc.to_decimal(order.get("filled_qty"), "filled_qty",
+                                    minimum=Decimal(0))
+        except pdc.DecisionInputError:
+            return None
+        if filled < merged.filled_qty:
+            return _BY_ID_REGRESSION
+        if filled > qty:
+            return None
+        status = str(order.get("status", "")).lower()
+        if status in _TERMINAL_DEAD_STATUSES:
+            return filled
+        if status == "filled":
+            try:
+                avg = pdc.to_decimal(order.get("filled_avg_price"),
+                                     "filled_avg_price", minimum=Decimal(0))
+            except pdc.DecisionInputError:
+                return None
+            return filled if (filled == qty and avg > 0) else None
+        if status == "replaced" and any(
+                _same_uuid(s, merged.broker_id) for s in listed_successors):
+            return filled
+        return None
+
     def submit_bracket_order(self, signal, risk_decision) -> FillResult:
         """
         RETIRED (F17 legacy-submission containment): refuses unconditionally.
@@ -2893,10 +3896,12 @@ class OrderExecutor:
 
         NOT THE PRODUCTION BUY RULE. Since R2-B4 the production initial BUY
         is priced by `_initial_buy_limit_from_evidence` -- the validated
-        decision-time ask, verbatim. This method's remaining caller is:
+        decision-time ask, verbatim. This method's remaining callers are:
 
           * `submit_order`, SELL side only. SELL bypasses B2 and so has no
             validated quote to price from.
+          * `_reduction_clamp_quantity` (F12 S4), for the inactive reduction
+            route's initial SELL LIMIT only, on the same SELL terms.
 
         `submit_bracket_order` also used it, on BOTH sides, before that route
         was retired; the BUY branch is kept unchanged rather than narrowed.
@@ -4613,9 +5618,16 @@ class OrderExecutor:
         trade_id: str,
         *,
         intent: OrderIntent,
+        reduction: "Optional[_ReductionRetryHook]" = None,
     ) -> FillResult:
         """
         Retry a failed order as an UNPRICED market order. SELL ONLY.
+
+        F12 S4 `reduction`. None (every ENTRY caller): nothing below changes.
+        Set only by `submit_reduction`: the in-lease factory takes its
+        quantity from the reduction's fresh bracketed clamp instead of
+        `_clamp_sell_retry_qty`, and each existing exit reports what it
+        established to the hook. No new exit, loop, read or send is added.
 
         Reuses the same trade_id so the caller sees a single logical trade.
 
@@ -4648,6 +5660,9 @@ class OrderExecutor:
                 f"{alpaca_side} on trade {trade_id}; refused — new exposure "
                 f"must use the bounded retry",
                 alert=True)
+            if reduction is not None:
+                reduction.no_send(NoSendStage.PRE_SUBMIT_REFUSED,
+                                  "market_retry_sell_only")
             return FillResult(
                 trade_id=trade_id,
                 order_record=original_record,
@@ -4668,6 +5683,9 @@ class OrderExecutor:
                 f"a second retry was attempted for trade {trade_id}; refused "
                 f"— one initial order plus at most one retry",
                 alert=True)
+            if reduction is not None:
+                reduction.no_send(NoSendStage.PRE_SUBMIT_REFUSED,
+                                  "one_retry_cap")
             return FillResult(
                 trade_id=trade_id,
                 order_record=original_record,
@@ -4716,7 +5734,14 @@ class OrderExecutor:
             pre-lease path calls. A second, independent rule here is exactly
             how the two would come to disagree.
             """
-            final_qty = self._clamp_sell_retry_qty(signal.symbol, shares)
+            if reduction is not None:
+                # F12 S4: the reduction's fresh in-lease bracket clamp. It
+                # refuses with RetryPreflightRefusal itself, and on a fresh
+                # listing contradicting the original's terminal evidence it
+                # revokes authority HERE, under this lease, before raising.
+                final_qty = reduction.clamp(cap=shares)
+            else:
+                final_qty = self._clamp_sell_retry_qty(signal.symbol, shares)
             if final_qty is None or final_qty <= 0.0:
                 # The clamp has already logged a CRITICAL incident describing
                 # which of the three refusal cases this was.
@@ -4750,11 +5775,13 @@ class OrderExecutor:
                 where="_submit_market_retry",
                 symbol=signal.symbol,
             )
-        except OrdinaryMutationClosedError:
+        except OrdinaryMutationClosedError as closed:
             # C-4: shutdown closed ordinary mutation admission before this
             # retry was admitted. A NEW clause BEFORE the existing one, so the
             # approved remainder/exposure report applies to the closure
             # subclass only; every other preflight refusal keeps its message.
+            if reduction is not None:
+                reduction.no_send(NoSendStage.ADMISSION_CLOSED, closed.reason)
             return self._retry_refused_closed(
                 original_record=original_record, trade_id=trade_id,
                 label="market retry", retry_qty=shares)
@@ -4762,6 +5789,8 @@ class OrderExecutor:
             # NOT a broker failure: nothing was recorded and nothing was sent,
             # so this reports as the same refusal the pre-lease clamp
             # produces rather than as a failed order.
+            if reduction is not None:
+                reduction.no_send(NoSendStage.FACTORY_REFUSED, refusal.reason)
             original_record.error = (
                 f"market retry refused: {refusal.reason}")
             self._order_log[trade_id] = original_record
@@ -4771,6 +5800,9 @@ class OrderExecutor:
                 success=False,
                 message=(f"market retry refused ({refusal.reason})"),
             )
+
+        if reduction is not None:
+            reduction.outcome(outcome)
 
         if outcome.state is not JournalState.ACKNOWLEDGED:
             return self._refuse_retry_after_outcome(

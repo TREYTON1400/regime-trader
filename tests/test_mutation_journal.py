@@ -1651,9 +1651,12 @@ class TestApiAndWiring:
         # journal layer. No new writer or record importer is admitted.
         assert graph["journal_identity"] == set(), sorted(graph["journal_identity"])
         assert _reachable(graph, "journal_identity") == set()
+        # F12 S4: `submission_boundary` joins as the fifth consumer -- its
+        # read-only `provenance_binding` derives the scalar binding through
+        # the leaf, never through the journal layer.
         assert consumers("journal_identity") == {
             "mutation_journal", "mutation_journal_record",
-            "alpaca_client", "portfolio_snapshot"}, \
+            "alpaca_client", "portfolio_snapshot", "submission_boundary"}, \
             sorted(consumers("journal_identity"))
         for module in ("mutation_journal_replay", "mutation_journal_session"):
             reach = _reachable(graph, module)
